@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+  </defs>
+  <rect width="100" height="100" rx="24" fill="url(#bg)"/>
+  <circle cx="50" cy="50" r="38" fill="none" stroke="url(#gold)" stroke-width="3" stroke-dasharray="6 3"/>
+  <!-- Modern Geometric H / Architectural Tower -->
+  <path d="M 32 26 L 42 26 L 42 74 L 32 74 Z" fill="url(#gold)"/>
+  <path d="M 58 26 L 68 26 L 68 74 L 58 74 Z" fill="url(#gold)"/>
+  <path d="M 42 45 L 58 45 L 58 55 L 42 55 Z" fill="#fbbf24"/>
+  <circle cx="50" cy="50" r="3.5" fill="#ffffff"/>
+</svg>

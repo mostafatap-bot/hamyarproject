@@ -1,0 +1,30 @@
+# ========================================================
+# Hardened Apache Configuration for Hamyar PHP API
+# ========================================================
+
+# Deny direct web access to sensitive configuration, secrets, backups & logs
+<FilesMatch "^(config\.php|\.jwt_secret|\.auth_secret|\.bootstrap_admin\.json|\.schema_initialized|.*\.json|.*\.sql|.*\.env|.*\.log|.*\.tmp|.*\.bak)$">
+  <IfModule mod_authz_core.c>
+    Require all denied
+  </IfModule>
+  <IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+  </IfModule>
+</FilesMatch>
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+
+  # Preserve Authorization HTTP header on Apache/CGI/FastCGI/LiteSpeed
+  RewriteCond %{HTTP:Authorization} ^(.*)
+  RewriteRule .* - [e=HTTP_AUTHORIZATION:%1]
+
+  # Allow direct access ONLY to setup.php and index.php (never config.php)
+  RewriteRule ^config\.php$ - [F,L]
+  RewriteCond %{REQUEST_FILENAME} -f
+  RewriteRule ^(index\.php|setup\.php)$ - [L]
+
+  # Route all other /api/* requests to index.php with _route query param
+  RewriteRule ^(.*)$ index.php?_route=$1 [QSA,L]
+</IfModule>

@@ -1,0 +1,45 @@
+{
+  "name": "progect-v62",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx server.ts",
+    "build": "vite build",
+    "start": "NODE_ENV=production tsx server.ts",
+    "lint": "tsc --noEmit",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@google/genai": "1.40.0",
+    "autoprefixer": "10.4.20",
+    "compression": "^1.8.2",
+    "cors": "^2.8.6",
+    "express": "^5.2.1",
+    "html2canvas": "1.4.1",
+    "jalaali-js": "^2.0.1",
+    "jspdf": "2.5.1",
+    "lucide-react": "^1.28.0",
+    "motion": "^12.40.0",
+    "postcss": "8.5.1",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4",
+    "react-router-dom": "^6.28.2",
+    "recharts": "^2.15.1",
+    "tailwindcss": "3.4.17",
+    "tsx": "^4.23.15",
+    "xlsx": "^0.18.5"
+  },
+  "devDependencies": {
+    "@types/compression": "^1.8.1",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.6",
+    "@types/jalaali-js": "^1.2.0",
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "typescript": "~5.8.2",
+    "vite": "^6.2.0"
+  }
+}

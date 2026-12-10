@@ -1,0 +1,34 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Runtime database and session artifacts (never commit frozen snapshots)
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/hamyar_database_backup.json
+data/active_sessions.json
+data/auth_credentials.json
+data/hamyar_live_notifications.json
+data/.auth_secret

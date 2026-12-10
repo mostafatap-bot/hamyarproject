@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <script>
+      (function() {
+        try {
+          var OriginalWebSocket = window.WebSocket;
+          if (OriginalWebSocket) {
+            var PatchedWebSocket = function(url, protocols) {
+              var isViteHmr =
+                protocols === 'vite-hmr' ||
+                (Array.isArray(protocols) && protocols.indexOf('vite-hmr') !== -1) ||
+                (typeof url === 'string' && url.indexOf('token=') !== -1);
+              if (isViteHmr) {
+                var dummy = new EventTarget();
+                dummy.url = url;
+                dummy.readyState = 1;
+                dummy.protocol = 'vite-hmr';
+                dummy.extensions = '';
+                dummy.bufferedAmount = 0;
+                dummy.binaryType = 'blob';
+                dummy.send = function() {};
+                dummy.close = function() { dummy.readyState = 3; };
+                dummy.onopen = null;
+                dummy.onmessage = null;
+                dummy.onerror = null;
+                dummy.onclose = null;
+                return dummy;
+              }
+              return protocols !== undefined
+                ? new OriginalWebSocket(url, protocols)
+                : new OriginalWebSocket(url);
+            };
+            PatchedWebSocket.prototype = OriginalWebSocket.prototype;
+            PatchedWebSocket.CONNECTING = OriginalWebSocket.CONNECTING;
+            PatchedWebSocket.OPEN = OriginalWebSocket.OPEN;
+            PatchedWebSocket.CLOSING = OriginalWebSocket.CLOSING;
+            PatchedWebSocket.CLOSED = OriginalWebSocket.CLOSED;
+            window.WebSocket = PatchedWebSocket;
+          }
+          window.addEventListener('unhandledrejection', function(event) {
+            var reason = event && event.reason;
+            var stack = (reason && reason.stack) ? String(reason.stack) : '';
+            var msg = (reason && reason.message) ? String(reason.message) : String(reason || '');
+            if (stack.indexOf('@vite/client') !== -1 || msg.indexOf('WebSocket') !== -1 || stack.indexOf('createWebSocketModuleRunnerTransport') !== -1) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+          }, true);
+        } catch (e) {}
+      })();
+    </script>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="description" content="A comprehensive project management system for contractors, employers, and consultants with technical office capabilities including quantity takeoff and statements.">
+    <meta property="og:title" content="سامانه جامع مدیریت و کنترل پروژه همیار">
+    <meta property="og:description" content="A comprehensive project management system for contractors, employers, and consultants with technical office capabilities including quantity takeoff and statements.">
+    <meta property="og:type" content="website">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="application-name" content="همیار پروژه">
+    <meta name="theme-color" content="#0f172a">
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+    <link rel="manifest" href="/manifest.json">
+    <title>سامانه جامع مدیریت و کنترل پروژه همیار</title>
+    <script>
+      (function() {
+        try {
+          var savedTheme = localStorage.getItem('theme');
+          var isDark = savedTheme === 'dark' || (savedTheme === 'system' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          if (isDark) {
+            document.documentElement.classList.add('dark');
+          } else {
+            document.documentElement.classList.remove('dark');
+          }
+          var fontScale = localStorage.getItem('hamyar_macos_font_scale') || 'normal';
+          if (fontScale === 'small') {
+            document.documentElement.classList.add('font-scale-sm');
+            document.documentElement.style.fontSize = '14.5px';
+          } else if (fontScale === 'large') {
+            document.documentElement.classList.add('font-scale-lg');
+            document.documentElement.style.fontSize = '17.25px';
+          } else {
+            document.documentElement.classList.add('font-scale-md');
+            document.documentElement.style.fontSize = '16px';
+          }
+          if (localStorage.getItem('hamyar_macos_reduce_motion') === 'true') {
+            document.documentElement.classList.add('macos-reduce-motion');
+          }
+          var migrated = localStorage.getItem('hamyar_macos_theme_v1');
+          if (!migrated) {
+            localStorage.setItem('hamyar_macos_theme_v1', 'true');
+            localStorage.setItem('hamyar_theme_color', '#007aff');
+          }
+          var savedColor = localStorage.getItem('hamyar_theme_color') || '#007aff';
+          var c = savedColor.replace('#', '');
+          if (c.length === 3) c = c.split('').map(function(x) { return x + x; }).join('');
+          var num = parseInt(c, 16);
+          if (!isNaN(num)) {
+            var r = (num >> 16) & 255, g = (num >> 8) & 255, b = num & 255;
+            var lum = function(ch) { var s = ch / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+            var l = 0.2126 * lum(r) + 0.7152 * lum(g) + 0.0722 * lum(b);
+            var whiteContrast = 1.05 / (l + 0.05);
+            var darkContrast = (l + 0.05) / 0.0642;
+            var contrast = (whiteContrast >= 3.1 || whiteContrast >= darkContrast) ? '#ffffff' : '#1d1d1f';
+            var root = document.documentElement;
+            root.style.setProperty('--primary-accent-color', savedColor);
+            root.style.setProperty('--primary-accent-contrast', contrast);
+            root.style.setProperty('--primary-accent-rgb', r + ', ' + g + ', ' + b);
+            root.style.setProperty('--primary-accent-light', 'rgba(' + r + ',' + g + ',' + b + ',0.12)');
+            root.style.setProperty('--primary-accent-lighter', 'rgba(' + r + ',' + g + ',' + b + ',0.06)');
+            root.style.setProperty('--primary-accent-border', 'rgba(' + r + ',' + g + ',' + b + ',0.32)');
+            root.style.setProperty('--primary-accent-ring', 'rgba(' + r + ',' + g + ',' + b + ',0.35)');
+          }
+          var metaTheme = document.querySelector('meta[name="theme-color"]');
+          if (metaTheme) {
+            metaTheme.setAttribute('content', isDark ? '#161618' : '#f5f5f7');
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Vazirmatn:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --bg-main: #f5f5f7;
+            --bg-card: #ffffff;
+            --border-subtle: rgba(60, 60, 67, 0.14);
+            --text-primary: #1d1d1f;
+            --text-secondary: #6e6e73;
+        }
+        .dark {
+            --bg-main: #121214;
+            --bg-card: #1c1c1e;
+            --border-subtle: rgba(255, 255, 255, 0.12);
+            --text-primary: #f5f5f7;
+            --text-secondary: #98989d;
+        }
+        body {
+            font-family: 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Inter', 'Vazirmatn', sans-serif;
+            background-color: var(--bg-main);
+            color: var(--text-primary);
+            -webkit-tap-highlight-color: transparent;
+            -webkit-font-smoothing: antialiased;
+            -moz-osx-font-smoothing: grayscale;
+            font-optical-sizing: auto;
+            font-synthesis: none;
+            letter-spacing: -0.011em;
+        }
+        h1, h2, h3, h4, h5, h6 {
+            font-family: 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Inter', 'Vazirmatn', sans-serif;
+            letter-spacing: -0.022em;
+            -webkit-font-smoothing: antialiased;
+            -moz-osx-font-smoothing: grayscale;
+        }
+        html:not(.dark) body {
+            background-color: #f5f5f7;
+            background-image: radial-gradient(at 0% 0%, rgba(0, 122, 255, 0.04) 0px, transparent 50%),
+                              radial-gradient(at 100% 100%, rgba(88, 86, 214, 0.04) 0px, transparent 50%);
+        }
+        html.dark body {
+            background-image: none !important;
+            background-color: #121214 !important;
+            color: #f5f5f7 !important;
+        }
+        .no-scrollbar::-webkit-scrollbar {
+            display: none;
+        }
+        .no-scrollbar {
+            -ms-overflow-style: none;
+            scrollbar-width: none;
+        }
+        /* macOS Overlay Scrollbars */
+        ::-webkit-scrollbar {
+            width: 6px;
+            height: 6px;
+        }
+        ::-webkit-scrollbar-track {
+            background: transparent;
+        }
+        ::-webkit-scrollbar-thumb {
+            background: rgba(60, 60, 67, 0.28);
+            border-radius: 9999px;
+        }
+        ::-webkit-scrollbar-thumb:hover {
+            background: rgba(60, 60, 67, 0.48);
+        }
+        html.dark ::-webkit-scrollbar-track {
+            background: transparent;
+        }
+        html.dark ::-webkit-scrollbar-thumb {
+            background: rgba(255, 255, 255, 0.22);
+        }
+        html.dark ::-webkit-scrollbar-thumb:hover {
+            background: rgba(255, 255, 255, 0.38);
+        }
+        input, textarea, select {
+            color: inherit;
+        }
+        html:not(.dark) input, html:not(.dark) textarea, html:not(.dark) select {
+            color: #1d1d1f;
+        }
+        html.dark input:not(.login-input), html.dark textarea:not(.login-input), html.dark select:not(.login-input) {
+            color: #f5f5f7;
+        }
+        .login-input {
+            color: #1d1d1f !important;
+            -webkit-text-fill-color: #1d1d1f !important;
+        }
+        ::placeholder {
+            color: #94a3b8;
+            opacity: 1;
+        }
+        html.dark ::placeholder {
+            color: #64748b;
+        }
+        /* Print Styles */
+        @media print {
+            body {
+                background: white !important;
+                background-image: none !important;
+                color: black !important;
+            }
+            .no-print,
+            #root header,
+            #root aside,
+            #root nav,
+            .sidebar-container,
+            button.no-print-btn {
+                display: none !important;
+            }
+            .print-only {
+                display: block !important;
+            }
+            .print-break-inside-avoid {
+                break-inside: avoid;
+                page-break-inside: avoid;
+            }
+            .print-break-after-page {
+                break-after: page;
+                page-break-after: always;
+            }
+            * {
+                -webkit-print-color-adjust: exact !important;
+                print-color-adjust: exact !important;
+            }
+        }
+    </style>
+</head>
+<body class="selection:bg-gold-400 selection:text-stone-900">
+    <div id="root"></div>
+<script>
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.getRegistrations().then(function(registrations) {
+      for (var i = 0; i < registrations.length; i++) {
+        registrations[i].unregister();
+      }
+    });
+    if ('caches' in window) {
+      caches.keys().then(function(names) {
+        for (var i = 0; i < names.length; i++) caches.delete(names[i]);
+      });
+    }
+  }
+</script>
+<script type="module" src="/index.tsx?v=20261106_lumpsum"></script>
+</body>
+</html>
