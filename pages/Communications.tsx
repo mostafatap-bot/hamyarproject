@@ -21,7 +21,7 @@ import { WorkflowHistoryParticipants, SignaturePreviewCard } from '../src/compon
 import { OfficialLettersList, DossierInitialTab } from '../src/components/communications/OfficialLettersList';
 import { SecretariatDashboard } from '../src/components/communications/SecretariatDashboard';
 import { OfficialLetterModal, OfficialLetterSavePayload } from '../src/components/communications/OfficialLetterModal';
-import { printOfficialLetter } from '../src/components/communications/OfficialLetterPrint';
+import { printOfficialLetter, downloadOfficialLetterPdf } from '../src/components/communications/OfficialLetterPrint';
 import { buildOfficialLetterReportParts } from '../services/dccOriginPrintDispatcher';
 import { OfficialPrintPortal } from '../src/components/common/OfficialPrintPortal';
 import { ProjectMeetingsDashboard } from '../src/components/communications/ProjectMeetingsDashboard';
@@ -30,6 +30,8 @@ import { printMeetingMinutes, MeetingDecisionItem, MeetingAttendeeItem, MeetingP
 import { saveMeetingsStorage, getMeetingsStorage, sanitizeMeetingRecord, safeSetStorage } from '../src/utils/safeStorage';
 import { ProjectMessagingDashboard } from '../src/components/communications/ProjectMessagingDashboard';
 import { generateNextIndicatorNumber, isLetterRegisteredInSecretariat } from '../src/utils/secretariatUtils';
+import { appToast } from '../components/ui';
+import { sanitizeReportHtml } from '../services/officialReportTemplate';
 
 interface MeetingDecision {
   id: string;
@@ -990,6 +992,15 @@ const LetterPreviewModal: React.FC<LetterPreviewModalProps> = ({
             )}
             <button
               type="button"
+              onClick={() => void downloadOfficialLetterPdf(letter, project || undefined)}
+              className="px-3.5 py-2 bg-emerald-600 text-white rounded-xl hover:bg-emerald-500 transition-colors flex items-center gap-1.5 text-xs font-black shadow-sm cursor-pointer"
+              title="ذخیره مستقیم فایل PDF رسمی سربرگ نامه (A4)"
+            >
+              <Download size={15} />
+              <span>ذخیره مستقیم PDF</span>
+            </button>
+            <button
+              type="button"
               onClick={() => printOfficialLetter(letter, project || undefined)}
               className="px-4 py-2 bg-white text-stone-900 rounded-xl hover:bg-amber-400 transition-colors flex items-center gap-1.5 text-xs font-black shadow-sm cursor-pointer"
               title="چاپ مستقیم از طریق پنجره پرینت مرورگر بدون دانلود (Ctrl+P)"
@@ -1103,7 +1114,7 @@ const LetterPreviewModal: React.FC<LetterPreviewModalProps> = ({
                     fontFamily: `${letter.fontFamily || 'Vazirmatn'}, Tahoma, sans-serif`,
                     fontSize: letter.fontSize || '14px'
                   }}
-                  dangerouslySetInnerHTML={{ __html: letter.content }}
+                  dangerouslySetInnerHTML={{ __html: sanitizeReportHtml(letter.content || '') }}
                 />
 
                 {/* 6. Signatures Section */}
@@ -1706,10 +1717,10 @@ export default function Communications({ activeSubTab, onSubTabChange }: Communi
   // In-app Toast feedback (iframe-safe replacement for window.alert)
   const [commToast, setCommToast] = useState<{ text: string; type: 'error' | 'success' | 'info' } | null>(null);
   const showCommToast = (text: string, type: 'error' | 'success' | 'info' = 'info') => {
-    setCommToast({ text, type });
-    setTimeout(() => {
-      setCommToast(prev => (prev?.text === text ? null : prev));
-    }, 4000);
+    if (type === 'success') appToast.success(text);
+    else if (type === 'error') appToast.error(text);
+    else appToast.info(text);
+    setCommToast(null);
   };
 
   // Unified dual-key persistence helper for Official Letters

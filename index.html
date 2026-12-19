@@ -116,29 +116,31 @@
           }
           var metaTheme = document.querySelector('meta[name="theme-color"]');
           if (metaTheme) {
-            metaTheme.setAttribute('content', isDark ? '#161618' : '#f5f5f7');
+            metaTheme.setAttribute('content', isDark ? '#09090b' : '#ffffff');
           }
         } catch (e) {}
       })();
     </script>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Vazirmatn:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Vazirmatn:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
     <style>
         :root {
-            --bg-main: #f5f5f7;
+            --bg-main: #fafafa;
             --bg-card: #ffffff;
-            --border-subtle: rgba(60, 60, 67, 0.14);
-            --text-primary: #1d1d1f;
-            --text-secondary: #6e6e73;
+            --border-subtle: #e4e4e7;
+            --text-primary: #09090b;
+            --text-secondary: #71717a;
         }
         .dark {
-            --bg-main: #121214;
-            --bg-card: #1c1c1e;
-            --border-subtle: rgba(255, 255, 255, 0.12);
-            --text-primary: #f5f5f7;
-            --text-secondary: #98989d;
+            --bg-main: #09090b;
+            --bg-card: #111113;
+            --border-subtle: #27272a;
+            --text-primary: #fafafa;
+            --text-secondary: #a1a1aa;
         }
         body {
-            font-family: 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Inter', 'Vazirmatn', sans-serif;
+            font-family: 'Vazirmatn', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
             background-color: var(--bg-main);
             color: var(--text-primary);
             -webkit-tap-highlight-color: transparent;
@@ -146,23 +148,20 @@
             -moz-osx-font-smoothing: grayscale;
             font-optical-sizing: auto;
             font-synthesis: none;
-            letter-spacing: -0.011em;
         }
         h1, h2, h3, h4, h5, h6 {
-            font-family: 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Inter', 'Vazirmatn', sans-serif;
-            letter-spacing: -0.022em;
+            font-family: 'Vazirmatn', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+            letter-spacing: -0.015em;
             -webkit-font-smoothing: antialiased;
             -moz-osx-font-smoothing: grayscale;
         }
         html:not(.dark) body {
-            background-color: #f5f5f7;
-            background-image: radial-gradient(at 0% 0%, rgba(0, 122, 255, 0.04) 0px, transparent 50%),
-                              radial-gradient(at 100% 100%, rgba(88, 86, 214, 0.04) 0px, transparent 50%);
+            background-color: #fafafa;
         }
         html.dark body {
             background-image: none !important;
-            background-color: #121214 !important;
-            color: #f5f5f7 !important;
+            background-color: #09090b !important;
+            color: #fafafa !important;
         }
         .no-scrollbar::-webkit-scrollbar {
             display: none;
@@ -171,7 +170,6 @@
             -ms-overflow-style: none;
             scrollbar-width: none;
         }
-        /* macOS Overlay Scrollbars */
         ::-webkit-scrollbar {
             width: 6px;
             height: 6px;
@@ -180,40 +178,36 @@
             background: transparent;
         }
         ::-webkit-scrollbar-thumb {
-            background: rgba(60, 60, 67, 0.28);
+            background: rgba(113, 113, 122, 0.25);
             border-radius: 9999px;
         }
         ::-webkit-scrollbar-thumb:hover {
-            background: rgba(60, 60, 67, 0.48);
+            background: rgba(113, 113, 122, 0.45);
         }
         html.dark ::-webkit-scrollbar-track {
             background: transparent;
         }
         html.dark ::-webkit-scrollbar-thumb {
-            background: rgba(255, 255, 255, 0.22);
+            background: rgba(161, 161, 170, 0.22);
         }
         html.dark ::-webkit-scrollbar-thumb:hover {
-            background: rgba(255, 255, 255, 0.38);
+            background: rgba(161, 161, 170, 0.4);
         }
         input, textarea, select {
             color: inherit;
         }
         html:not(.dark) input, html:not(.dark) textarea, html:not(.dark) select {
-            color: #1d1d1f;
+            color: #09090b;
         }
-        html.dark input:not(.login-input), html.dark textarea:not(.login-input), html.dark select:not(.login-input) {
-            color: #f5f5f7;
-        }
-        .login-input {
-            color: #1d1d1f !important;
-            -webkit-text-fill-color: #1d1d1f !important;
+        html.dark input, html.dark textarea, html.dark select {
+            color: #fafafa;
         }
         ::placeholder {
-            color: #94a3b8;
+            color: #a1a1aa;
             opacity: 1;
         }
         html.dark ::placeholder {
-            color: #64748b;
+            color: #71717a;
         }
         /* Print Styles */
         @media print {
@@ -248,7 +242,7 @@
         }
     </style>
 </head>
-<body class="selection:bg-gold-400 selection:text-stone-900">
+<body class="selection:bg-zinc-900 selection:text-white dark:selection:bg-zinc-100 dark:selection:text-zinc-900">
     <div id="root"></div>
 <script>
   if ('serviceWorker' in navigator) {

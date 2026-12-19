@@ -5,9 +5,20 @@ import {
   Project,
   ProjectMinute,
   Statement,
+  VariationOrder,
   WorkflowStatus,
 } from '../types';
 import { WorkflowService } from './workflowService';
+import {
+  compareStatementsSequence,
+  computeAdjustmentChapterValue,
+  computeAdjustmentStatutoryEstimate,
+  evaluateMetreRowFinancials,
+  isAdjustmentRecordApproved,
+  isDocumentArchived,
+  isMinuteAllowedInStatementStatus,
+  isStatementActiveInChain,
+} from './financialCalculationEngine';
 import {
   OfficialEstimateReportParts,
   OfficialPrintOrientation,
@@ -210,6 +221,7 @@ export interface ComputeAdjustmentWorkspaceParams {
   minutes: ProjectMinute[];
   metres: MetreRow[];
   estimates?: EstimateItem[];
+  variations?: VariationOrder[];
   cbsNodes?: any[];
   config: AdjustmentsReportConfig;
   getRowEffectivePrice: (row: any) => number;
@@ -291,13 +303,7 @@ const getDelayTypeLabel = (delayType?: string): string => {
 
 const classifyAdjustmentWorkflow = (adj: AdjustmentRecord) => {
   const st = WorkflowService.getStatus(adj as any);
-  const isApproved =
-    Boolean(adj.isFinalFrozen) ||
-    st === WorkflowStatus.APPROVED_FINAL ||
-    st === WorkflowStatus.APPROVED_BY_EMPLOYER ||
-    st === WorkflowStatus.APPROVED_BY_CONSULTANT ||
-    st === WorkflowStatus.APPROVED_INTERNAL ||
-    (adj.status as any) === 'APPROVED';
+  const isApproved = isAdjustmentRecordApproved(adj);
   const isDraft = st === WorkflowStatus.DRAFT || st === WorkflowStatus.REJECTED;
   const isInReview = !isApproved && !isDraft;
   const label = adj.isFinalFrozen ? 'تایید نهایی / قطعی' : WorkflowService.getStatusLabel(adj as any);
@@ -314,50 +320,18 @@ const calculateChapterAdjustmentValue = (
   capIdx?: number,
   starredPortionAmount?: number,
   starredBaseIndexOverride?: number,
-) => {
-  if (!baseIdx || baseIdx <= 0) {
-    return {
-      val: 0,
-      effectivePerfIdx: perfIdx,
-      hasCapApplied: false,
-      hasStarredOverrideApplied: false,
-    };
-  }
-  const hasCapApplied = Boolean(
-    delayType === 'UNAUTHORIZED_DELAY' && capIdx && capIdx > 0 && perfIdx > capIdx,
-  );
-  const effectivePerfIdx =
-    delayType === 'UNAUTHORIZED_DELAY' && capIdx && capIdx > 0
-      ? Math.min(perfIdx, capIdx)
-      : perfIdx;
-
-  if (
-    starredPortionAmount &&
-    starredPortionAmount > 0 &&
-    starredBaseIndexOverride &&
-    starredBaseIndexOverride > 0 &&
-    amount > 0
-  ) {
-    const clampedStarred = Math.min(amount, starredPortionAmount);
-    const normalAmount = Math.max(0, amount - clampedStarred);
-    const normalAdj = normalAmount * (effectivePerfIdx / baseIdx - 1) * ratio * coeff;
-    const starredAdj =
-      clampedStarred * (effectivePerfIdx / starredBaseIndexOverride - 1) * ratio * coeff;
-    return {
-      val: normalAdj + starredAdj,
-      effectivePerfIdx,
-      hasCapApplied,
-      hasStarredOverrideApplied: true,
-    };
-  }
-
-  return {
-    val: amount * (effectivePerfIdx / baseIdx - 1) * ratio * coeff,
-    effectivePerfIdx,
-    hasCapApplied,
-    hasStarredOverrideApplied: false,
-  };
-};
+) =>
+  computeAdjustmentChapterValue({
+    amount,
+    baseIdx,
+    perfIdx,
+    ratio,
+    coeff,
+    delayType,
+    capIdx,
+    starredPortionAmount,
+    starredBaseIndexOverride,
+  });
 
 export const computeAdjustmentWorkspace = ({
   targetAdjustment,
@@ -365,8 +339,10 @@ export const computeAdjustmentWorkspace = ({
   selectedProjectId,
   adjustments,
   statements,
+  minutes = [],
   metres,
   estimates = [],
+  variations = [],
   cbsNodes = [],
   config,
   getRowEffectivePrice,
@@ -404,9 +380,9 @@ export const computeAdjustmentWorkspace = ({
       (s) =>
         s &&
         String(s.projectId) === String(selectedProjectId) &&
-        !(s as any).isArchived,
+        isStatementActiveInChain(s),
     )
-    .sort((a, b) => parsePersianNum(a.number) - parsePersianNum(b.number));
+    .sort(compareStatementsSequence);
 
   const projectAdjustmentsAll = (adjustments || [])
     .filter(
@@ -442,8 +418,27 @@ export const computeAdjustmentWorkspace = ({
   }
 
   const projEstimates = (estimates || []).filter(
-    (e) => String(e.projectId) === String(selectedProjectId) && !(e as any).isArchived,
+    (e) => String(e.projectId) === String(selectedProjectId) && !isDocumentArchived(e),
   );
+
+  let projVariations: VariationOrder[] = (variations || []).filter(
+    (v) => v && String(v.projectId) === String(selectedProjectId) && !isDocumentArchived(v),
+  );
+  if (projVariations.length === 0) {
+    try {
+      const rawVars = localStorage.getItem('hamyar_variations');
+      if (rawVars) {
+        const parsedVars = JSON.parse(rawVars);
+        if (Array.isArray(parsedVars)) {
+          projVariations = parsedVars.filter(
+            (v: any) => v && String(v.projectId) === String(selectedProjectId) && !isDocumentArchived(v),
+          );
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
 
   // Cache chapter breakdowns per (statementId + excludeInvoice)
   interface StmtBreakdownCache {
@@ -482,29 +477,50 @@ export const computeAdjustmentWorkspace = ({
     }
 
     if (stmt.selectedMinuteIds && stmt.selectedMinuteIds.length > 0) {
-      const currentNum = parsePersianNum(stmt.number);
-      const projWbsStmts = allCombinedStatements.filter(
-        (s) =>
-          s.projectId === stmt.projectId &&
-          !(s as any).isArchived &&
-          s.selectedMinuteIds &&
-          s.selectedMinuteIds.length > 0,
+      const projWbsStmts = allCombinedStatements
+        .filter(
+          (s) =>
+            s &&
+            String(s.projectId) === String(stmt.projectId) &&
+            isStatementActiveInChain(s) &&
+            s.selectedMinuteIds &&
+            s.selectedMinuteIds.length > 0,
+        )
+        .sort(compareStatementsSequence);
+
+      const allowedMinuteIds = new Set<string>(
+        (minutes || [])
+          .filter(
+            (min: any) =>
+              min &&
+              String(min.projectId || '') === String(stmt.projectId || '') &&
+              isMinuteAllowedInStatementStatus(min, isCBS),
+          )
+          .map((min: any) => String(min.id)),
       );
+      const isMinuteEligible = (mid: string) =>
+        allowedMinuteIds.size === 0 || allowedMinuteIds.has(String(mid));
 
       const currentMinuteIds = new Set<string>();
       const prevMinuteIds = new Set<string>();
 
       projWbsStmts.forEach((s) => {
-        const num = parsePersianNum(s.number);
-        if (num <= currentNum) {
-          s.selectedMinuteIds?.forEach((id: string) => currentMinuteIds.add(id));
+        const cmp = compareStatementsSequence(s, stmt);
+        if (s.id === stmt.id || cmp <= 0) {
+          s.selectedMinuteIds?.forEach((id: string) => {
+            if (isMinuteEligible(id)) currentMinuteIds.add(id);
+          });
         }
-        if (num < currentNum) {
-          s.selectedMinuteIds?.forEach((id: string) => prevMinuteIds.add(id));
+        if (s.id !== stmt.id && cmp < 0) {
+          s.selectedMinuteIds?.forEach((id: string) => {
+            if (isMinuteEligible(id)) prevMinuteIds.add(id);
+          });
         }
       });
       if (currentMinuteIds.size === 0) {
-        stmt.selectedMinuteIds.forEach((id: string) => currentMinuteIds.add(id));
+        stmt.selectedMinuteIds.forEach((id: string) => {
+          if (isMinuteEligible(id)) currentMinuteIds.add(id);
+        });
       }
 
       let excludedInvoiceAmount = 0;
@@ -515,19 +531,44 @@ export const computeAdjustmentWorkspace = ({
       const starredCurrMap = new Map<string, number>();
       const starredPrevMap = new Map<string, number>();
 
+      const evalCtx = {
+        project,
+        projectId: String(stmt.projectId || selectedProjectId || ''),
+        estimates: projEstimates,
+        variations: projVariations,
+      };
+
+      const computeRowAdjustmentAmount = (m: any): { amount: number; held: boolean } => {
+        const evaluated = evaluateMetreRowFinancials(m, evalCtx, {
+          quantityMode: 'ACTIVE',
+          overrideUnitPrice: getRowEffectivePrice(m),
+        });
+        if (evaluated.isHeldForUnapprovedNewPrice) {
+          return { amount: 0, held: true };
+        }
+        const multipliers = (getMultipliers as any)(
+          m.itemCode,
+          m.itemType || 'NORMAL',
+          m.independentCoefficient || 1,
+          {
+            isUnbudgetedBasePriceListItem: evaluated.isUnbudgetedBaseItem,
+            priceListId: m.priceListId,
+          },
+        );
+        return {
+          amount: m.partialTotal * evaluated.unitPrice * (multipliers?.total || 1),
+          held: false,
+        };
+      };
+
       currentMinuteIds.forEach((minId: string) => {
         const associatedMetres = metres.filter(
-          (m) => m.minuteId === minId && !(m as any).isArchived,
+          (m) => m.minuteId === minId && !isDocumentArchived(m),
         );
         associatedMetres.forEach((m) => {
           const itemType = String(m.itemType || 'NORMAL').toUpperCase();
-          const price = getRowEffectivePrice(m);
-          const multipliers = getMultipliers(
-            m.itemCode,
-            m.itemType || 'NORMAL',
-            m.independentCoefficient || 1,
-          );
-          const amount = m.partialTotal * price * (multipliers?.total || 1);
+          const { amount, held } = computeRowAdjustmentAmount(m);
+          if (held) return;
 
           if (!prevMinuteIds.has(minId)) {
             if (itemType === 'INVOICE') excludedInvoiceAmount += amount;
@@ -556,11 +597,14 @@ export const computeAdjustmentWorkspace = ({
 
       prevMinuteIds.forEach((minId: string) => {
         const associatedMetres = metres.filter(
-          (m) => m.minuteId === minId && !(m as any).isArchived,
+          (m) => m.minuteId === minId && !isDocumentArchived(m),
         );
         associatedMetres.forEach((m) => {
           const itemType = String(m.itemType || 'NORMAL').toUpperCase();
           if (excludeInvoice && itemType === 'INVOICE') return;
+
+          const { amount, held } = computeRowAdjustmentAmount(m);
+          if (held) return;
 
           const chapter = cleanChapterCode(m.itemCode);
           const disc = detectDiscipline(
@@ -571,14 +615,6 @@ export const computeAdjustmentWorkspace = ({
           const compKey = makeCompositeChapterKey(disc.key, chapter);
 
           compositeSet.add(compKey);
-          const price = getRowEffectivePrice(m);
-          const multipliers = getMultipliers(
-            m.itemCode,
-            m.itemType || 'NORMAL',
-            m.independentCoefficient || 1,
-          );
-          const amount = m.partialTotal * price * (multipliers?.total || 1);
-
           prevChapterMap.set(compKey, (prevChapterMap.get(compKey) || 0) + amount);
           prevChapterMap.set(chapter, (prevChapterMap.get(chapter) || 0) + amount);
 
@@ -596,7 +632,7 @@ export const computeAdjustmentWorkspace = ({
         netMap.set(key, (currentChapterMap.get(key) || 0) - (prevChapterMap.get(key) || 0));
         starredNetMap.set(
           key,
-          Math.max(0, (starredCurrMap.get(key) || 0) - (starredPrevMap.get(key) || 0)),
+          (starredCurrMap.get(key) || 0) - (starredPrevMap.get(key) || 0),
         );
       });
 
@@ -796,6 +832,10 @@ export const computeAdjustmentWorkspace = ({
       | 'PROVISIONAL'
       | 'FINAL'
       | 'DIFFERENTIAL';
+    const frozenSnap =
+      rec.isFinalFrozen && rec.financialSnapshot?.isFrozenSnapshot
+        ? rec.financialSnapshot
+        : null;
 
     let grossTotal = 0;
     let totalWeightedWork = 0;
@@ -812,42 +852,58 @@ export const computeAdjustmentWorkspace = ({
           idx.chapterCode,
           idx.discipline,
         );
+        const compKey = makeCompositeChapterKey(disciplineKey, chapterCode);
         const discInfo =
           KNOWN_DISCIPLINES.find((d) => d.key === disciplineKey) || KNOWN_DISCIPLINES[0];
 
-        const { periodAmt, currCum, prevCum, starredAmt } = getEffectiveAmountAndCum(
-          idx.chapterCode,
-          disciplineKey,
-          bd,
+        const snapLine = frozenSnap?.chapterLines?.find(
+          (l) =>
+            l.periodId === period.id &&
+            (l.chapterCode === idx.chapterCode || l.chapterCode === compKey),
         );
+
+        const liveAmounts = getEffectiveAmountAndCum(idx.chapterCode, disciplineKey, bd);
+        const periodAmt = snapLine ? snapLine.periodWorkAmount : liveAmounts.periodAmt;
+        const currCum = snapLine ? snapLine.currCumulativeWork : liveAmounts.currCum;
+        const prevCum = snapLine ? snapLine.prevCumulativeWork : liveAmounts.prevCum;
+        const starredAmt = snapLine ? snapLine.starredPortionAmount : liveAmounts.starredAmt;
+
+        const effectiveStarredBase =
+          snapLine?.starredBaseIndex ??
+          (idx.starredBaseIndex && idx.starredBaseIndex > 0
+            ? idx.starredBaseIndex
+            : rec.starredBaseIndexOverride);
+
+        const baseIdxVal = snapLine ? snapLine.baseIndex : Number(idx.baseIndex) || 0;
+        const perfIdxVal = snapLine ? snapLine.performanceIndex : Number(idx.performanceIndex) || 0;
+        const capIdxVal = snapLine ? snapLine.capIndex : idx.capIndex;
 
         const calcRes = calculateChapterAdjustmentValue(
           periodAmt,
-          Number(idx.baseIndex) || 0,
-          Number(idx.performanceIndex) || 0,
+          baseIdxVal,
+          perfIdxVal,
           ratio,
           coeff,
           delayType,
-          idx.capIndex,
+          capIdxVal,
           starredAmt,
-          rec.starredBaseIndexOverride,
+          effectiveStarredBase,
         );
+
+        const rowVal = snapLine ? snapLine.adjustmentAmount : calcRes.val;
+        const rowEffPerf = snapLine ? snapLine.effectivePerfIndex : calcRes.effectivePerfIdx;
 
         const periodShareWork = periodAmt * ratio;
         totalWeightedWork += periodShareWork;
         periodWeightedWorkSum += periodShareWork;
-        grossTotal += calcRes.val;
-        periodAdjustmentSum += calcRes.val;
+        grossTotal += rowVal;
+        periodAdjustmentSum += rowVal;
 
-        if (idx.baseIndex > 0) {
-          weightedRawGrowthSum +=
-            periodShareWork * (calcRes.effectivePerfIdx / idx.baseIndex - 1);
+        if (baseIdxVal > 0) {
+          weightedRawGrowthSum += periodShareWork * (rowEffPerf / baseIdxVal - 1);
         }
 
-        const kFactor =
-          idx.baseIndex > 0
-            ? (calcRes.effectivePerfIdx / idx.baseIndex - 1) * coeff
-            : 0;
+        const kFactor = baseIdxVal > 0 ? (rowEffPerf / baseIdxVal - 1) * coeff : 0;
 
         return {
           periodId: period.id,
@@ -863,14 +919,16 @@ export const computeAdjustmentWorkspace = ({
           currCumulativeWork: currCum,
           periodWorkAmount: periodAmt,
           starredPortionAmount: starredAmt,
-          baseIndex: Number(idx.baseIndex) || 0,
-          performanceIndex: Number(idx.performanceIndex) || 0,
-          capIndex: idx.capIndex,
-          effectivePerfIndex: calcRes.effectivePerfIdx,
-          starredBaseIndexOverride: rec.starredBaseIndexOverride,
+          baseIndex: baseIdxVal,
+          performanceIndex: perfIdxVal,
+          capIndex: capIdxVal,
+          effectivePerfIndex: rowEffPerf,
+          starredBaseIndexOverride: effectiveStarredBase,
           kFactor,
-          adjustmentAmount: calcRes.val,
-          hasStarredOverrideApplied: calcRes.hasStarredOverrideApplied,
+          adjustmentAmount: rowVal,
+          hasStarredOverrideApplied:
+            calcRes.hasStarredOverrideApplied ||
+            Boolean(effectiveStarredBase && effectiveStarredBase > 0 && Math.abs(starredAmt) > 0),
           hasCapApplied: calcRes.hasCapApplied,
         };
       });
@@ -888,15 +946,25 @@ export const computeAdjustmentWorkspace = ({
     });
 
     const flatRows = periodGroups.flatMap((g) => g.rows);
-    const grossAdjustment = Math.round(grossTotal);
-    const deductedProvisional =
-      adjType === 'FINAL' || adjType === 'DIFFERENTIAL'
-        ? Math.round(Number(rec.deductedProvisionalAmount) || 0)
-        : 0;
-    const netPayableAdjustment = grossAdjustment - deductedProvisional;
-    const weightedAverageK = totalWeightedWork > 0 ? grossTotal / totalWeightedWork : 0;
-    const weightedIndexGrowthPercent =
-      totalWeightedWork > 0 ? (weightedRawGrowthSum / totalWeightedWork) * 100 : 0;
+    const grossAdjustment = frozenSnap ? frozenSnap.grossAdjustment : Math.round(grossTotal);
+    const deductedProvisional = frozenSnap
+      ? frozenSnap.deductedProvisional
+      : adjType === 'FINAL' || adjType === 'DIFFERENTIAL'
+      ? Math.round(Number(rec.deductedProvisionalAmount) || 0)
+      : 0;
+    const netPayableAdjustment = frozenSnap
+      ? frozenSnap.netPayableAdjustment
+      : grossAdjustment - deductedProvisional;
+    const weightedAverageK = frozenSnap
+      ? frozenSnap.weightedAverageK
+      : totalWeightedWork !== 0
+      ? grossTotal / totalWeightedWork
+      : 0;
+    const weightedIndexGrowthPercent = frozenSnap
+      ? frozenSnap.weightedIndexGrowthPercent
+      : totalWeightedWork !== 0
+      ? (weightedRawGrowthSum / totalWeightedWork) * 100
+      : 0;
 
     const priorCumulativeAdj = runningCumulativeAdj;
     const currCumulativeAdj = priorCumulativeAdj + netPayableAdjustment;
@@ -904,6 +972,7 @@ export const computeAdjustmentWorkspace = ({
 
     const liveStatementNetWork = Math.round(bd.totalNetPeriod);
     const isOutOfSync =
+      !frozenSnap &&
       rec.recordedStatementNetAmount !== undefined &&
       Math.abs(rec.recordedStatementNetAmount - liveStatementNetWork) > 10;
 
@@ -920,9 +989,15 @@ export const computeAdjustmentWorkspace = ({
       isDraft: wfMeta.isDraft,
       periodGroups,
       flatRows,
-      totalBaseWorkAmount: Math.round(totalWeightedWork),
-      excludedInvoiceAmount: Math.round(bd.excludedInvoiceAmount),
-      starredTotalAmount: Math.round(bd.starredAmount),
+      totalBaseWorkAmount: frozenSnap
+        ? frozenSnap.totalBaseWorkAmount
+        : Math.round(totalWeightedWork),
+      excludedInvoiceAmount: frozenSnap
+        ? frozenSnap.excludedInvoiceAmount
+        : Math.round(bd.excludedInvoiceAmount),
+      starredTotalAmount: frozenSnap
+        ? frozenSnap.starredTotalAmount
+        : Math.round(bd.starredAmount),
       grossAdjustment,
       deductedProvisional,
       netPayableAdjustment,
@@ -974,9 +1049,12 @@ export const computeAdjustmentWorkspace = ({
   let finalCount = 0;
   let provisionalCount = 0;
   let differentialCount = 0;
-  let totalWeightedWorkAll = 0;
   let totalNetAll = 0;
-  let totalWeightedGrowthAll = 0;
+  // Deduplicate base work & weighted index growth per statementId (prefer FINAL/DIFFERENTIAL over PROVISIONAL)
+  const stmtPrimaryWorkMap = new Map<
+    string,
+    { baseWork: number; weightedGrowth: number; priority: number }
+  >();
 
   filteredBreakdowns.forEach((b) => {
     if (b.isApproved) approvedAdjustmentTotal += b.netPayableAdjustment;
@@ -987,20 +1065,36 @@ export const computeAdjustmentWorkspace = ({
     else if (b.adjType === 'DIFFERENTIAL') differentialCount += 1;
     else finalCount += 1;
 
-    if (b.totalBaseWorkAmount > 0) {
-      totalWeightedWorkAll += b.totalBaseWorkAmount;
-      totalNetAll += b.netPayableAdjustment;
-      totalWeightedGrowthAll +=
-        b.totalBaseWorkAmount * (b.weightedIndexGrowthPercent / 100);
+    totalNetAll += b.netPayableAdjustment;
+
+    if (b.totalBaseWorkAmount !== 0) {
+      const stmtKey = String(b.record.statementId || b.record.id);
+      const priority = b.adjType === 'PROVISIONAL' ? 1 : 2;
+      const existing = stmtPrimaryWorkMap.get(stmtKey);
+      if (!existing || priority >= existing.priority) {
+        stmtPrimaryWorkMap.set(stmtKey, {
+          baseWork: b.totalBaseWorkAmount,
+          weightedGrowth:
+            b.totalBaseWorkAmount * (b.weightedIndexGrowthPercent / 100),
+          priority,
+        });
+      }
     }
+  });
+
+  let totalWeightedWorkAll = 0;
+  let totalWeightedGrowthAll = 0;
+  stmtPrimaryWorkMap.forEach((entry) => {
+    totalWeightedWorkAll += entry.baseWork;
+    totalWeightedGrowthAll += entry.weightedGrowth;
   });
 
   const initialBudget = Number(
     project?.initialBudget || (project as any)?.baseBudget || 0,
   );
-  const avgProjectK = totalWeightedWorkAll > 0 ? totalNetAll / totalWeightedWorkAll : 0;
+  const avgProjectK = totalWeightedWorkAll !== 0 ? totalNetAll / totalWeightedWorkAll : 0;
   const avgProjectGrowthPercent =
-    totalWeightedWorkAll > 0 ? (totalWeightedGrowthAll / totalWeightedWorkAll) * 100 : 0;
+    totalWeightedWorkAll !== 0 ? (totalWeightedGrowthAll / totalWeightedWorkAll) * 100 : 0;
   const ratioToContractPercent =
     initialBudget > 0 ? (approvedAdjustmentTotal / initialBudget) * 100 : 0;
 
@@ -1333,12 +1427,12 @@ export const computeAdjustmentWorkspace = ({
 const ADJUSTMENT_CUSTOM_CSS = `
   <style>
     .adj-section-title {
-      font-size: 10.5px;
+      font-size: 9.8px;
       font-weight: 800;
       color: #0f172a;
-      border-bottom: 1.5px solid #0f172a;
-      padding-bottom: 4px;
-      margin: 13px 0 8px 0;
+      border-bottom: 1.3px solid #0f172a;
+      padding-bottom: 2px;
+      margin: 5px 0 3px 0;
       display: flex;
       justify-content: space-between;
       align-items: center;
@@ -1346,49 +1440,49 @@ const ADJUSTMENT_CUSTOM_CSS = `
     .adj-kpi-grid {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 6px;
-      margin: 8px 0 10px 0;
+      gap: 4px;
+      margin: 3px 0 4px 0;
     }
     .adj-kpi-card {
       border: 1px solid #cbd5e1;
-      border-radius: 4px;
-      padding: 7px 9px;
+      border-radius: 3px;
+      padding: 4px 6px;
       background: #f8fafc;
     }
     .adj-kpi-lbl {
-      font-size: 8.5px;
+      font-size: 7.8px;
       font-weight: 700;
       color: #475569;
-      margin-bottom: 3px;
+      margin-bottom: 1px;
     }
     .adj-kpi-val {
-      font-size: 11px;
+      font-size: 10px;
       font-weight: 800;
       color: #0f172a;
       font-variant-numeric: tabular-nums;
     }
     .adj-kpi-sub {
-      font-size: 8px;
+      font-size: 7.4px;
       color: #64748b;
-      margin-top: 2px;
+      margin-top: 1px;
       font-variant-numeric: tabular-nums;
     }
     .adj-meta-banner {
       border: 1px solid #334155;
       background: #f8fafc;
-      padding: 7px 10px;
-      border-radius: 4px;
-      margin: 8px 0;
-      font-size: 8.8px;
-      line-height: 1.7;
+      padding: 3.5px 7px;
+      border-radius: 3px;
+      margin: 3px 0;
+      font-size: 8.2px;
+      line-height: 1.38;
       color: #0f172a;
     }
     .adj-period-banner {
-      margin-top: 10px;
-      padding: 6px 9px;
-      border: 1.5px solid #0f172a;
+      margin-top: 4px;
+      padding: 3px 7px;
+      border: 1.3px solid #0f172a;
       background: #f1f5f9;
-      font-size: 9.5px;
+      font-size: 8.8px;
       font-weight: 800;
       color: #0f172a;
       display: flex;
@@ -1399,8 +1493,8 @@ const ADJUSTMENT_CUSTOM_CSS = `
     .adj-table {
       width: 100%;
       border-collapse: collapse;
-      margin-top: 6px;
-      font-size: 8.5px;
+      margin-top: 2px;
+      font-size: 8px;
       page-break-inside: auto;
     }
     .adj-table thead {
@@ -1415,16 +1509,16 @@ const ADJUSTMENT_CUSTOM_CSS = `
       color: #0f172a;
       font-weight: 800;
       border: 1px solid #334155;
-      padding: 5px 4px;
+      padding: 2.5px 3.5px;
       text-align: center;
-      line-height: 1.35;
+      line-height: 1.22;
     }
     .adj-table td {
       border: 1px solid #64748b;
-      padding: 4px 4px;
+      padding: 2.5px 3.5px;
       color: #0f172a;
       vertical-align: middle;
-      line-height: 1.38;
+      line-height: 1.25;
       font-variant-numeric: tabular-nums;
     }
     .adj-table tbody tr:nth-child(even) td {
@@ -1432,59 +1526,61 @@ const ADJUSTMENT_CUSTOM_CSS = `
     }
     .adj-table tfoot td {
       background: #f1f5f9;
-      border: 1.5px solid #0f172a;
+      border: 1.3px solid #0f172a;
       font-weight: 800;
-      padding: 6px 5px;
+      padding: 3.5px 4px;
       color: #0f172a;
     }
     .adj-settlement-box {
-      border: 1.5px solid #0f172a;
-      border-radius: 4px;
-      margin: 10px 0;
+      border: 1.3px solid #0f172a;
+      border-radius: 3px;
+      margin: 4px 0;
       overflow: hidden;
       page-break-inside: avoid;
     }
     .adj-settlement-title {
       background: #e2e8f0;
       color: #0f172a;
-      font-size: 9.5px;
+      font-size: 8.8px;
       font-weight: 800;
-      padding: 6px 10px;
+      padding: 3px 7px;
       border-bottom: 1px solid #334155;
     }
     .adj-settlement-grid {
       width: 100%;
       border-collapse: collapse;
-      font-size: 9px;
+      font-size: 8.3px;
     }
     .adj-settlement-grid td {
       border-bottom: 1px solid #cbd5e1;
-      padding: 5px 10px;
+      padding: 2.5px 7px;
       font-variant-numeric: tabular-nums;
     }
     .adj-settlement-grid tr:last-child td {
       border-bottom: 0;
       background: #f1f5f9;
       font-weight: 800;
-      font-size: 9.5px;
+      font-size: 8.8px;
     }
     .adj-words-box {
-      margin-top: 8px;
+      margin-top: 3px;
       border: 1px solid #334155;
-      border-radius: 4px;
-      padding: 7px 10px;
+      border-radius: 3px;
+      padding: 3.5px 7px;
       background: #f8fafc;
-      font-size: 9px;
-      line-height: 1.7;
+      font-size: 8.3px;
+      line-height: 1.4;
       color: #0f172a;
     }
     .num-cell {
-      text-align: center;
+      text-align: center !important;
+      vertical-align: middle !important;
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
     }
     .desc-cell {
-      text-align: right;
+      text-align: center !important;
+      vertical-align: middle !important;
     }
     .code-cell {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -1504,8 +1600,8 @@ const ADJUSTMENT_CUSTOM_CSS = `
       display: inline-block;
       border: 1px solid #475569;
       border-radius: 3px;
-      padding: 1px 5px;
-      font-size: 7.5px;
+      padding: 0.5px 4px;
+      font-size: 7.2px;
       font-weight: 700;
       background: #ffffff;
     }
@@ -1677,13 +1773,19 @@ const renderSingleCalculationHtml = (
 
   const rec = bd.record;
   const stmt = bd.linkedStatement;
+  const hasPerChapterStarredOverride = bd.flatRows.some((r) => r.hasStarredOverrideApplied);
   const hasAnyStarredOverride = Boolean(
-    rec.starredBaseIndexOverride && rec.starredBaseIndexOverride > 0,
+    (rec.starredBaseIndexOverride && rec.starredBaseIndexOverride > 0) ||
+      hasPerChapterStarredOverride,
   );
+  const hasFrozenSnapshot = Boolean(rec.isFinalFrozen && rec.financialSnapshot?.isFrozenSnapshot);
   const showCapCol =
     config.includeDelayAndCapInfo && bd.delayType === 'UNAUTHORIZED_DELAY';
   const showCumCols = config.includeCumulativeChainCols;
-  const showStarredCol = config.includeStarredBreakdown && bd.starredTotalAmount > 0;
+  const showStarredCol =
+    config.includeStarredBreakdown &&
+    (Math.abs(bd.starredTotalAmount) > 0 ||
+      bd.flatRows.some((r) => Math.abs(r.starredPortionAmount) > 0));
 
   const metaBanner = `
     <div class="adj-meta-banner">
@@ -1697,7 +1799,8 @@ const renderSingleCalculationHtml = (
       <strong>کل روزهای دوره کارکرد:</strong> ${(rec.totalDays || 30).toLocaleString('fa-IR')} روز &nbsp;|&nbsp;
       <strong>وضعیت مدت پیمان:</strong> ${escapeHtml(bd.delayTypeLabel)}
       ${rec.excludeInvoiceItems !== false ? ` &nbsp;|&nbsp; <strong>اقلام فاکتوری:</strong> کسر خودکار (${formatFaCurrency(bd.excludedInvoiceAmount)} ${escapeHtml(currency)})` : ''}
-      ${hasAnyStarredOverride ? ` &nbsp;|&nbsp; <strong>شاخص مبنای اقلام ستاره‌دار:</strong> ${formatFaNumber(rec.starredBaseIndexOverride || 0, 2)} (${escapeHtml(rec.starredBasePeriodTitle || 'توافقی')})` : ''}
+      ${hasAnyStarredOverride ? ` &nbsp;|&nbsp; <strong>شاخص مبنای اقلام ستاره‌دار (I₀*):</strong> ${rec.starredBaseIndexOverride && rec.starredBaseIndexOverride > 0 ? `${formatFaNumber(rec.starredBaseIndexOverride, 2)} (${escapeHtml(rec.starredBasePeriodTitle || 'توافقی')})` : 'اختصاصی به تفکیک هر فصل'}` : ''}
+      ${hasFrozenSnapshot ? ` &nbsp;|&nbsp; <strong>وضعیت اسنپ‌شات مالی:</strong> قفل‌شده و غیرقابل تغییر` : ''}
     </div>
   `;
 
@@ -1751,10 +1854,10 @@ const renderSingleCalculationHtml = (
                           <td class="num-cell">${formatFaCurrency(r.periodWorkAmount)}</td>
                           ${
                             showStarredCol
-                              ? `<td class="num-cell">${r.starredPortionAmount > 0 ? formatFaCurrency(r.starredPortionAmount) : '۰'}</td>`
+                              ? `<td class="num-cell">${Math.abs(r.starredPortionAmount) > 0 ? formatSignedCurrency(r.starredPortionAmount) : '۰'}</td>`
                               : ''
                           }
-                          <td class="num-cell">${formatFaNumber(r.baseIndex, 2)}${r.hasStarredOverrideApplied ? ` / ${formatFaNumber(r.starredBaseIndexOverride || 0, 2)}` : ''}</td>
+                          <td class="num-cell">${formatFaNumber(r.baseIndex, 2)}${r.hasStarredOverrideApplied ? ` / I₀*:${formatFaNumber(r.starredBaseIndexOverride || 0, 2)}` : ''}</td>
                           <td class="num-cell">${formatFaNumber(r.performanceIndex, 2)}</td>
                           ${
                             showCapCol
@@ -1778,6 +1881,18 @@ const renderSingleCalculationHtml = (
             `;
           })
           .join('');
+
+  const statutory = computeAdjustmentStatutoryEstimate(bd.netPayableAdjustment, project);
+  const statutoryDetailsParts = [
+    `حسن انجام کار (${formatFaNumber(statutory.goodPerformancePct, 1)}٪): ${formatFaCurrency(statutory.goodPerformanceDeduction)}`,
+    `بیمه (${formatFaNumber(statutory.insurancePct, 1)}٪): ${formatFaCurrency(statutory.insuranceDeduction)}`,
+  ];
+  if (statutory.taxDeduction > 0) {
+    statutoryDetailsParts.push(`مالیات (${formatFaNumber(statutory.taxPct, 1)}٪): ${formatFaCurrency(statutory.taxDeduction)}`);
+  }
+  if (statutory.vatAmount > 0) {
+    statutoryDetailsParts.push(`ارزش افزوده (${formatFaNumber(statutory.vatPct, 1)}٪): +${formatFaCurrency(statutory.vatAmount)}`);
+  }
 
   const settlementBox = `
     <div class="adj-settlement-box">
@@ -1808,6 +1923,14 @@ const renderSingleCalculationHtml = (
           <td>خالص مبلغ تعدیل قابل پرداخت این دوره</td>
           <td style="text-align:left; font-size:10.5px;">${formatSignedCurrency(bd.netPayableAdjustment)} ${escapeHtml(currency)}</td>
         </tr>
+        ${
+          bd.netPayableAdjustment > 0
+            ? `<tr>
+                <td style="font-size:8.5px; color:#44403c;">برآورد کسور قانونی ماده ۳۷ (بدون کسر پیش‌پرداخت) — ${escapeHtml(statutoryDetailsParts.join(' · '))}</td>
+                <td style="text-align:left; font-weight:800; color:#065f46;">برآورد خالص نقدی: ${formatFaCurrency(statutory.estimatedNetCashPayable)} ${escapeHtml(currency)}</td>
+              </tr>`
+            : ''
+        }
       </table>
     </div>
     <div class="adj-words-box">
@@ -2120,8 +2243,16 @@ export const buildOfficialAdjustmentReportParts = (
 // =====================================================================
 
 const escapeCsvCell = (val: unknown): string => {
-  const s = String(val ?? '');
-  if (s.includes(',') || s.includes('"') || s.includes('\n')) {
+  let s = String(val ?? '');
+  const trimmedStart = s.replace(/^[\u200B\u200C\u200D\uFEFF\s]+/, '');
+  const isPureSignedNumber = /^[+-]\d+(?:[.,]\d+)?%?$/.test(trimmedStart);
+  if (
+    trimmedStart.length > 0 &&
+    (/^[=@\t\r]/.test(trimmedStart) || (/^[+-]/.test(trimmedStart) && !isPureSignedNumber))
+  ) {
+    s = `'${s}`;
+  }
+  if (s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r')) {
     return `"${s.replace(/"/g, '""')}"`;
   }
   return s;
@@ -2282,14 +2413,21 @@ export const exportAdjustmentReportCsv = (
         'خالص کارکرد دوره (ΔM)',
         'سهم ستاره‌دار',
         'شاخص مبنا (I0)',
+        'شاخص مبنای ستاره‌دار (I0*)',
         'شاخص دوره (I)',
         'شاخص سقف مجاز',
         'ضریب تعدیل فصل (Kf %)',
         'مبلغ تعدیل فصل',
+        'وضعیت اسنپ‌شات',
       ]
         .map(escapeCsvCell)
         .join(','),
     );
+    const snapshotStatusLabel =
+      ws.targetBreakdown?.record.isFinalFrozen &&
+      ws.targetBreakdown?.record.financialSnapshot?.isFrozenSnapshot
+        ? 'اسنپ‌شات مصوب'
+        : 'محاسبه زنده';
     (ws.targetBreakdown?.flatRows || []).forEach((r, idx) => {
       lines.push(
         [
@@ -2304,10 +2442,12 @@ export const exportAdjustmentReportCsv = (
           Math.round(r.periodWorkAmount),
           Math.round(r.starredPortionAmount),
           r.baseIndex,
+          r.starredBaseIndexOverride ?? '',
           r.performanceIndex,
           r.capIndex ?? r.performanceIndex,
           (r.kFactor * 100).toFixed(2),
           Math.round(r.adjustmentAmount),
+          snapshotStatusLabel,
         ]
           .map(escapeCsvCell)
           .join(','),

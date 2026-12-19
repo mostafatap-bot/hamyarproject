@@ -17,12 +17,15 @@ import {
   Check,
   Clock,
   FileCheck2,
+  Loader2,
 } from 'lucide-react';
+import { motion, AnimatePresence } from 'framer-motion';
 import { WorkflowService } from '../../../services/workflowService';
 import { SystemAdminService } from '../../../services/systemAdminService';
 import { SystemUser, OrganizationType } from '../../../systemAdminTypes';
 import { WorkflowAction, WorkflowStatus } from '../../../types';
 import { formatUserDisplayFormal } from '../../utils/userFormatter';
+import { BUTTON_TAP_EFFECT, SPRING_UNIFIED } from '../../../components/ui';
 
 // ============================================================================
 // 1. LIVE CUSTODY & INTERACTIVE LOCK PILL
@@ -124,18 +127,26 @@ export const WorkflowPipelineStepper: React.FC<WorkflowPipelineStepperProps> = (
 }) => {
   if (!item) return null;
   const status = String(WorkflowService.getStatus(item) || '');
+  const isTechWorkPermit =
+    'contractorDcc' in item ||
+    String(item.module || '').toUpperCase() === 'PERMITS';
+
   const isRejected =
     status === WorkflowStatus.REJECTED ||
     status === 'REJECTED_BY_CONSULTANT' ||
     status === 'REJECTED_BY_EMPLOYER';
 
-  // Determine current stage index (0..3) and whether stage 3 is completed
-  let activeStage = 0;
-  const isFinalApproved =
-    Boolean(item.isFinalFrozen) ||
-    status === WorkflowStatus.APPROVED_BY_EMPLOYER ||
-    status === 'APPROVED';
+  // For Work Permits, Consultant is the final workflow stage and Consultant approval ends the workflow
+  const isFinalApproved = isTechWorkPermit
+    ? Boolean(item.isFinalFrozen) ||
+      status === WorkflowStatus.APPROVED_BY_CONSULTANT ||
+      status === WorkflowStatus.APPROVED_BY_EMPLOYER ||
+      status === 'APPROVED'
+    : Boolean(item.isFinalFrozen) ||
+      status === WorkflowStatus.APPROVED_BY_EMPLOYER ||
+      status === 'APPROVED';
 
+  let activeStage = 0;
   if (status === WorkflowStatus.DRAFT) {
     activeStage = 0;
   } else if (
@@ -161,25 +172,37 @@ export const WorkflowPipelineStepper: React.FC<WorkflowPipelineStepperProps> = (
     status === 'PENDING_EMPLOYER' ||
     isFinalApproved
   ) {
-    activeStage = 3;
+    activeStage = isTechWorkPermit ? 2 : 3;
   }
 
-  const stages = [
-    { key: 'DRAFT', shortLabel: 'ثبت', fullLabel: '۱. ثبت و پیش‌نویس' },
-    { key: 'CONTRACTOR', shortLabel: 'پیمانکار', fullLabel: '۲. بررسی پیمانکار' },
-    { key: 'CONSULTANT', shortLabel: 'مشاور', fullLabel: '۳. مهندس مشاور' },
-    { key: 'EMPLOYER', shortLabel: 'کارفرما', fullLabel: '۴. تصویب کارفرما' },
-  ];
+  const stages = isTechWorkPermit
+    ? [
+        { key: 'DRAFT', shortLabel: 'ثبت', fullLabel: '۱. ثبت درخواست' },
+        { key: 'CONTRACTOR', shortLabel: 'پیمانکار', fullLabel: '۲. دیسیپلین‌های پیمانکار' },
+        { key: 'CONSULTANT', shortLabel: 'تایید نهایی مشاور', fullLabel: '۳. تایید نهایی مشاور' },
+      ]
+    : [
+        { key: 'DRAFT', shortLabel: 'ثبت', fullLabel: '۱. ثبت و پیش‌نویس' },
+        { key: 'CONTRACTOR', shortLabel: 'پیمانکار', fullLabel: '۲. بررسی پیمانکار' },
+        { key: 'CONSULTANT', shortLabel: 'مشاور', fullLabel: '۳. مهندس مشاور' },
+        { key: 'EMPLOYER', shortLabel: 'کارفرما', fullLabel: '۴. تصویب کارفرما' },
+      ];
 
   if (mode === 'mini') {
     return (
       <div
         className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-stone-50/90 dark:bg-slate-800/70 border border-stone-200/70 dark:border-slate-700/70 ${className}`}
-        title={`ایستگاه فعلی گردش کار: ${stages[activeStage]?.fullLabel}${isRejected ? ' (عودت/نیاز به اصلاح)' : ''}`}
+        title={
+          isTechWorkPermit && isFinalApproved
+            ? 'تایید نهایی مهندس مشاور (پایان گردش سند مجوز کار)'
+            : `ایستگاه فعلی گردش کار: ${stages[activeStage]?.fullLabel}${isRejected ? ' (عودت/نیاز به اصلاح)' : ''}`
+        }
       >
         {stages.map((st, idx) => {
           const isDone = isFinalApproved || idx < activeStage;
           const isCurrent = !isFinalApproved && idx === activeStage;
+          const isLastCompletedPermitStage =
+            isTechWorkPermit && isFinalApproved && idx === stages.length - 1;
           return (
             <React.Fragment key={st.key}>
               <div className="flex items-center gap-0.5">
@@ -194,12 +217,14 @@ export const WorkflowPipelineStepper: React.FC<WorkflowPipelineStepperProps> = (
                         : 'bg-stone-300 dark:bg-slate-600'
                   }`}
                 />
-                {isCurrent && (
+                {(isCurrent || isLastCompletedPermitStage) && (
                   <span
                     className={`text-[9px] font-black ${
-                      isRejected
-                        ? 'text-rose-700 dark:text-rose-300'
-                        : 'text-stone-700 dark:text-slate-200'
+                      isLastCompletedPermitStage
+                        ? 'text-emerald-700 dark:text-emerald-300'
+                        : isRejected
+                          ? 'text-rose-700 dark:text-rose-300'
+                          : 'text-stone-700 dark:text-slate-200'
                     }`}
                   >
                     {st.shortLabel}
@@ -227,7 +252,7 @@ export const WorkflowPipelineStepper: React.FC<WorkflowPipelineStepperProps> = (
       className={`p-3 rounded-2xl bg-stone-50 dark:bg-slate-800/70 border border-stone-200/80 dark:border-slate-700 ${className}`}
       dir="rtl"
     >
-      <div className="grid grid-cols-4 gap-1.5">
+      <div className={`grid ${isTechWorkPermit ? 'grid-cols-3' : 'grid-cols-4'} gap-1.5`}>
         {stages.map((st, idx) => {
           const isDone = isFinalApproved || idx < activeStage;
           const isCurrent = !isFinalApproved && idx === activeStage;
@@ -317,7 +342,19 @@ export const WorkflowActionToolbar: React.FC<WorkflowActionToolbarProps> = ({
   showLockPillWhenEmpty = false,
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [busyAction, setBusyAction] = useState<WorkflowAction | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+
+  const triggerAction = async (act: WorkflowAction) => {
+    if (busyAction) return;
+    setMenuOpen(false);
+    setBusyAction(act);
+    try {
+      await Promise.resolve(onAction(item, act));
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -406,37 +443,44 @@ export const WorkflowActionToolbar: React.FC<WorkflowActionToolbarProps> = ({
       className="relative inline-flex items-center"
       onClick={(e) => e.stopPropagation()}
     >
-      <div className="inline-flex items-stretch rounded-xl overflow-visible shadow-2xs">
-        <button
+      <div className="inline-flex items-stretch rounded-lg overflow-visible shadow-2xs">
+        <motion.button
           type="button"
-          onClick={() => {
-            setMenuOpen(false);
-            onAction(item, primaryAction);
-          }}
+          whileTap={BUTTON_TAP_EFFECT}
+          transition={SPRING_UNIFIED}
+          disabled={!!busyAction}
+          onClick={() => triggerAction(primaryAction)}
           title={
             isPrimaryInterOrg
               ? `ابلاغ رسمی برون‌سازمانی: ${WorkflowService.getActionLabel(primaryAction, userOrgType, currentUser.id)}`
               : `گردش درون‌سازمانی: ${WorkflowService.getActionLabel(primaryAction, userOrgType, currentUser.id)}`
           }
-          className={`inline-flex items-center gap-1.5 font-black transition-all cursor-pointer whitespace-nowrap ${padClass} ${
-            secondaryActions.length > 0 ? 'rounded-r-xl' : 'rounded-xl'
+          className={`inline-flex items-center gap-1.5 font-black transition-all cursor-pointer disabled:opacity-60 disabled:pointer-events-none whitespace-nowrap ${padClass} ${
+            secondaryActions.length > 0 ? 'rounded-r-lg' : 'rounded-lg'
           } ${getPrimaryStyle(primaryAction)}`}
         >
-          {getActionIcon(primaryAction)}
+          {busyAction === primaryAction ? (
+            <Loader2 size={12} className="shrink-0 animate-spin" />
+          ) : (
+            getActionIcon(primaryAction)
+          )}
           <span>{WorkflowService.getActionLabel(primaryAction, userOrgType, currentUser.id)}</span>
           {isPrimaryInterOrg && (
             <span className="px-1 py-0.2 rounded bg-white/20 text-[8.5px] font-black">
               رسمی
             </span>
           )}
-        </button>
+        </motion.button>
 
         {secondaryActions.length > 0 && (
-          <button
+          <motion.button
             type="button"
+            whileTap={BUTTON_TAP_EFFECT}
+            transition={SPRING_UNIFIED}
+            disabled={!!busyAction}
             onClick={() => setMenuOpen((prev) => !prev)}
             title="سایر اقدامات گردش کار (رد، عودت، ارجاع به همکار)"
-            className={`px-1.5 flex items-center justify-center rounded-l-xl border-r border-white/25 transition-all cursor-pointer ${getPrimaryStyle(
+            className={`px-1.5 flex items-center justify-center rounded-l-lg border-r border-white/25 transition-all cursor-pointer disabled:opacity-60 ${getPrimaryStyle(
               primaryAction,
             )}`}
           >
@@ -444,58 +488,68 @@ export const WorkflowActionToolbar: React.FC<WorkflowActionToolbarProps> = ({
               size={13}
               className={`transition-transform duration-200 ${menuOpen ? 'rotate-180' : ''}`}
             />
-          </button>
+          </motion.button>
         )}
       </div>
 
-      {menuOpen && secondaryActions.length > 0 && (
-        <div
-          className="absolute left-0 top-full mt-1.5 z-[120] min-w-[195px] bg-white dark:bg-slate-900 rounded-2xl shadow-xl border border-stone-200 dark:border-slate-700 p-1.5 space-y-1 text-right animate-fadeIn"
-          dir="rtl"
-        >
-          <div className="px-2.5 py-1 text-[9.5px] font-black text-stone-400 dark:text-slate-500 border-b border-stone-100 dark:border-slate-800">
-            سایر اقدامات مجاز کارتابل
-          </div>
-          {secondaryActions.map((act) => {
-            const isInter = INTER_ORG_ACTIONS.has(act);
-            const isNegative =
-              act === 'REJECT' ||
-              act === 'RETURN_TO_CONTRACTOR' ||
-              act === 'RETURN_TO_CONSULTANT';
-            return (
-              <button
-                key={act}
-                type="button"
-                onClick={() => {
-                  setMenuOpen(false);
-                  onAction(item, act);
-                }}
-                className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[11px] font-bold transition-colors cursor-pointer ${
-                  isNegative
-                    ? 'text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40'
-                    : isInter
-                      ? 'text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40'
-                      : 'text-stone-700 dark:text-slate-200 hover:bg-stone-100 dark:hover:bg-slate-800'
-                }`}
-              >
-                <span className="flex items-center gap-1.5">
-                  {getActionIcon(act)}
-                  <span>{WorkflowService.getActionLabel(act, userOrgType, currentUser.id)}</span>
-                </span>
-                <span
-                  className={`text-[9px] px-1.5 py-0.5 rounded font-black ${
-                    isInter
-                      ? 'bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300'
-                      : 'bg-stone-100 dark:bg-slate-800 text-stone-500 dark:text-slate-400'
+      <AnimatePresence>
+        {menuOpen && secondaryActions.length > 0 && (
+          <motion.div
+            initial={{ opacity: 0, scale: 0.96, y: -4 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.96, y: -4 }}
+            transition={SPRING_UNIFIED}
+            className="absolute left-0 top-full mt-1.5 z-[120] min-w-[195px] bg-white dark:bg-slate-900 rounded-xl shadow-xl border border-stone-200 dark:border-slate-700 p-1.5 space-y-1 text-right"
+            dir="rtl"
+          >
+            <div className="px-2.5 py-1 text-[9.5px] font-black text-stone-400 dark:text-slate-500 border-b border-stone-100 dark:border-slate-800">
+              سایر اقدامات مجاز کارتابل
+            </div>
+            {secondaryActions.map((act) => {
+              const isInter = INTER_ORG_ACTIONS.has(act);
+              const isNegative =
+                act === 'REJECT' ||
+                act === 'RETURN_TO_CONTRACTOR' ||
+                act === 'RETURN_TO_CONSULTANT';
+              return (
+                <motion.button
+                  key={act}
+                  type="button"
+                  whileTap={BUTTON_TAP_EFFECT}
+                  transition={SPRING_UNIFIED}
+                  disabled={!!busyAction}
+                  onClick={() => triggerAction(act)}
+                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-[11px] font-bold transition-colors cursor-pointer disabled:opacity-60 ${
+                    isNegative
+                      ? 'text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40'
+                      : isInter
+                        ? 'text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40'
+                        : 'text-stone-700 dark:text-slate-200 hover:bg-stone-100 dark:hover:bg-slate-800'
                   }`}
                 >
-                  {isInter ? 'بین‌سازمانی' : 'داخلی'}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      )}
+                  <span className="flex items-center gap-1.5">
+                    {busyAction === act ? (
+                      <Loader2 size={11} className="shrink-0 animate-spin" />
+                    ) : (
+                      getActionIcon(act)
+                    )}
+                    <span>{WorkflowService.getActionLabel(act, userOrgType, currentUser.id)}</span>
+                  </span>
+                  <span
+                    className={`text-[9px] px-1.5 py-0.5 rounded font-black ${
+                      isInter
+                        ? 'bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300'
+                        : 'bg-stone-100 dark:bg-slate-800 text-stone-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {isInter ? 'بین‌سازمانی' : 'داخلی'}
+                  </span>
+                </motion.button>
+              );
+            })}
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };
@@ -832,14 +886,16 @@ export const WorkflowQuickCommentChips: React.FC<WorkflowQuickCommentChipsProps>
       </div>
       <div className="flex flex-wrap gap-1.5">
         {chips.map((chip) => (
-          <button
+          <motion.button
             key={chip}
             type="button"
+            whileTap={BUTTON_TAP_EFFECT}
+            transition={SPRING_UNIFIED}
             onClick={() => handleChipClick(chip)}
-            className="px-2.5 py-1 rounded-xl bg-stone-100 hover:bg-amber-50 dark:bg-slate-800 dark:hover:bg-amber-950/40 text-stone-700 hover:text-amber-800 dark:text-slate-300 dark:hover:text-amber-300 border border-stone-200/80 hover:border-amber-300 dark:border-slate-700 text-[10px] font-bold transition-all cursor-pointer text-right"
+            className="px-2.5 py-1 rounded-lg bg-stone-100 hover:bg-amber-50 dark:bg-slate-800 dark:hover:bg-amber-950/40 text-stone-700 hover:text-amber-800 dark:text-slate-300 dark:hover:text-amber-300 border border-stone-200/80 hover:border-amber-300 dark:border-slate-700 text-[10px] font-bold transition-all cursor-pointer text-right"
           >
             + {chip}
-          </button>
+          </motion.button>
         ))}
       </div>
     </div>

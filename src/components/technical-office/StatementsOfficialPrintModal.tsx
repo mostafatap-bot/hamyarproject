@@ -15,6 +15,7 @@ import {
   Project,
   ProjectMinute,
   Statement,
+  VariationOrder,
 } from '../../../types';
 import {
   OfficialPrintOrientation,
@@ -48,6 +49,7 @@ interface StatementsOfficialPrintModalProps {
   minutes: ProjectMinute[];
   metres: MetreRow[];
   estimates: EstimateItem[];
+  variations?: VariationOrder[];
   adjustments: AdjustmentRecord[];
   cbsNodes?: any[];
   checkItemVisibility: (item: any, type: 'minute' | 'statement' | 'metre' | 'estimate') => boolean;
@@ -110,6 +112,7 @@ const StatementsOfficialPrintModal: React.FC<StatementsOfficialPrintModalProps> 
   minutes,
   metres,
   estimates,
+  variations = [],
   adjustments,
   cbsNodes,
   checkItemVisibility,
@@ -274,6 +277,7 @@ const StatementsOfficialPrintModal: React.FC<StatementsOfficialPrintModalProps> 
       minutes,
       metres,
       estimates,
+      variations,
       adjustments,
       cbsNodes,
       config: reportConfig,
@@ -292,6 +296,7 @@ const StatementsOfficialPrintModal: React.FC<StatementsOfficialPrintModalProps> 
     minutes,
     metres,
     estimates,
+    variations,
     adjustments,
     cbsNodes,
     reportConfig,

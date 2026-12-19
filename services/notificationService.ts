@@ -50,6 +50,7 @@ export interface SendDocumentParams {
   documentTitle?: string;
   documentCode?: string;
   priority?: 'NORMAL' | 'HIGH' | 'URGENT';
+  targetModuleTab?: string;
 }
 
 export type ExtendedNotification = Notification & {
@@ -292,12 +293,51 @@ export class NotificationService {
       return false;
     }
     const rawTo = String(n.toUserId || '').trim();
-    if (rawTo === userId || (username && rawTo === username)) {
+    const rawToLower = rawTo.toLowerCase();
+    const uidLower = String(userId || '').trim().toLowerCase();
+    const unameLower = String(username || '').trim().toLowerCase();
+
+    if (
+      (uidLower && rawToLower === uidLower) ||
+      (unameLower && rawToLower === unameLower)
+    ) {
       return true;
     }
+
+    const resolveIsSystemAdmin = (): boolean => {
+      if (uidLower === 'admin' || unameLower === 'admin') return true;
+      const allUsers = SystemAdminService.getUsers();
+      const matched = allUsers.find(
+        (u) =>
+          String(u.id || '').trim().toLowerCase() === uidLower ||
+          (unameLower !== '' && String(u.username || '').trim().toLowerCase() === unameLower)
+      );
+      if (matched?.role === 'SYSTEM_ADMIN') return true;
+      try {
+        const curUser = SystemAdminService.getCurrentUser();
+        if (
+          curUser &&
+          curUser.role === 'SYSTEM_ADMIN' &&
+          (String(curUser.id || '').trim().toLowerCase() === uidLower ||
+            (unameLower !== '' && String(curUser.username || '').trim().toLowerCase() === unameLower))
+        ) {
+          return true;
+        }
+      } catch {}
+      return false;
+    };
+
+    if (rawToLower === 'system_admin' && resolveIsSystemAdmin()) {
+      return true;
+    }
+
     if (rawTo.includes(',')) {
-      const targets = rawTo.split(',').map((s) => s.trim()).filter(Boolean);
-      if (targets.includes(userId) || (username && targets.includes(username))) {
+      const targets = rawTo.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+      if (
+        (uidLower && targets.includes(uidLower)) ||
+        (unameLower && targets.includes(unameLower)) ||
+        (targets.includes('system_admin') && resolveIsSystemAdmin())
+      ) {
         return true;
       }
     }
@@ -306,7 +346,7 @@ export class NotificationService {
       const matchedUser = allUsers.find(
         (u) => u.id === userId || (username && u.username === username)
       );
-      const isSystemAdmin = matchedUser?.role === 'SYSTEM_ADMIN';
+      const isSystemAdmin = matchedUser?.role === 'SYSTEM_ADMIN' || resolveIsSystemAdmin();
       const effectiveOrgId = orgId || matchedUser?.orgId || '';
 
       if (n.orgId && effectiveOrgId && n.orgId !== effectiveOrgId && !isSystemAdmin) {
@@ -404,6 +444,11 @@ export class NotificationService {
         return `/planning?tab=delays&recordId=${recordId}${pId}`;
       case 'LOSS_CLAIMS':
         return `/planning?tab=loss_claims&recordId=${recordId}${pId}`;
+      case 'PROJECTS':
+      case 'CONTRACTS': {
+        const projSubTab = item?.targetSubTab || item?.targetModuleTab || 'registry';
+        return `/projects?tab=${projSubTab}&recordId=${recordId}${pId}`;
+      }
       default:
         return `/technical-office?tab=${module.toLowerCase()}&recordId=${recordId}${pId}`;
     }
@@ -589,6 +634,7 @@ export class NotificationService {
       documentTitle,
       documentCode,
       priority = 'NORMAL',
+      targetModuleTab,
     } = params;
 
     const notifications = this.getRawNotifications();
@@ -690,6 +736,7 @@ export class NotificationService {
       message: finalMessage,
       documentTitle: docName,
       documentCode: docCode,
+      targetModuleTab: targetModuleTab || item?.targetModuleTab || item?.targetSubTab,
       priority,
     };
 
@@ -1071,6 +1118,21 @@ export class NotificationService {
       'bg-stone-100 text-stone-800 dark:bg-stone-950/60 dark:text-stone-300 border-stone-200/50 dark:border-stone-900/50';
 
     // 1. Explicit module-first classification (authoritative — prevents keywords like "ابلاغیه" or "نامه" inside titles from hijacking Technical Office documents)
+    if (mod === 'PROJECTS' || mod === 'CONTRACTS') {
+      const resolvedSubTab =
+        _targetModuleTab ||
+        related?.targetModuleTab ||
+        (related?.deepLink && related.deepLink.includes('tab=governance') ? 'governance' : 'registry');
+      return {
+        tab: 'projects',
+        subTab: resolvedSubTab,
+        category: 'EXECUTION_ARCHIVE',
+        label: 'مدیریت قراردادها',
+        badgeColor:
+          'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300 border-indigo-200/50 dark:border-indigo-900/50',
+      };
+    }
+
     if (mod === 'COMMUNICATIONS_CHATS' || mod === 'CHATS') {
       return {
         tab: 'communications-chats',
@@ -1538,6 +1600,7 @@ export class NotificationService {
     const unread = this.getUserNotifications(userId, orgId).filter((n) => n.status === 'UNREAD');
 
     const counts: Record<string, number> = {
+      'projects': 0,
       'project-definition': 0,
       'technical-office': 0,
       'cbs-statements': 0,
@@ -1561,7 +1624,9 @@ export class NotificationService {
         counts[info.tab]++;
       } else {
         const mod = (n.module || '').toUpperCase();
-        if (mod === 'COMMUNICATIONS') {
+        if (mod === 'PROJECTS' || mod === 'CONTRACTS') {
+          counts['projects']++;
+        } else if (mod === 'COMMUNICATIONS') {
           counts['communications-letters']++;
         } else if (mod === 'COMMUNICATIONS_MEETINGS' || mod === 'MEETINGS') {
           counts['communications-meetings']++;

@@ -5,7 +5,7 @@ import {
   Clock, Paperclip, ChevronLeft, ArrowDownLeft, ArrowUpRight,
   Building2, User, MessageSquare, Reply, Download, ShieldCheck,
   Inbox, BookOpen, AlertTriangle, CheckCheck, RefreshCw, Plus,
-  Layers, Tag, Calendar, ExternalLink
+  Layers, Tag, Calendar, ExternalLink, X
 } from 'lucide-react';
 import { OfficialLetter, Project, WorkflowStatus, WorkflowAction, LetterScope, LetterType, LetterPriority } from '../../../types';
 import { SystemUser, Organization, OrganizationType } from '../../../systemAdminTypes';
@@ -657,9 +657,10 @@ export const SecretariatDashboard: React.FC<SecretariatDashboardProps> = ({
             {searchQuery && (
               <button 
                 onClick={() => setSearchQuery('')}
-                className="absolute left-3 top-2.5 text-stone-400 hover:text-stone-700 text-xs font-black px-1"
+                className="absolute left-3 top-2.5 text-stone-400 hover:text-stone-700 p-0.5 rounded-md transition-colors cursor-pointer"
+                aria-label="پاک کردن جستجو"
               >
-                ✕
+                <X size={14} />
               </button>
             )}
           </div>

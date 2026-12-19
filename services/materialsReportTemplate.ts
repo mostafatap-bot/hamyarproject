@@ -19,6 +19,27 @@ import {
   resolveAggregatedSignatories,
 } from './officialReportTemplate';
 import { numberToPersianWords } from './statementsReportTemplate';
+import {
+  clampPercent,
+  makeMaterialSkuKey,
+  normalizeMaterialName,
+} from './materialsInventoryEngine';
+
+const findBalanceForItem = <T extends { key: string; materialName: string; unit: string }>(
+  rows: T[],
+  materialName?: string,
+  unit?: string,
+): T | undefined => {
+  const exactKey = makeMaterialSkuKey(materialName, unit);
+  const exact = rows.find((r) => r.key === exactKey);
+  if (exact) return exact;
+  if (!unit || !unit.trim()) {
+    const targetName = normalizeMaterialName(materialName);
+    const matches = rows.filter((r) => normalizeMaterialName(r.materialName) === targetName);
+    if (matches.length === 1) return matches[0];
+  }
+  return undefined;
+};
 
 export type MaterialReportKind =
   | 'MRS_SINGLE'
@@ -111,7 +132,9 @@ export interface MaterialsWorkspaceInput {
   projectMiv: MivRecord[];
   filteredMiv: MivRecord[];
   projectMrv: MrvRecord[];
+  filteredMrv?: MrvRecord[];
   projectStocktaking: StocktakingRecord[];
+  filteredStocktaking?: StocktakingRecord[];
   projectCatalog: MaterialCatalogSetting[];
   workPermits: WorkPermit[];
   cbsNodes: any[];
@@ -188,6 +211,8 @@ export interface ComputedMaterialsWorkspace {
   effectiveBalanceRows: MaterialsPrintBalanceRow[];
   effectiveMrsRows: MrsRecord[];
   effectiveMivRows: MivRecord[];
+  effectiveMrvRows: MrvRecord[];
+  effectiveStocktakingRows: StocktakingRecord[];
   wbsRows: ComputedWbsMaterialRow[];
   totalWbsCost: number;
   boqWastageRows: ComputedBoqWastageRow[];
@@ -302,10 +327,18 @@ export const computeMaterialsWorkspace = (
   const effectiveBalanceRows = useFiltered ? input.filteredBalanceRows : input.balanceRows;
   const effectiveMrsRows = useFiltered ? input.filteredMrs : input.projectMrs;
   const effectiveMivRows = useFiltered ? input.filteredMiv : input.projectMiv;
+  const effectiveMrvRows = useFiltered && input.filteredMrv ? input.filteredMrv : input.projectMrv;
+  const effectiveStocktakingRows =
+    useFiltered && input.filteredStocktaking ? input.filteredStocktaking : input.projectStocktaking;
 
   const avgPriceMap = new Map<string, number>();
+  const avgPriceByNameFallback = new Map<string, number>();
   input.balanceRows.forEach((b) => {
-    avgPriceMap.set(b.materialName.trim().toLowerCase(), b.weightedAvgPrice || 0);
+    avgPriceMap.set(b.key, b.weightedAvgPrice || 0);
+    const normName = normalizeMaterialName(b.materialName);
+    if (!avgPriceByNameFallback.has(normName)) {
+      avgPriceByNameFallback.set(normName, b.weightedAvgPrice || 0);
+    }
   });
 
   const cbsTitleMap = new Map<string, string>();
@@ -350,7 +383,12 @@ export const computeMaterialsWorkspace = (
 
         const qty = Number(it.quantity) || 0;
         const waste = Number(it.wastageQty) || 0;
-        const unitPrice = Number(it.unitPrice) || avgPriceMap.get((it.materialName || '').trim().toLowerCase()) || 0;
+        const itemSkuKey = makeMaterialSkuKey(it.materialName, it.unit);
+        const unitPrice =
+          Number(it.unitPrice) ||
+          avgPriceMap.get(itemSkuKey) ||
+          (!it.unit?.trim() ? avgPriceByNameFallback.get(normalizeMaterialName(it.materialName)) : undefined) ||
+          0;
 
         if (approved) {
           const matKey = `${it.materialName}__${it.unit}`;
@@ -431,8 +469,10 @@ export const computeMaterialsWorkspace = (
   input.projectMrs.forEach((rec) => {
     if (WorkflowService.getStatus(rec) === 'REJECTED') return;
     (rec.items || []).forEach((it) => {
+      const qc = it.qcStatus || 'APPROVED';
+      if (qc === 'PENDING_LAB' || qc === 'REJECTED') return;
       if (rec.isOnSitePayable || it.onSiteEligible) {
-        const k = (it.materialName || '').trim().toLowerCase();
+        const k = makeMaterialSkuKey(it.materialName, it.unit);
         if (!mrsSerialsByMat.has(k)) mrsSerialsByMat.set(k, new Set());
         mrsSerialsByMat.get(k)!.add(rec.serialNumber);
       }
@@ -441,18 +481,24 @@ export const computeMaterialsWorkspace = (
 
   const onSiteRows: ComputedOnSiteMaterialRow[] = input.balanceRows
     .filter((r) => r.onSiteEligible || mrsSerialsByMat.has(r.key))
-    .map((r) => ({
-      key: r.key,
-      materialName: r.materialName,
-      materialType: r.materialType,
-      unit: r.unit,
-      approvedIn: r.approvedIn,
-      totalOut: r.totalOut,
-      remaining: Math.max(0, r.remaining),
-      weightedAvgPrice: r.weightedAvgPrice,
-      onSiteValue: r.onSiteValue > 0 ? r.onSiteValue : Math.max(0, r.remaining) * (r.weightedAvgPrice || 0),
-      mrsSerials: Array.from(mrsSerialsByMat.get(r.key) || []).join('، ') || 'کاتالوگ پای‌کار',
-    }));
+    .map((r) => {
+      const remQty =
+        typeof (r as any).onSiteRemainingQty === 'number'
+          ? Math.max(0, (r as any).onSiteRemainingQty)
+          : Math.max(0, r.remaining);
+      return {
+        key: r.key,
+        materialName: r.materialName,
+        materialType: r.materialType,
+        unit: r.unit,
+        approvedIn: r.approvedIn,
+        totalOut: r.totalOut,
+        remaining: remQty,
+        weightedAvgPrice: r.weightedAvgPrice,
+        onSiteValue: r.onSiteValue,
+        mrsSerials: Array.from(mrsSerialsByMat.get(r.key) || []).join('، ') || 'کاتالوگ پای‌کار',
+      };
+    });
 
   const totalOnSiteValue = onSiteRows.reduce((s, r) => s + r.onSiteValue, 0);
 
@@ -486,6 +532,8 @@ export const computeMaterialsWorkspace = (
     effectiveBalanceRows,
     effectiveMrsRows,
     effectiveMivRows,
+    effectiveMrvRows,
+    effectiveStocktakingRows,
     wbsRows,
     totalWbsCost,
     boqWastageRows,
@@ -704,8 +752,6 @@ const renderMivSingleReport = (
   }
 
   const wfLabel = WorkflowService.getStatusLabel(rec);
-  const balanceByName = new Map<string, MaterialsPrintBalanceRow>();
-  ws.input.balanceRows.forEach((b) => balanceByName.set(b.materialName.trim().toLowerCase(), b));
 
   let totalValue = 0;
   let totalWastage = 0;
@@ -715,7 +761,7 @@ const renderMivSingleReport = (
       const qty = Number(it.quantity) || 0;
       const waste = Number(it.wastageQty) || 0;
       totalWastage += waste;
-      const bal = balanceByName.get((it.materialName || '').trim().toLowerCase());
+      const bal = findBalanceForItem(ws.input.balanceRows, it.materialName, it.unit);
       const unitPrice = Number(it.unitPrice) || bal?.weightedAvgPrice || 0;
       const lineValue = qty * unitPrice;
       totalValue += lineValue;
@@ -1079,14 +1125,13 @@ const renderLedgerReport = (
       };
     }
     const wfLabel = WorkflowService.getStatusLabel(rec);
-    const balMap = new Map<string, number>();
-    ws.input.balanceRows.forEach((b) => balMap.set(b.materialName.trim().toLowerCase(), b.weightedAvgPrice));
 
     let totalVal = 0;
     const rowsHtml = (rec.items || [])
       .map((it, idx) => {
         const qty = Number(it.quantity) || 0;
-        const unitPrice = Number(it.unitPrice) || balMap.get((it.materialName || '').trim().toLowerCase()) || 0;
+        const matchedBal = findBalanceForItem(ws.input.balanceRows, it.materialName, it.unit);
+        const unitPrice = Number(it.unitPrice) || matchedBal?.weightedAvgPrice || 0;
         const val = qty * unitPrice;
         totalVal += val;
         return `
@@ -1121,8 +1166,8 @@ const renderLedgerReport = (
             <td class="spec-val mono-code">${escapeHtml(rec.linkedMivSerial || '---')}</td>
           </tr>
           <tr>
-            <td class="spec-lbl">مبدا (جبهه کاری)</td>
-            <td class="spec-val">${escapeHtml(rec.sourceLocation || 'کارگاه')}</td>
+            <td class="spec-lbl">مبدا (جبهه کاری) / صورت‌جلسه</td>
+            <td class="spec-val">${escapeHtml(rec.sourceLocation || 'کارگاه')}${rec.linkedMinuteNumber ? ` | ص.ج: <span class="mono-code">${escapeHtml(rec.linkedMinuteNumber)}</span>` : ''}</td>
             <td class="spec-lbl">انبار مقصد / وضعیت</td>
             <td class="spec-val">${escapeHtml(rec.storageLocation || 'انبار مرکزی')} | <strong>${escapeHtml(wfLabel)}</strong></td>
           </tr>
@@ -1185,14 +1230,13 @@ const renderLedgerReport = (
       };
     }
     const wfLabel = WorkflowService.getStatusLabel(rec);
-    const balMap = new Map<string, number>();
-    ws.input.balanceRows.forEach((b) => balMap.set(b.materialName.trim().toLowerCase(), b.weightedAvgPrice));
 
     let netDiffValue = 0;
     const rowsHtml = (rec.items || [])
       .map((it, idx) => {
         const diff = Number(it.diffQty) || 0;
-        const unitPrice = balMap.get((it.materialName || '').trim().toLowerCase()) || 0;
+        const matchedBal = findBalanceForItem(ws.input.balanceRows, it.materialName, it.unit);
+        const unitPrice = matchedBal?.weightedAvgPrice || 0;
         const diffVal = diff * unitPrice;
         netDiffValue += diffVal;
         return `
@@ -1279,14 +1323,13 @@ const renderLedgerReport = (
 
   if (subMode === 'MIV_LIST') {
     const list = ws.effectiveMivRows;
-    const avgMap = new Map<string, number>();
-    ws.input.balanceRows.forEach((b) => avgMap.set(b.materialName.trim().toLowerCase(), b.weightedAvgPrice));
 
     let grandVal = 0;
     const rowsHtml = list
       .map((rec, idx) => {
         const val = (rec.items || []).reduce((s, it) => {
-          const p = Number(it.unitPrice) || avgMap.get((it.materialName || '').trim().toLowerCase()) || 0;
+          const matchedBal = findBalanceForItem(ws.input.balanceRows, it.materialName, it.unit);
+          const p = Number(it.unitPrice) || matchedBal?.weightedAvgPrice || 0;
           return s + (Number(it.quantity) || 0) * p;
         }, 0);
         grandVal += val;
@@ -1341,7 +1384,7 @@ const renderLedgerReport = (
   }
 
   if (subMode === 'MRV_LIST') {
-    const list = ws.input.projectMrv;
+    const list = ws.effectiveMrvRows;
     const rowsHtml = list
       .map((rec, idx) => `
         <tr>
@@ -1349,7 +1392,7 @@ const renderLedgerReport = (
           <td class="center-cell mono-code">${escapeHtml(rec.serialNumber)}</td>
           <td class="center-cell">${escapeHtml(rec.date)}</td>
           <td class="desc-cell"><div class="strong">${escapeHtml(rec.returnedBy)}</div><div class="row-subnote">از ${escapeHtml(rec.sourceLocation || 'کارگاه')} به ${escapeHtml(rec.storageLocation || 'انبار')}</div></td>
-          <td class="center-cell mono-code">${escapeHtml(rec.linkedMivSerial || '---')}</td>
+          <td class="center-cell mono-code">${escapeHtml(rec.linkedMivSerial || '---')}${rec.linkedMinuteNumber ? `<div class="row-subnote">ص.ج: ${escapeHtml(rec.linkedMinuteNumber)}</div>` : ''}</td>
           <td class="desc-cell">${escapeHtml((rec.items || []).map((i) => `${i.materialName} (+${formatFaNumber(i.quantity)} ${i.unit})`).join('، '))}</td>
           <td class="center-cell"><span class="status-text">${escapeHtml(WorkflowService.getStatusLabel(rec))}</span></td>
         </tr>
@@ -1359,7 +1402,7 @@ const renderLedgerReport = (
       title: 'دفتر تجمعی برگشت مصالح از کارگاه به انبار (MRV)',
       subTitle: `${formatFaNumber(list.length)} سند برگشت ثبت‌شده`,
       docCode: 'PMIS-MAT-MRV-ALL',
-      scopeText: 'کل اسناد برگشت مصالح',
+      scopeText: cfg.balanceScopeMode === 'ACTIVE_FILTERS' && cfg.activeFiltersSummary ? cfg.activeFiltersSummary : 'کل اسناد برگشت مصالح',
       html: `
         <section class="block-gap">
           <div class="section-bar">فهرست جامع اسناد برگشت مصالح مازاد به انبار (MRV Ledger)</div>
@@ -1383,7 +1426,7 @@ const renderLedgerReport = (
   }
 
   if (subMode === 'STOCKTAKING_LIST') {
-    const list = ws.input.projectStocktaking;
+    const list = ws.effectiveStocktakingRows;
     const rowsHtml = list
       .map((rec, idx) => `
         <tr>
@@ -1400,7 +1443,7 @@ const renderLedgerReport = (
       title: 'دفتر تجمعی صورت‌جلسات انبارگردانی و مغایرت‌گیری',
       subTitle: `${formatFaNumber(list.length)} صورت‌جلسه شمارش ثبت‌شده`,
       docCode: 'PMIS-MAT-STK-ALL',
-      scopeText: 'کل صورت‌جلسات انبارگردانی',
+      scopeText: cfg.balanceScopeMode === 'ACTIVE_FILTERS' && cfg.activeFiltersSummary ? cfg.activeFiltersSummary : 'کل صورت‌جلسات انبارگردانی',
       html: `
         <section class="block-gap">
           <div class="section-bar">فهرست جامع صورت‌جلسات انبارگردانی و تعدیل دفتری</div>
@@ -1602,9 +1645,11 @@ const renderWbsAnalyticsReport = (
         </tr>
       `)
       .join('');
+    const art37Pct = clampPercent(ws.input.project?.materialsOnSitePercent, 70);
+    const art37Cap = Math.round(ws.totalOnSiteValue * (art37Pct / 100));
     sections.push(`
       <section class="block-gap">
-        <div class="section-bar">${formatFaNumber(secIdx++)}. خلاصه مصالح پای‌کار تاییدشده قابل درج در صورت‌وضعیت</div>
+        <div class="section-bar">${formatFaNumber(secIdx++)}. خلاصه مصالح پای‌کار تاییدشده قابل درج در صورت‌وضعیت (ماده ۳۷ — ضریب ${formatFaNumber(art37Pct)}٪)</div>
         <table class="formal-table compact-table">
           <thead>
             <tr>
@@ -1622,12 +1667,16 @@ const renderWbsAnalyticsReport = (
           <tbody>
             ${onSiteHtml || '<tr><td colspan="9" class="empty-cell">قلم مشمول مصالح پای‌کار تعریف نشده است.</td></tr>'}
             <tr class="grand-row">
-              <td colspan="8" style="text-align:left;">جمع کل ارزش مصالح پای‌کار (${escapeHtml(currency)}):</td>
+              <td colspan="8" style="text-align:left;">جمع کل ارزش ناخالص مصالح پای‌کار (${escapeHtml(currency)}):</td>
               <td class="num-cell strong">${formatFaCurrency(ws.totalOnSiteValue)}</td>
+            </tr>
+            <tr class="grand-row" style="background:#fffbeb;">
+              <td colspan="8" style="text-align:left;">سقف قابل پرداخت در صورت‌وضعیت طبق ماده ۳۷ (${formatFaNumber(art37Pct)}٪):</td>
+              <td class="num-cell strong">${formatFaCurrency(art37Cap)}</td>
             </tr>
           </tbody>
         </table>
-        ${ws.totalOnSiteValue > 0 ? renderAmountWordsBar(ws.totalOnSiteValue, currency, 'جمع کل ارزش مصالح پای‌کار قابل پرداخت') : ''}
+        ${ws.totalOnSiteValue > 0 ? renderAmountWordsBar(art37Cap, currency, `سقف قابل پرداخت مصالح پای‌کار (${formatFaNumber(art37Pct)}٪)`) : ''}
       </section>
     `);
   }
@@ -1683,8 +1732,14 @@ export const exportMaterialsReportCsv = (
   config: MaterialsReportConfig,
 ): void => {
   const escapeCsvCell = (val: unknown) => {
-    const str = String(val ?? '');
-    if (str.includes(',') || str.includes('"') || str.includes('\n')) {
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      return String(val);
+    }
+    let str = String(val ?? '');
+    if (/^[=+\-@\t\r]/.test(str)) {
+      str = `'${str}`;
+    }
+    if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
       return `"${str.replace(/"/g, '""')}"`;
     }
     return str;
@@ -1716,12 +1771,11 @@ export const exportMaterialsReportCsv = (
     });
   } else if (config.kind === 'MIV_SINGLE' && ws.targetMiv) {
     filePrefix = `MIV_${ws.targetMiv.serialNumber}`;
-    const balMap = new Map<string, number>();
-    ws.input.balanceRows.forEach((b) => balMap.set(b.materialName.trim().toLowerCase(), b.weightedAvgPrice));
     headers = ['ردیف', 'شماره حواله', 'نوع مصالح', 'شرح کالا', 'کد WBS', 'مقدار حواله', 'پرت/افت', 'واحد', 'بهای میانگین واحد', 'ارزش مصرف'];
     (ws.targetMiv.items || []).forEach((it, idx) => {
       const qty = Number(it.quantity) || 0;
-      const u = Number(it.unitPrice) || balMap.get((it.materialName || '').trim().toLowerCase()) || 0;
+      const matchedBal = findBalanceForItem(ws.input.balanceRows, it.materialName, it.unit);
+      const u = Number(it.unitPrice) || matchedBal?.weightedAvgPrice || 0;
       rows.push([
         idx + 1,
         ws.targetMiv!.serialNumber,
@@ -1789,13 +1843,13 @@ export const exportMaterialsReportCsv = (
         rows.push([idx + 1, r.serialNumber, r.date, r.requestedBy, r.location, r.targetWbsCode || '', r.linkedPermitNumber || '', WorkflowService.getStatusLabel(r)]);
       });
     } else if (config.ledgerSubMode === 'MRV_LIST') {
-      headers = ['ردیف', 'سریال', 'تاریخ', 'برگشت‌دهنده', 'عطف به MIV', 'مبدا', 'مقصد', 'وضعیت'];
-      ws.input.projectMrv.forEach((r, idx) => {
-        rows.push([idx + 1, r.serialNumber, r.date, r.returnedBy, r.linkedMivSerial || '', r.sourceLocation, r.storageLocation, WorkflowService.getStatusLabel(r)]);
+      headers = ['ردیف', 'سریال', 'تاریخ', 'برگشت‌دهنده', 'عطف به MIV', 'صورت‌جلسه', 'مبدا', 'مقصد', 'وضعیت'];
+      ws.effectiveMrvRows.forEach((r, idx) => {
+        rows.push([idx + 1, r.serialNumber, r.date, r.returnedBy, r.linkedMivSerial || '', r.linkedMinuteNumber || '', r.sourceLocation, r.storageLocation, WorkflowService.getStatusLabel(r)]);
       });
     } else if (config.ledgerSubMode === 'STOCKTAKING_LIST') {
       headers = ['ردیف', 'سریال', 'تاریخ', 'مسئول شمارش', 'محل انبار', 'تعداد اقلام', 'وضعیت'];
-      ws.input.projectStocktaking.forEach((r, idx) => {
+      ws.effectiveStocktakingRows.forEach((r, idx) => {
         rows.push([idx + 1, r.serialNumber, r.date, r.countManager, r.storageLocation, (r.items || []).length, WorkflowService.getStatusLabel(r)]);
       });
     } else {

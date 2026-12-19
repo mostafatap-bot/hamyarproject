@@ -2,11 +2,12 @@ import React, { useState, useEffect } from 'react';
 import { SystemAdminService } from '../../services/systemAdminService';
 import {
   assembleOfficialReportParts,
+  downloadOfficialReportPdf,
   escapeHtml,
   resolveAggregatedSignatories,
   triggerSynchronousPortalPrint,
 } from '../../services/officialReportTemplate';
-import { Activity, Search, Filter, Printer, Clock, User, FileText, ChevronDown, CheckCircle2, AlertCircle, Shield, LogIn, LogOut, Download } from 'lucide-react';
+import { Activity, Search, Filter, Printer, Clock, User, FileText, ChevronDown, CheckCircle2, AlertCircle, Shield, LogIn, LogOut, Download, FileDown } from 'lucide-react';
 
 interface AuditLogItem {
   id: string;
@@ -254,8 +255,8 @@ export const SystemAuditLogs: React.FC = () => {
     setFilteredLogs(filtered);
   }, [selectedUser, searchQuery, allLogs]);
 
-  // Export Filtered Logs to Official Unified Print / PDF (for selected user or all)
-  const handleExportPDF = (targetUsername?: string) => {
+  // Build unified official audit log report parts (shared by native browser print and PDF download)
+  const buildAuditReportParts = (targetUsername?: string) => {
     const userToExport = targetUsername || selectedUser;
 
     let exportLogs = filteredLogs;
@@ -378,7 +379,7 @@ export const SystemAuditLogs: React.FC = () => {
     const activeProject = allProjects && allProjects.length > 0 ? (allProjects[0] as any) : undefined;
     const signatories = resolveAggregatedSignatories([], activeProject, true);
 
-    const parts = assembleOfficialReportParts({
+    return assembleOfficialReportParts({
       project: activeProject,
       reportTitle: titleText,
       subTitle: 'گزارش ممیزی امنیتی و پایش زنجیره رویدادهای سامانه همیار (Audit Trail)',
@@ -388,8 +389,23 @@ export const SystemAuditLogs: React.FC = () => {
       innerSectionsHtml: `${scopeSummaryHtml}${logsTableHtml}`,
       signatories,
     });
+  };
 
+  const handlePrintOfficial = (targetUsername?: string) => {
+    const parts = buildAuditReportParts(targetUsername);
     triggerSynchronousPortalPrint(parts.portalCss, parts.bodyHtml, parts.title, parts.standaloneHtml, parts.docCode);
+  };
+
+  const handleDownloadPdf = (targetUsername?: string) => {
+    const parts = buildAuditReportParts(targetUsername);
+    void downloadOfficialReportPdf({
+      title: parts.title,
+      docCode: parts.docCode,
+      standaloneHtml: parts.standaloneHtml,
+      portalCss: parts.portalCss,
+      bodyHtml: parts.bodyHtml,
+      orientation: 'landscape',
+    });
   };
 
   // Get metrics
@@ -416,14 +432,26 @@ export const SystemAuditLogs: React.FC = () => {
           </div>
         </div>
 
-        <button
-          onClick={() => handleExportPDF()}
-          disabled={filteredLogs.length === 0}
-          className="px-4 py-2.5 bg-amber-600 hover:bg-stone-900 text-white font-black text-xs rounded-xl flex items-center justify-center gap-2 shadow-sm transition-all relative z-10 disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
-        >
-          <Printer size={16} />
-          خروجی PDF گزارش فعلی
-        </button>
+        <div className="flex flex-wrap items-center gap-2 relative z-10 shrink-0">
+          <button
+            type="button"
+            onClick={() => handleDownloadPdf()}
+            disabled={filteredLogs.length === 0}
+            className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs rounded-xl flex items-center justify-center gap-2 shadow-sm transition-all disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+          >
+            <FileDown size={16} />
+            <span>ذخیره مستقیم PDF</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handlePrintOfficial()}
+            disabled={filteredLogs.length === 0}
+            className="px-4 py-2.5 bg-stone-900 hover:bg-amber-600 text-white font-black text-xs rounded-xl flex items-center justify-center gap-2 shadow-sm transition-all disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+          >
+            <Printer size={16} />
+            <span>چاپ رسمی</span>
+          </button>
+        </div>
       </div>
 
       {/* Metrics Banner */}
@@ -475,13 +503,24 @@ export const SystemAuditLogs: React.FC = () => {
               </span>
             </div>
           </div>
-          <button
-            onClick={() => handleExportPDF(selectedUser)}
-            className="px-3.5 py-2 bg-stone-900 hover:bg-amber-700 text-white font-black text-xs rounded-xl flex items-center gap-2 shadow-xs transition-all shrink-0"
-          >
-            <Download size={14} />
-            دریافت اختصاصی PDF کاربر ({selectedUserInfo.username})
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => handleDownloadPdf(selectedUser)}
+              className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs rounded-xl flex items-center gap-2 shadow-xs transition-all cursor-pointer"
+            >
+              <Download size={14} />
+              <span>ذخیره مستقیم PDF کاربر ({selectedUserInfo.username})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handlePrintOfficial(selectedUser)}
+              className="px-3.5 py-2 bg-stone-900 hover:bg-amber-700 text-white font-black text-xs rounded-xl flex items-center gap-2 shadow-xs transition-all cursor-pointer"
+            >
+              <Printer size={14} />
+              <span>چاپ رسمی کاربر</span>
+            </button>
+          </div>
         </div>
       )}
 

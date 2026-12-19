@@ -404,13 +404,13 @@ export function buildSampleFehrestBahaPayload() {
     uploadDate: '1404/01/10',
     items: [
       { code: '010201', itemCode: '010201', description: 'تخریب و تسطیح اراضی و آماده‌سازی محل اجرای ساختمان', unit: 'مترمربع', price: 850000, priceListId, priceListTitle: 'فهرست بهای واحد پایه رشته ابنیه سال ۱۴۰۳' },
-      { code: '020302', itemCode: '020302', description: 'گودبرداری و خاکبرداری با ماشین‌آلات در زمین‌های سخت و حمل به خارج کارگاه', unit: 'مترمکعب', price: 1650000, priceListId, priceListTitle: 'فهرست بهای واحد پایه رشته ابنیه سال ۱۴۰۳' },
-      { code: '050201', itemCode: '050201', description: 'تهیه و اجرای بتن مگر با عیار ۲۰۰ کیلوگرم سیمان و بتن مسلح فونداسیون با عیار ۳۵۰', unit: 'مترمکعب', price: 28500000, priceListId, priceListTitle: 'فهرست بهای واحد پایه رشته ابنیه سال ۱۴۰۳' },
-      { code: '060102', itemCode: '060102', description: 'تهیه و اجرای قالب‌بندی فلزی و چوبی سطوح بتنی فونداسیون، ستون و سقف', unit: 'مترمربع', price: 4800000, priceListId, priceListTitle: 'فهرست بهای واحد پایه رشته ابنیه سال ۱۴۰۳' },
-      { code: '070403', itemCode: '070403', description: 'تهیه، برش، خم و بستن میلگرد آجدار A-III در فونداسیون و اسکلت بتنی', unit: 'کیلوگرم', price: 380000, priceListId, priceListTitle: 'فهرست بهای واحد پایه رشته ابنیه سال ۱۴۰۳' },
-      { code: '080104', itemCode: '080104', description: 'ساخت، حمل و نصب اسکلت فلزی پیچ و مهره‌ای و جوشی سالن آمفی‌تئاتر', unit: 'کیلوگرم', price: 690000, priceListId, priceListTitle: 'فهرست بهای واحد پایه رشته ابنیه سال ۱۴۰۳' },
-      { code: '160101', itemCode: '160101', description: 'چیدن دیوار با بلوک سفالی و آجر فشاری به همراه اندود سیمانی و گچ‌کاری', unit: 'مترمربع', price: 3200000, priceListId, priceListTitle: 'فهرست بهای واحد پایه رشته ابنیه سال ۱۴۰۳' },
-      { code: '180201', itemCode: '180201', description: 'اجرای نمای ترکیبی سنگ تراورتن، سرامیک خشک، کف‌سازی، سقف کاذب و نازک‌کاری', unit: 'مترمربع', price: 12500000, priceListId, priceListTitle: 'فهرست بهای واحد پایه رشته ابنیه سال ۱۴۰۳' }
+      { code: '030202', itemCode: '030202', description: 'گودبرداری و خاکبرداری با ماشین‌آلات در زمین‌های سخت و حمل به خارج کارگاه', unit: 'مترمکعب', price: 1650000, priceListId, priceListTitle: 'فهرست بهای واحد پایه رشته ابنیه سال ۱۴۰۳' },
+      { code: '050102', itemCode: '050102', description: 'تهیه و اجرای قالب‌بندی فلزی و چوبی سطوح بتنی فونداسیون، ستون و سقف', unit: 'مترمربع', price: 4800000, priceListId, priceListTitle: 'فهرست بهای واحد پایه رشته ابنیه سال ۱۴۰۳' },
+      { code: '060403', itemCode: '060403', description: 'تهیه، برش، خم و بستن میلگرد آجدار A-III در فونداسیون و اسکلت بتنی', unit: 'کیلوگرم', price: 380000, priceListId, priceListTitle: 'فهرست بهای واحد پایه رشته ابنیه سال ۱۴۰۳' },
+      { code: '070201', itemCode: '070201', description: 'تهیه و اجرای بتن مگر با عیار ۲۰۰ کیلوگرم سیمان و بتن مسلح فونداسیون با عیار ۳۵۰', unit: 'مترمکعب', price: 28500000, priceListId, priceListTitle: 'فهرست بهای واحد پایه رشته ابنیه سال ۱۴۰۳' },
+      { code: '090104', itemCode: '090104', description: 'ساخت، حمل و نصب اسکلت فلزی پیچ و مهره‌ای و جوشی سالن آمفی‌تئاتر', unit: 'کیلوگرم', price: 690000, priceListId, priceListTitle: 'فهرست بهای واحد پایه رشته ابنیه سال ۱۴۰۳' },
+      { code: '110101', itemCode: '110101', description: 'چیدن دیوار با بلوک سفالی و آجر فشاری به همراه اندود سیمانی و گچ‌کاری', unit: 'مترمربع', price: 3200000, priceListId, priceListTitle: 'فهرست بهای واحد پایه رشته ابنیه سال ۱۴۰۳' },
+      { code: '260201', itemCode: '260201', description: 'اجرای نمای ترکیبی سنگ تراورتن، سرامیک خشک، کف‌سازی، سقف کاذب و نازک‌کاری', unit: 'مترمربع', price: 12500000, priceListId, priceListTitle: 'فهرست بهای واحد پایه رشته ابنیه سال ۱۴۰۳' }
     ]
   };
 
@@ -418,13 +418,23 @@ export function buildSampleFehrestBahaPayload() {
   const combinedGeneralCoeff = 1.30 * 1.04 * 1.05; // 1.4196
   const chapterMultMap: Record<string, number> = {
     '01': 1.0,
-    '02': 1.0,
-    '05': 1.05,
-    '06': 1.04,
+    '03': 1.0,
+    '05': 1.04,
+    '06': 1.05,
     '07': 1.05,
-    '08': 1.06,
-    '16': 1.03,
-    '18': 1.04
+    '09': 1.06,
+    '11': 1.03,
+    '26': 1.04
+  };
+  const chapterTitleMap: Record<string, string> = {
+    '01': 'عملیات تخریب',
+    '03': 'عملیات خاکی با ماشین',
+    '05': 'قالب‌بندی و چوب‌بست',
+    '06': 'کارهای فولادی با میلگرد',
+    '07': 'بتن درجا',
+    '09': 'کارهای فولادی سنگین',
+    '11': 'آجرکاری و شفته‌ریزی',
+    '26': 'سنگ‌کاری با سنگ پلاک'
   };
 
   // 6. BOQ Estimate Rows (8 Fehrest-Baha items linked to 6 WBS work packages)
@@ -444,8 +454,8 @@ export function buildSampleFehrestBahaPayload() {
       id: `est_${projectId}_1`,
       wbsCode: 'WBS-1.1',
       wbsTitle: 'تجهیز کارگاه، تخریب، گودبرداری و پایدارسازی گود',
-      code: '020302',
-      chapterCode: '02',
+      code: '030202',
+      chapterCode: '03',
       description: 'گودبرداری و خاکبرداری با ماشین‌آلات در زمین‌های سخت و حمل به خارج کارگاه',
       unit: 'مترمکعب',
       quantity: 4500,
@@ -455,8 +465,8 @@ export function buildSampleFehrestBahaPayload() {
       id: `est_${projectId}_2`,
       wbsCode: 'WBS-1.2',
       wbsTitle: 'اجرای بتن مگر، آرماتوربندی، قالب‌بندی و بتن‌ریزی فونداسیون',
-      code: '050201',
-      chapterCode: '05',
+      code: '070201',
+      chapterCode: '07',
       description: 'تهیه و اجرای بتن مگر با عیار ۲۰۰ کیلوگرم سیمان و بتن مسلح فونداسیون با عیار ۳۵۰',
       unit: 'مترمکعب',
       quantity: 1200,
@@ -466,8 +476,8 @@ export function buildSampleFehrestBahaPayload() {
       id: `est_${projectId}_3`,
       wbsCode: 'WBS-1.2',
       wbsTitle: 'اجرای بتن مگر، آرماتوربندی، قالب‌بندی و بتن‌ریزی فونداسیون',
-      code: '060102',
-      chapterCode: '06',
+      code: '050102',
+      chapterCode: '05',
       description: 'تهیه و اجرای قالب‌بندی فلزی و چوبی سطوح بتنی فونداسیون، ستون و سقف',
       unit: 'مترمربع',
       quantity: 3500,
@@ -477,8 +487,8 @@ export function buildSampleFehrestBahaPayload() {
       id: `est_${projectId}_4`,
       wbsCode: 'WBS-1.3',
       wbsTitle: 'آرماتوربندی و اجرای اسکلت بتنی طبقات ساختمان اداری',
-      code: '070403',
-      chapterCode: '07',
+      code: '060403',
+      chapterCode: '06',
       description: 'تهیه، برش، خم و بستن میلگرد آجدار A-III در فونداسیون و اسکلت بتنی',
       unit: 'کیلوگرم',
       quantity: 110000,
@@ -488,8 +498,8 @@ export function buildSampleFehrestBahaPayload() {
       id: `est_${projectId}_5`,
       wbsCode: 'WBS-1.4',
       wbsTitle: 'ساخت و نصب اسکلت فلزی سالن آمفی‌تئاتر و قاب‌های دهانه بلند',
-      code: '080104',
-      chapterCode: '08',
+      code: '090104',
+      chapterCode: '09',
       description: 'ساخت، حمل و نصب اسکلت فلزی پیچ و مهره‌ای و جوشی سالن آمفی‌تئاتر',
       unit: 'کیلوگرم',
       quantity: 65000,
@@ -499,8 +509,8 @@ export function buildSampleFehrestBahaPayload() {
       id: `est_${projectId}_6`,
       wbsCode: 'WBS-1.5',
       wbsTitle: 'دیوارچینی، سفت‌کاری، عایق‌کاری و اندودهای داخلی',
-      code: '160101',
-      chapterCode: '16',
+      code: '110101',
+      chapterCode: '11',
       description: 'چیدن دیوار با بلوک سفالی و آجر فشاری به همراه اندود سیمانی و گچ‌کاری',
       unit: 'مترمربع',
       quantity: 4800,
@@ -510,8 +520,8 @@ export function buildSampleFehrestBahaPayload() {
       id: `est_${projectId}_7`,
       wbsCode: 'WBS-1.6',
       wbsTitle: 'اجرای نما، نازک‌کاری معماری، کف‌سازی و محوطه‌سازی',
-      code: '180201',
-      chapterCode: '18',
+      code: '260201',
+      chapterCode: '26',
       description: 'اجرای نمای ترکیبی سنگ تراورتن، سرامیک خشک، کف‌سازی، سقف کاذب و نازک‌کاری',
       unit: 'مترمربع',
       quantity: 3200,
@@ -718,9 +728,11 @@ export function buildSampleFehrestBahaPayload() {
       }
     ],
     coefficients: {
-      regional: 1.04,
-      overhead: 1.30,
-      contractor: 1.05,
+      // General multipliers are represented cleanly in generalCoefficients (1.30 * 1.04 * 1.05 = 1.4196);
+      // scalar legacy fields stay at 1.0 to prevent double-multiplication in financial engines.
+      regional: 1.0,
+      overhead: 1.0,
+      contractor: 1.0,
       equipment: 1.0,
       others: 1.0,
       generalCoefficients: [
@@ -731,6 +743,7 @@ export function buildSampleFehrestBahaPayload() {
       chapterCoefficients: Object.entries(chapterMultMap).map(([chapterCode, multiplier], i) => ({
         id: `ch_coeff_${i + 1}`,
         chapterCode,
+        chapterTitle: chapterTitleMap[chapterCode] || `فصل ${chapterCode}`,
         multiplier
       }))
     },

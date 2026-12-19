@@ -1340,6 +1340,14 @@ export const TrackingEvmWorkspace: React.FC<TrackingEvmWorkspaceProps> = ({
                 <span className="font-mono font-bold text-slate-900 dark:text-slate-100 mt-1 block">
                   {formatBillionsOrRial(evm.ac)}
                 </span>
+                {Number(evm.unbilledMaterialsAC || 0) > 0 && (
+                  <span
+                    className="text-[10px] text-amber-700 dark:text-amber-400 font-semibold block mt-0.5"
+                    title="مصالح مصرف‌شده در حواله‌های MIV پس از آخرین صورت‌وضعیت تاییدشده (یا پیش از صدور اولین صورت‌وضعیت)"
+                  >
+                    شامل {formatBillionsOrRial(evm.unbilledMaterialsAC || 0)} مصالح MIV صورت‌وضعیت‌نشده
+                  </span>
+                )}
               </div>
               <div>
                 <span className="text-slate-500 block">EAC استاندارد (BAC/CPI)</span>

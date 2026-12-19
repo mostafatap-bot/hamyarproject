@@ -203,10 +203,7 @@ export const SystemAdminService = {
       targetUser.jobLevel === 'مدیر پروژه' ||
       targetUser.jobLevel === 'مدیر ارشد سازمان' ||
       targetUser.jobTitle === 'مدیر پروژه' ||
-      targetUser.jobTitle === 'مدیر ارشد سازمان' ||
-      targetUser.username === 'mostafa' ||
-      targetUser.username === 'e-pm' ||
-      targetUser.id === 'e-pm';
+      targetUser.jobTitle === 'مدیر ارشد سازمان';
 
     const isWorkshopSupervisorOnly =
       !isProjectManager &&
@@ -441,6 +438,7 @@ export const SystemAdminService = {
         employerOrgId: project.employerOrgId ?? projects[index].employerOrgId,
         consultantOrgId: project.consultantOrgId ?? projects[index].consultantOrgId,
         contractorOrgId: project.contractorOrgId ?? projects[index].contractorOrgId,
+        contractType: (project as any).contractType ?? projects[index].contractType,
         updatedAt: now,
       };
     } else {
@@ -459,7 +457,7 @@ export const SystemAdminService = {
         startDate: '',
         endDate: '',
         siteDeliveryDate: '',
-        contractType: 'فهرست بهایی',
+        contractType: (project as any).contractType || 'فهرست بهایی',
         priceLists: [],
         initialBudget: 0,
         resources: [],
@@ -508,6 +506,73 @@ export const SystemAdminService = {
     return GlobalCacheService.getParsedArray<OrgProjectAccess>(ACCESS_KEY, []);
   },
 
+  detachOrgFromProjectBindings: (orgId: string, projectIds: string[]) => {
+    const cleanOrgId = String(orgId || '').trim();
+    const targetPidSet = new Set(projectIds.map((p) => String(p || '').trim()).filter(Boolean));
+    if (!cleanOrgId || targetPidSet.size === 0) return;
+
+    const clearBindings = (item: any) => {
+      let mutated = false;
+      const next = { ...item };
+      if (String(next.employerOrgId || '').trim() === cleanOrgId) {
+        next.employerOrgId = '';
+        mutated = true;
+      }
+      if (String(next.consultantOrgId || '').trim() === cleanOrgId) {
+        next.consultantOrgId = '';
+        mutated = true;
+      }
+      if (String(next.contractorOrgId || '').trim() === cleanOrgId) {
+        next.contractorOrgId = '';
+        mutated = true;
+      }
+      if (mutated) next.updatedAt = Date.now();
+      return { next, mutated };
+    };
+
+    try {
+      const rawProjects = localStorage.getItem(PROJECT_KEY);
+      if (rawProjects) {
+        const parsed = JSON.parse(rawProjects);
+        if (Array.isArray(parsed)) {
+          let changed = false;
+          const updated = parsed.map((p: any) => {
+            if (!targetPidSet.has(String(p?.id || '').trim())) return p;
+            const { next, mutated } = clearBindings(p);
+            if (mutated) changed = true;
+            return next;
+          });
+          if (changed) {
+            localStorage.setItem(PROJECT_KEY, JSON.stringify(updated));
+          }
+        }
+      }
+    } catch (e) {
+      console.error('Error detaching org from hamyar_projects:', e);
+    }
+
+    try {
+      const rawCbs = localStorage.getItem('hamyar_cbs_contracts');
+      if (rawCbs) {
+        const parsed = JSON.parse(rawCbs);
+        if (Array.isArray(parsed)) {
+          let changed = false;
+          const updated = parsed.map((c: any) => {
+            if (!targetPidSet.has(String(c?.projectId || '').trim())) return c;
+            const { next, mutated } = clearBindings(c);
+            if (mutated) changed = true;
+            return next;
+          });
+          if (changed) {
+            localStorage.setItem('hamyar_cbs_contracts', JSON.stringify(updated));
+          }
+        }
+      }
+    } catch (e) {
+      console.error('Error detaching org from hamyar_cbs_contracts:', e);
+    }
+  },
+
   saveAccess: (access: OrgProjectAccess) => {
     const list = SystemAdminService.getAccess();
     const index = list.findIndex(a => a.id === access.id);
@@ -517,6 +582,7 @@ export const SystemAdminService = {
       list.push(access);
     }
     localStorage.setItem(ACCESS_KEY, JSON.stringify(list));
+    void DatabaseBackupService.flushPendingSync([ACCESS_KEY]).catch(() => {});
   },
 
   saveBatchAccess: (orgId: string, projectIds: string[], isActive: boolean = true) => {
@@ -526,6 +592,9 @@ export const SystemAdminService = {
   syncOrgProjectsAccess: (orgId: string, selectedProjectIds: string[], isActive: boolean = true) => {
     let list = SystemAdminService.getAccess();
     const cleanSelectedIds = Array.from(new Set(selectedProjectIds.map(p => String(p).trim()).filter(Boolean)));
+    const removedProjectIds = list
+      .filter(a => a.orgId === orgId && !cleanSelectedIds.includes(String(a.projectId).trim()))
+      .map(a => String(a.projectId).trim());
     
     // Remove assignments for this org that are no longer in cleanSelectedIds
     list = list.filter(a => a.orgId !== orgId || cleanSelectedIds.includes(String(a.projectId).trim()));
@@ -552,6 +621,11 @@ export const SystemAdminService = {
     });
 
     localStorage.setItem(ACCESS_KEY, JSON.stringify(list));
+
+    // Keep hamyar_projects & hamyar_cbs_contracts clean when org assignments are removed
+    if (removedProjectIds.length > 0) {
+      SystemAdminService.detachOrgFromProjectBindings(orgId, removedProjectIds);
+    }
 
     // Also update any users belonging to this organization if a project was removed
     try {
@@ -580,11 +654,55 @@ export const SystemAdminService = {
       source: 'مدیریت دسترسی پروژه‌ها',
       sourceType: 'ADMIN'
     });
+
+    void DatabaseBackupService.flushPendingSync([
+      ACCESS_KEY,
+      USER_KEY,
+      PROJECT_KEY,
+      'hamyar_cbs_contracts',
+    ]).catch(() => {});
   },
 
   deleteAccess: (id: string) => {
-    const list = SystemAdminService.getAccess().filter(a => a.id !== id);
+    const current = SystemAdminService.getAccess();
+    const target = current.find(a => a.id === id);
+    const list = current.filter(a => a.id !== id);
     localStorage.setItem(ACCESS_KEY, JSON.stringify(list));
+    if (target) {
+      const targetOrgId = String(target.orgId || '').trim();
+      const targetPid = String(target.projectId || '').trim();
+      const stillHasOtherRecord = list.some(
+        a => String(a.orgId || '').trim() === targetOrgId && String(a.projectId || '').trim() === targetPid
+      );
+      if (!stillHasOtherRecord && targetOrgId && targetPid) {
+        SystemAdminService.detachOrgFromProjectBindings(targetOrgId, [targetPid]);
+        try {
+          const users = SystemAdminService.getUsers();
+          let usersChanged = false;
+          const updatedUsers = users.map(user => {
+            if (user.orgId === targetOrgId && Array.isArray(user.projectIds)) {
+              const filtered = user.projectIds.filter(pid => String(pid).trim() !== targetPid);
+              if (filtered.length !== user.projectIds.length) {
+                usersChanged = true;
+                return { ...user, projectIds: filtered };
+              }
+            }
+            return user;
+          });
+          if (usersChanged) {
+            localStorage.setItem(USER_KEY, JSON.stringify(updatedUsers));
+          }
+        } catch (e) {
+          console.error('Error cleaning user projectIds after deleteAccess:', e);
+        }
+      }
+    }
+    void DatabaseBackupService.flushPendingSync([
+      ACCESS_KEY,
+      USER_KEY,
+      PROJECT_KEY,
+      'hamyar_cbs_contracts',
+    ]).catch(() => {});
   },
 
   // --- Rules & Gates (Phase 1 Enforcement) ---
@@ -619,25 +737,26 @@ export const SystemAdminService = {
     if (orgId === 'SYSTEM') return true;
 
     const pId = String(projectId).trim();
+    const accessList = SystemAdminService.getAccess();
+    const projectAccessRecords = accessList.filter(a => String(a.projectId).trim() === pId);
+    const orgRecordsForProject = projectAccessRecords.filter(a => a.orgId === orgId);
+
+    // Explicit access record takes precedence: if deactivated (isActive: false), strictly deny access
+    if (orgRecordsForProject.length > 0) {
+      return orgRecordsForProject.some(a => a.isActive !== false);
+    }
+
     const rawProjects = SystemAdminService.getProjectsRaw();
     const proj = rawProjects.find((p: any) => String(p.id).trim() === pId);
     if (proj && SystemAdminService.isOrgListedOnProjectRecord(orgId, proj)) {
       return true;
     }
 
-    const accessList = SystemAdminService.getAccess();
-    
-    // Check if there are any explicit access records for this project ID across any org
-    const projectAccessRecords = accessList.filter(a => String(a.projectId).trim() === pId);
-    
     if (projectAccessRecords.length === 0) {
-      // If no explicit access restrictions exist yet for this project in access database,
-      // all organizations have access by default
       return true;
     }
 
-    // Otherwise, check if this org is explicitly assigned and active
-    return projectAccessRecords.some(a => a.orgId === orgId && a.isActive);
+    return false;
   },
 
   getAssignedProjectsForOrg: (orgId: string): string[] => {
@@ -648,21 +767,35 @@ export const SystemAdminService = {
 
     const accessList = SystemAdminService.getAccess();
     
-    // Explicit active assignments for this org
-    const assigned = accessList
-      .filter(a => a.orgId === orgId && a.isActive)
-      .map(a => String(a.projectId).trim());
+    // Explicit active vs explicitly revoked assignments for this org
+    const activeAssignedSet = new Set(
+      accessList
+        .filter(a => a.orgId === orgId && a.isActive !== false)
+        .map(a => String(a.projectId).trim())
+    );
+    const revokedSet = new Set(
+      accessList
+        .filter(a => a.orgId === orgId && a.isActive === false)
+        .map(a => String(a.projectId).trim())
+        .filter(pid => !activeAssignedSet.has(pid))
+    );
 
-    // Projects that directly reference this organization as Employer, Consultant, or Contractor
+    // Projects that directly reference this organization as Employer, Consultant, or Contractor (unless explicitly revoked)
     const participating = rawProjects
-      .filter((p: any) => SystemAdminService.isOrgListedOnProjectRecord(orgId, p))
+      .filter((p: any) => {
+        const pid = String(p.id).trim();
+        return !revokedSet.has(pid) && SystemAdminService.isOrgListedOnProjectRecord(orgId, p);
+      })
       .map((p: any) => String(p.id).trim());
 
     // Projects with no explicit access rules set up yet in system_admin_access
     const projectsWithAccessRules = new Set(accessList.map(a => String(a.projectId).trim()));
-    const unrestrictedProjects = allProjects.filter(pId => !projectsWithAccessRules.has(pId));
+    const unrestrictedProjects = allProjects.filter(
+      pId => !projectsWithAccessRules.has(pId) && !revokedSet.has(pId)
+    );
 
-    return Array.from(new Set([...assigned, ...participating, ...unrestrictedProjects]));
+    return Array.from(new Set([...Array.from(activeAssignedSet), ...participating, ...unrestrictedProjects]))
+      .filter(pid => !revokedSet.has(pid));
   },
 
   getProjectsRaw: (): any[] => {
@@ -737,7 +870,12 @@ export const SystemAdminService = {
   getUserAccessibleProjects: (user?: SystemUser | null): any[] => {
     const all = SystemAdminService.getProjectsRaw();
     const targetUser = user !== undefined ? user : SystemAdminService.getCurrentUser();
-    return all.filter((p: any) => SystemAdminService.canUserAccessProject(p.id, targetUser));
+    return all.filter((p: any) => {
+      if (p?.approvalStatus === 'PENDING_APPROVAL' || p?.approvalStatus === 'REJECTED') {
+        return false;
+      }
+      return SystemAdminService.canUserAccessProject(p.id, targetUser);
+    });
   },
 
   getUserAccessibleProjectIds: (user?: SystemUser | null): string[] => {
@@ -883,6 +1021,7 @@ export const SystemAdminService = {
     if (raw === 'projects') return ModuleId.PROJECT_DEFINITION;
     if (raw === 'cbs-management' || raw === 'cbs-contracts') return ModuleId.PROJECT_DEFINITION;
     if (raw.startsWith('communications')) return ModuleId.COMMUNICATIONS;
+    if (raw.startsWith('finance')) return ModuleId.FINANCE_ACCOUNTING;
     if (raw === 'hr-personnel' || raw === 'org-users') return ModuleId.HR;
     return raw;
   },
@@ -908,9 +1047,9 @@ export const SystemAdminService = {
     const userOrg = SystemAdminService.getOrganization(user.orgId);
     const isEmployer = userOrg?.type === OrganizationType.EMPLOYER;
     const isEmployerProjectManager = isEmployer &&
-      (user.role === 'ORG_ADMIN' || user.jobLevel === 'مدیر پروژه' || user.jobLevel === 'مدیر ارشد سازمان' || user.jobTitle === 'مدیر پروژه' || user.username === 'mostafa' || user.username === 'e-pm' || user.id === 'e-pm');
+      (user.role === 'ORG_ADMIN' || user.jobLevel === 'مدیر پروژه' || user.jobLevel === 'مدیر ارشد سازمان' || user.jobTitle === 'مدیر پروژه' || user.jobTitle === 'مدیر ارشد سازمان');
     const isEmployerWorkshopSupervisor = isEmployer &&
-      (user.role === 'ORG_MANAGER' || user.jobLevel === 'سرپرست کارگاه' || user.jobTitle === 'سرپرست کارگاه' || user.username === 'reza' || user.id === 'reza');
+      (user.role === 'ORG_MANAGER' || user.jobLevel === 'سرپرست کارگاه' || user.jobLevel === 'سرپرست کارگاه (مسئول پروژه)' || user.jobTitle === 'سرپرست کارگاه');
 
     if (resolvedModuleId === ModuleId.PROJECT_DEFINITION && (action === 'create' || action === 'edit' || action === 'delete')) {
       if (isEmployerProjectManager) return true;
@@ -937,11 +1076,11 @@ export const SystemAdminService = {
     if (!permission && resolvedModuleId === ModuleId.CBS_STATEMENTS) {
       permission = effectivePermissions.find(p => p.moduleId === ModuleId.TECHNICAL_OFFICE);
     }
-    // Backward compatibility: if user's saved permission list predates DCC_ARCHIVE, fall back to their role/dept standard for DCC_ARCHIVE
-    if (!permission && resolvedModuleId === ModuleId.DCC_ARCHIVE) {
-      const stdDcc = SystemAdminService.getStandardPermissions(user.jobLevel || '', user.role, user.department)
-        .find(p => p.moduleId === ModuleId.DCC_ARCHIVE);
-      if (stdDcc) permission = stdDcc;
+    // Backward compatibility: if user's saved permission list predates DCC_ARCHIVE or FINANCE_ACCOUNTING, fall back to their role/dept standard
+    if (!permission && (resolvedModuleId === ModuleId.DCC_ARCHIVE || resolvedModuleId === ModuleId.FINANCE_ACCOUNTING)) {
+      const stdPerm = SystemAdminService.getStandardPermissions(user.jobLevel || '', user.role, user.department)
+        .find(p => p.moduleId === resolvedModuleId);
+      if (stdPerm) permission = stdPerm;
     }
     if (!permission) {
       // Dashboard remains accessible by default if omitted from legacy records; all other modules deny by default
@@ -1018,7 +1157,7 @@ export const SystemAdminService = {
     if (!dept) return null;
 
     if (dept.includes('دفتر فنی') || dept.includes('متره') || dept.includes('برآورد') || dept.includes('پیمان')) {
-      return [ModuleId.TECHNICAL_OFFICE, ModuleId.CBS_STATEMENTS, ModuleId.COMMUNICATIONS, ModuleId.DCC_ARCHIVE];
+      return [ModuleId.TECHNICAL_OFFICE, ModuleId.CBS_STATEMENTS, ModuleId.FINANCE_ACCOUNTING, ModuleId.COMMUNICATIONS, ModuleId.DCC_ARCHIVE];
     }
     if (dept.includes('اجرا') || dept.includes('کارگاه') || dept.includes('عملیات')) {
       return [ModuleId.EXECUTION, ModuleId.COMMUNICATIONS, ModuleId.DCC_ARCHIVE];
@@ -1027,18 +1166,19 @@ export const SystemAdminService = {
       return [ModuleId.QUALITY_CONTROL, ModuleId.COMMUNICATIONS, ModuleId.DCC_ARCHIVE];
     }
     if (dept.includes('برنامه') || dept.includes('کنترل پروژه')) {
-      return [ModuleId.PLANNING, ModuleId.COMMUNICATIONS, ModuleId.DCC_ARCHIVE];
+      return [ModuleId.PLANNING, ModuleId.FINANCE_ACCOUNTING, ModuleId.COMMUNICATIONS, ModuleId.DCC_ARCHIVE];
     }
     if (dept.includes('ایمنی') || dept.includes('بهداشت') || dept.toUpperCase().includes('HSE') || dept.includes('محیط زیست')) {
       return [ModuleId.HSE, ModuleId.COMMUNICATIONS, ModuleId.DCC_ARCHIVE];
     }
-    if (dept.includes('دبیرخانه') || dept.includes('اداری') || dept.includes('مالی') || dept.includes('مکاتبات') || dept.includes('بازرگانی')) {
-      return [ModuleId.COMMUNICATIONS, ModuleId.DCC_ARCHIVE, ModuleId.CBS_STATEMENTS];
+    if (dept.includes('دبیرخانه') || dept.includes('اداری') || dept.includes('مالی') || dept.includes('حسابداری') || dept.includes('مکاتبات') || dept.includes('بازرگانی')) {
+      return [ModuleId.FINANCE_ACCOUNTING, ModuleId.COMMUNICATIONS, ModuleId.DCC_ARCHIVE, ModuleId.CBS_STATEMENTS];
     }
     if (dept.includes('مدیریت')) {
       return [
         ModuleId.TECHNICAL_OFFICE,
         ModuleId.CBS_STATEMENTS,
+        ModuleId.FINANCE_ACCOUNTING,
         ModuleId.EXECUTION,
         ModuleId.QUALITY_CONTROL,
         ModuleId.PLANNING,
@@ -1057,6 +1197,7 @@ export const SystemAdminService = {
       ModuleId.PROJECT_DEFINITION,
       ModuleId.TECHNICAL_OFFICE,
       ModuleId.CBS_STATEMENTS,
+      ModuleId.FINANCE_ACCOUNTING,
       ModuleId.EXECUTION,
       ModuleId.QUALITY_CONTROL,
       ModuleId.PLANNING,

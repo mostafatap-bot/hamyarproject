@@ -25,6 +25,8 @@ export interface PriceListItem {
   priceListTitle?: string;
   weightPercent?: number; // درصد وزنی برای آیتم‌های ساختار شکست هزینه (CBS)
   quantity?: number; // مقدار فعالیت
+  cbsNodeId?: string;
+  cbsEntryBasis?: 'PERCENT' | 'QUANTITY';
 }
 
 export interface PriceList {
@@ -56,7 +58,8 @@ export interface GeneralCoefficient {
 
 export interface ChapterCoefficient {
   id: string;
-  chapterCode: string; 
+  chapterCode: string;
+  priceListId?: string;
   multiplier: number;
 }
 
@@ -158,6 +161,12 @@ export interface CbsMappingItem {
   activityType?: 'NORMAL' | 'MILESTONE';
   linkedContractCode?: string;
   actualProgress?: number;
+  isSummary?: boolean;
+  constraintType?: 'ASAP' | 'SNET' | 'FNLT' | 'MSO' | 'MFO';
+  constraintDate?: string;
+  manHours?: number;
+  isFeeExempt?: boolean;
+  estimatedCeiling?: number;
 }
 
 export interface ContractAttachment {
@@ -224,6 +233,7 @@ export interface CbsContract {
   isTaxExempt: boolean;
   includeVat?: boolean;
   vatPercent?: number;
+  materialsOnSitePercent?: number;
   otherDeductions: string;
   specialConditions: string;
   cbsMapping: CbsMappingItem[];
@@ -239,8 +249,18 @@ export interface CbsContract {
   createdByJobLevel?: string;
   contractCoefficients?: { id: string; title: string; factor: number }[];
   managementFeePercent?: number;
-  calendarConfig?: { workingDays: string[]; dailyWorkHours: number };
+  adjustmentBaseQuarter?: string;
+  adjustmentBaseYear?: string;
+  bidSubmissionDate?: string;
+  cbsTerms?: Project['cbsTerms'];
+  calendarConfig?: {
+    workingDays: string[];
+    dailyWorkHours: number;
+    holidays?: string[];
+    useIranianHolidays?: boolean;
+  };
   scheduleActivities?: {
+    id?: string;
     activityId: string;
     wbsCode: string;
     name: string;
@@ -251,7 +271,103 @@ export interface CbsContract {
     predecessors: string;
     weightFactor: number;
     linkedContractCode: string;
+    mappedBoqCodes?: string[];
+    constraintType?: 'ASAP' | 'SNET' | 'FNLT' | 'MSO' | 'MFO';
+    constraintDate?: string;
+    manHours?: number;
+    isSummary?: boolean;
   }[];
+}
+
+export type ContractApprovalStatus = 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED';
+
+export type ContractDiffSection =
+  | 'BASIC_DATES'
+  | 'STAKEHOLDERS'
+  | 'FINANCIAL_DEDUCTIONS'
+  | 'WARRANTIES'
+  | 'REVISIONS'
+  | 'WBS_ESTIMATE';
+
+export interface ContractFieldDiff {
+  id: string;
+  section: ContractDiffSection;
+  sectionLabel: string;
+  fieldKey: string;
+  fieldLabel: string;
+  changeType: 'ADDED' | 'MODIFIED' | 'REMOVED';
+  oldValue: string;
+  newValue: string;
+}
+
+export type ContractChangeRequestType = 'EDIT' | 'ARCHIVE' | 'RESTORE';
+export type ContractChangeRequestStatus = 'PENDING' | 'APPROVED' | 'REJECTED';
+
+export interface ContractChangeRequest {
+  id: string;
+  projectId: string;
+  contractNumber: string;
+  projectTitle: string;
+  requestType: ContractChangeRequestType;
+  status: ContractChangeRequestStatus;
+  requestedByUserId?: string;
+  requestedByUsername: string;
+  requestedByName: string;
+  requestedByRole?: string;
+  requestedAt: number;
+  requestedShamsiDate: string;
+  reason: string;
+  diffs: ContractFieldDiff[];
+  proposedProject?: Project;
+  proposedSyncPayload?: {
+    cbsContract?: CbsContract;
+    syncedMapping?: CbsMappingItem[];
+    financialCbsMapping?: CbsMappingItem[];
+    normalizedEstimates?: EstimateItem[];
+    planningActivities?: any[];
+    preserveExistingEstimate?: boolean;
+  };
+  reviewedByUsername?: string;
+  reviewedByName?: string;
+  reviewedAt?: number;
+  reviewedShamsiDate?: string;
+  reviewNote?: string;
+}
+
+export interface ContractChangeAuditRecord {
+  id: string;
+  projectId: string;
+  contractNumber: string;
+  projectTitle: string;
+  eventType:
+    | 'CONTRACT_CREATED_PENDING'
+    | 'CONTRACT_APPROVED'
+    | 'CONTRACT_REJECTED'
+    | 'DIRECT_EDIT'
+    | 'EDIT_REQUEST_SUBMITTED'
+    | 'EDIT_REQUEST_APPROVED'
+    | 'EDIT_REQUEST_REJECTED'
+    | 'DIRECT_ARCHIVE'
+    | 'DIRECT_RESTORE'
+    | 'ARCHIVE_REQUEST_APPROVED'
+    | 'ARCHIVE_REQUEST_REJECTED'
+    | 'RESTORE_REQUEST_APPROVED'
+    | 'RESTORE_REQUEST_REJECTED'
+    | 'HARD_DELETE'
+    | 'BACKUP_EXPORT'
+    | 'BACKUP_IMPORT';
+  actorUsername: string;
+  actorName: string;
+  actorRole?: string;
+  reviewedByName?: string;
+  timestamp: number;
+  shamsiDate: string;
+  timeText: string;
+  summary: string;
+  reason?: string;
+  reviewNote?: string;
+  diffs: ContractFieldDiff[];
+  requestId?: string;
 }
 
 export interface Project {
@@ -265,6 +381,16 @@ export interface Project {
   consultantOrgId?: string;
   contractorOrgId?: string;
   status: 'ACTIVE' | 'PENDING' | 'COMPLETED' | 'ARCHIVED' | 'REGISTERED';
+  previousStatus?: 'ACTIVE' | 'PENDING' | 'COMPLETED' | 'ARCHIVED' | 'REGISTERED';
+  archivedAt?: number;
+  archiveReason?: string;
+  approvalStatus?: ContractApprovalStatus;
+  submittedForApprovalAt?: number;
+  submittedForApprovalBy?: string;
+  approvedBy?: string;
+  approvedAt?: number;
+  approvedShamsiDate?: string;
+  rejectionReason?: string;
   startDate: string;
   endDate: string;
   siteDeliveryDate: string;
@@ -293,6 +419,15 @@ export interface Project {
   paymentTerms?: string;
   billingPeriod?: string;
   adjustmentPeriod?: string;
+  adjustmentBaseQuarter?: string;
+  adjustmentBaseYear?: string;
+  bidSubmissionDate?: string;
+  calendarConfig?: {
+    workingDays: string[];
+    dailyWorkHours: number;
+    holidays?: string[];
+    useIranianHolidays?: boolean;
+  };
   advancePaymentPercent?: number;
   advancePaymentAmount?: number;
   advanceRetentionPercent?: number;
@@ -303,6 +438,7 @@ export interface Project {
   isTaxExempt?: boolean;
   includeVat?: boolean;
   vatPercent?: number;
+  materialsOnSitePercent?: number;
   otherDeductions?: string;
   specialConditions?: string;
   financialProgress?: number;
@@ -361,6 +497,7 @@ export interface Project {
     fixedMonthlyFeeAmount?: number;
     revolvingFundAmount?: number;
     revolvingFundReplenishPercent?: number;
+    gmpCeiling?: number;
     reimbursableCostsPolicy?: string;
     nonReimbursableCostsPolicy?: string;
   };
@@ -369,7 +506,23 @@ export interface Project {
     isAdjustable?: boolean;
     adjustmentIndexType?: 'FIXED_NO_ADJUSTMENT' | 'INDEX_BASED' | 'FORMULA_BASED';
     maxVariationCeilingPercent?: number;
+    adjustmentFormulaNotes?: string;
+    adjustmentFixedCoeff?: number;
+    adjustmentEngWeight?: number;
+    adjustmentProcWeight?: number;
+    adjustmentConstWeight?: number;
+    engineeringInsurancePercent?: number;
+    procurementInsurancePercent?: number;
+    constructionInsurancePercent?: number;
+    liquidatedDamagesCapPercent?: number;
+    hasForeignCurrencyPortion?: boolean;
+    foreignCurrencyCode?: string;
+    foreignCurrencyPortionPercent?: number;
+    baseExchangeRate?: number;
   };
+
+  // Unit-Price (فهرست‌بهایی) specialized contractual terms
+  unitPriceTerms?: UnitPriceTerms;
 
   defaultSettings?: {
     allowOverBudget?: boolean;
@@ -377,6 +530,34 @@ export interface Project {
     autoLockFrozenItems?: boolean;
     notifyOnStatusChange?: boolean;
   };
+}
+
+export type UnbudgetedBasePriceListPolicy =
+  | 'REQUIRE_VARIATION_APPROVAL'
+  | 'ALLOW_AT_BASE_PRICE_LIST'
+  | 'ALLOW_WITH_ARTICLE29_TRACKING';
+
+export interface UnitPriceTerms {
+  /**
+   * سیاست قراردادی برخورد با ردیف‌هایی که در برآورد منضم به پیمان نیستند
+   * ولی در دفترچه‌های فهرست‌بهای پایه منضم به پیمان وجود دارند.
+   */
+  unbudgetedBasePriceListPolicy?: UnbudgetedBasePriceListPolicy;
+  /** آیا ضرایب پیمان و ضریب فصل روی اقلام فهرست‌بهای پایه خارج از برآورد اعمال شود؟ */
+  applyContractCoefficientsToUnbudgetedBaseItems?: boolean;
+  /** ضریب اختصاصی در صورت غیرفعال بودن اعمال کامل ضرایب پیمان (پیش‌فرض ۱) */
+  customUnbudgetedBaseCoefficient?: number;
+  /** شماره بند / ماده شرط خصوصی در متن پیمان (اختیاری) */
+  clauseReference?: string;
+  /**
+   * آیا اقلام خارج از برآورد / ستاره‌دار که هنوز مصوبه قیمت جدید و تغییر مقادیر ندارند
+   * تا زمان تصویب نهایی در مبلغ قابل پرداخت صورت‌وضعیت معلق (مسدود) شوند؟ (پیش‌فرض: بله)
+   */
+  blockUnapprovedNewPricesInStatements?: boolean;
+  /** آیا مالیات بر ارزش افزوده روی مبلغ مصالح پای‌کار (ماده ۳۷) اعمال شود؟ (پیش‌فرض: بله) */
+  applyVatToMaterialsOnSite?: boolean;
+  /** آیا کسورات قانونی (بیمه، حسن انجام کار، مالیات و پیش‌پرداخت) روی مصالح پای‌کار اعمال شود؟ (پیش‌فرض: بله) */
+  applyStatutoryToMaterialsOnSite?: boolean;
 }
 
 export type ItemType = 'NORMAL' | 'STARRED' | 'INVOICE';
@@ -398,6 +579,8 @@ export interface EstimateItem {
   weightPercent?: number; // CBS weight percent
   wbsCode?: string; // Optional linked Operational WBS Work Package code
   wbsTitle?: string;
+  isFeeExempt?: boolean;
+  isSummary?: boolean;
 
   // Phase 4A: Workflow
   status?: WorkflowStatus;
@@ -412,6 +595,13 @@ export interface EstimateItem {
   // Phase 4D: Freeze
   isFinalFrozen?: boolean;
   total?: number;
+
+  // Phase 1 Estimate Governance: Baseline vs Variation Provenance (Nashriyeh 4311)
+  originalContractQty?: number;
+  isContractBaseline?: boolean;
+  addedViaVariationId?: string;
+  addedViaVariationNumber?: string;
+  priceAnalysisRef?: string;
 }
 
 export interface MetreRow {
@@ -439,6 +629,7 @@ export interface MetreRow {
   unitPrice?: number; // New field: Custom price for Starred/Invoice items in Metre
   priceListId?: string;
   isManualPartialTotal?: boolean;
+  cbsNodeId?: string;
   cbsEntryBasis?: 'PERCENT' | 'QUANTITY';
   locationNote?: string;
   isDeduction?: boolean;
@@ -561,12 +752,25 @@ export interface ProjectMinute {
   disciplineTitle?: string;
 
   // Engineering & Site Metadata
-  minuteCategory?: 'WORK_VOLUME' | 'HIDDEN_WORK' | 'SITE_MATERIAL' | 'DEMOLITION' | 'EXTRA_ORDER';
+  minuteCategory?: 'WORK_VOLUME' | 'HIDDEN_WORK' | 'SITE_MATERIAL' | 'DEMOLITION' | 'EXTRA_ORDER' | 'RECTIFICATION' | 'PROGRESS_CBS' | 'MILESTONE_DELIVERY' | 'COST_PLUS_EXPENSE';
   drawingRef?: string;
   elevationOrAxis?: string;
   linkedPermitId?: string;
   sketchRef?: string;
   qcSheetRef?: string;
+
+  // Legal Rectification (Amendment / Delta) & Superseding Audit Trail
+  isRectification?: boolean; // صورت‌جلسه اصلاحی / برگشت مقدار (مجاز به ثبت مقادیر منفی در ریزمتره)
+  rectifiesMinuteId?: string; // شناسه صورت‌جلسه مرجع که اصلاح یا جایگزین می‌شود
+  rectifiesMinuteNumber?: string; // شماره صورت‌جلسه مرجع
+  rectificationReason?: string; // علت مستند فنی/حقوقی اصلاح
+  originalWorkPeriod?: string; // دوره / فصل واقعی وقوع عملیات (جهت اعمال شاخص صحیح در تعدیل)
+  isSuperseded?: boolean; // ابطال و جایگزین‌شده (خارج از محاسبات و غیرقابل ویرایش)
+  supersededByMinuteId?: string;
+  supersededByMinuteNumber?: string;
+  supersededAt?: string;
+  supersededBy?: string;
+  supersededReason?: string;
   
   // Phase 4A: Workflow
   status?: WorkflowStatus;
@@ -631,17 +835,48 @@ export interface WorkPermitChecklistResponse {
 export interface WorkPermitExtensionRecord {
   id: string;
   extendedAt: string;
+  previousEndDate?: string;
   previousEndTime: string;
+  requestedEndDate?: string;
+  requestedEndTime?: string;
   newEndTime: string;
   newDate?: string;
+  isDateModifiedByConsultant?: boolean;
   reason: string;
+  consultantComment?: string;
+  requestedBy?: string;
   extendedBy: string;
+}
+
+export interface WorkPermitExtensionRequest {
+  id: string;
+  status: 'PENDING_CONSULTANT' | 'APPROVED' | 'MODIFIED_AND_APPROVED' | 'REJECTED';
+  requestedAt: string;
+  requestedByUserId?: string;
+  requestedByName: string;
+  previousEndDate: string;
+  previousEndTime: string;
+  requestedEndDate: string;
+  requestedEndTime: string;
+  reason: string;
+  decidedAt?: string;
+  decidedByUserId?: string;
+  decidedByName?: string;
+  approvedEndDate?: string;
+  approvedEndTime?: string;
+  isDateModifiedByConsultant?: boolean;
+  consultantComment?: string;
+  contractorNotifiedOfModification?: boolean;
 }
 
 export interface WorkPermitCloseOut {
   isClosed: boolean;
+  closedDate?: string;
+  closedTime?: string;
   closedAt?: string;
   closedBy?: string;
+  originalEndDate?: string;
+  originalEndTime?: string;
   // Engineering handover checks
   executedPerIfc?: boolean;
   qcInspectionPassed?: boolean;
@@ -779,10 +1014,16 @@ export interface WorkPermit {
   attachmentNotes?: string;
 
   // Extensions, Stop Work Order (SWO) & Close-out Handover
+  originalEndDate?: string;
+  extensionRequest?: WorkPermitExtensionRequest;
   extensionHistory?: WorkPermitExtensionRecord[];
   suspensionReason?: string;
+  lastSuspensionReason?: string;
   suspendedBy?: string;
   suspendedAt?: string;
+  resumeReason?: string;
+  resumedBy?: string;
+  resumedAt?: string;
   closeOut?: WorkPermitCloseOut;
 
   // Contractor Disciplines
@@ -844,6 +1085,113 @@ export interface WorkPermit {
   module?: string;
 }
 
+export interface StatementMaterialOnSiteItem {
+  id: string;
+  title: string;
+  unit?: string;
+  quantity: number;
+  unitPrice: number;
+  payablePercent: number; // نرخ پرداخت مصالح پای کار طبق ماده ۳۷ (معمولاً ۷۰٪ تا ۸۵٪)
+  totalAmount: number;
+  note?: string;
+}
+
+export type StatementCustomLineCategory =
+  | 'DELAY_PENALTY'
+  | 'QC_NCR_DEDUCTION'
+  | 'ON_ACCOUNT_PAYMENT'
+  | 'SUBCONTRACTOR_DEDUCTION'
+  | 'OTHER_DEDUCTION'
+  | 'OTHER_ADDITION';
+
+export interface StatementCustomLineItem {
+  id: string;
+  category: StatementCustomLineCategory;
+  title: string;
+  kind: 'DEDUCTION' | 'ADDITION';
+  amount: number;
+  referenceNo?: string;
+  note?: string;
+}
+
+export interface StatementFinancialSnapshot {
+  frozenAt: string;
+  frozenBy?: string;
+  previousRaw: number;
+  periodRaw: number;
+  cumulativeRaw: number;
+  previousGross: number;
+  periodGross: number;
+  cumulativeGross: number;
+  contractor: { previous: number; current: number; cumulative: number };
+  consultant: { previous: number; current: number; cumulative: number };
+  employer: { previous: number; current: number; cumulative: number };
+  materialsOnSitePrevious: number;
+  materialsOnSitePeriod: number;
+  materialsOnSiteCumulative: number;
+  customDeductionsPrevious: number;
+  customAdditionsPrevious: number;
+  customDeductionsPeriod: number;
+  customAdditionsPeriod: number;
+  customDeductionsCumulative: number;
+  customAdditionsCumulative: number;
+  applyDed: boolean;
+  applyVat: boolean;
+  contractIncludesVat: boolean;
+  insPct: number;
+  perfPct: number;
+  taxPct: number;
+  advPct: number;
+  vatPct: number;
+  totalDedPct: number;
+  advanceCap: number;
+  remainingAdvanceBalance: number;
+  isAdvanceFullyRecovered: boolean;
+  prevInsurance: number;
+  prevPerformance: number;
+  prevTax: number;
+  prevAdvance: number;
+  prevTotalDeductions: number;
+  prevVat: number;
+  prevNetPayable: number;
+  periodInsurance: number;
+  periodPerformance: number;
+  periodTax: number;
+  periodAdvance: number;
+  periodTotalDeductions: number;
+  periodVat: number;
+  periodNetPayable: number;
+  cumInsurance: number;
+  cumPerformance: number;
+  cumTax: number;
+  cumAdvance: number;
+  cumTotalDeductions: number;
+  cumVat: number;
+  cumNetPayable: number;
+  revisedContractBudget?: number;
+  contractCoefficientsSnapshot?: Project['coefficients'];
+}
+
+export type StatementPaymentMethod =
+  | 'BANK_TRANSFER'
+  | 'TREASURY_BILL'
+  | 'CHEQUE'
+  | 'OFFSET';
+
+export type StatementPaymentStatus = 'UNPAID' | 'PARTIAL' | 'PAID';
+
+export interface StatementPaymentRecord {
+  id: string;
+  date: string; // Persian Shamsi payment date (YYYY/MM/DD)
+  amount: number;
+  method: StatementPaymentMethod;
+  referenceNo?: string; // شماره حواله / چک / اسناد خزانه اسلامی
+  maturityDate?: string; // تاریخ سررسید (ویژه اسناد خزانه اسلامی اخزا / چک)
+  note?: string;
+  recordedBy?: string;
+  recordedAt?: string;
+}
+
 export interface Statement {
   id: string;
   projectId: string;
@@ -854,9 +1202,39 @@ export interface Statement {
   description: string;
   selectedMinuteIds: string[]; // IDs of minutes included in this statement
   status: WorkflowStatus | 'DRAFT' | 'PENDING' | 'APPROVED'; // Backward compatibility
-  statementType?: 'INTERIM' | 'PRE_FINAL' | 'FINAL';
+  statementType?: 'INTERIM' | 'PRE_FINAL' | 'FINAL' | 'FINAL_SUPPLEMENT';
   applyStatutoryDeductions?: boolean;
   applyVat?: boolean;
+
+  // Official Revision & Superseding Audit Trail (Article 37 / Article 40)
+  revisionNumber?: number; // 0 = نسخه اصلی، 1 = تجدیدنظر اول (Rev.1)، ...
+  revisesStatementId?: string; // شناسه صورت‌وضعیت مرجع که تجدیدنظر یا متمم شده
+  revisesStatementNumber?: string; // شماره صورت‌وضعیت مرجع
+  revisionReason?: string; // علت مستند قانونی/فنی تجدیدنظر یا متمم قطعی
+  isSuperseded?: boolean; // نسخه قبلی باطل/جایگزین‌شده (خارج از زنجیره تجمعی)
+  supersededByStatementId?: string;
+  supersededByStatementNumber?: string;
+  supersededAt?: string;
+  supersededBy?: string;
+  supersededReason?: string;
+
+  // Article 37 Materials on Site & Contractual Deductions/Additions
+  materialsOnSiteItems?: StatementMaterialOnSiteItem[];
+  materialsOnSiteCumulativeAmount?: number;
+  customLineItems?: StatementCustomLineItem[];
+
+  // Persisted headline totals & Immutable Final Approval Snapshot
+  cumulativeAmount?: number;
+  periodAmount?: number;
+  netPayableAmount?: number;
+  financialSnapshot?: StatementFinancialSnapshot;
+
+  // Article 37 & Circular 5090 Payment / Treasury Tracking
+  paymentRecords?: StatementPaymentRecord[];
+  paidAmount?: number;
+  paymentStatus?: StatementPaymentStatus;
+  paymentDueDate?: string;
+  lastPaymentDate?: string;
   
   // Phase 4A: Workflow
   assigneeId?: string;
@@ -916,6 +1294,7 @@ export interface MrsRecord {
   targetWbsCode?: string; // بسته هزینه / ردیف پیمان متناظر
   isOnSitePayable?: boolean; // مصالح پای‌کار قابل درج در صورت‌وضعیت
   linkedStatementId?: string; // شناسه صورت‌وضعیت مرتبط
+  linkedMinuteNumber?: string; // شماره صورت‌جلسه اجرا مرتبط
 
   // Approvals
   techOfficeApproval?: ApprovalDetail; // دفتر فنی پیمانکار
@@ -1021,6 +1400,7 @@ export interface MrvRecord {
   storageLocation: string;
   targetWbsCode?: string;
   linkedMivSerial?: string;
+  linkedMinuteNumber?: string;
   reason?: string;
   items: MivMaterialItem[];
 
@@ -1084,6 +1464,8 @@ export interface MaterialCatalogSetting {
   minStockLevel: number;
   wastageLimitPercent: number;
   estimatedBoqQty: number;
+  linkedBoqCodes?: string[];
+  bomCoefficient?: number;
   standardUnitPrice: number;
   onSiteEligible: boolean;
 }
@@ -1114,6 +1496,10 @@ export interface VariationItem {
   isLumpSumRow?: boolean; // ردیف مقطوع / بر حسب مبلغ بدون وابستگی به مقدار
   isNewItem?: boolean; // ردیف جدید اضافه‌شده در تغییر مقادیر (قابل ویرایش کد، شرح، واحد و بهای واحد توسط ارکان پروژه)
   priceListId?: string;
+  priceAnalysisRef?: string; // شماره صورتجلسه آنالیز بها برای ردیف‌های ستاره‌دار / فاکتوری (بند ج ماده ۲۹)
+  isBasePriceListClauseItem?: boolean; // ردیف فهرست‌بهای پایه فاقد برآورد اولیه (مشمول بند قرارداد فهرست‌بها)
+  baseIndexPeriod?: string; // دوره شاخص مبنای اختصاصی ردیف جدید (زمان توافق قیمت جدید / ابلاغ VO)
+  baseIndexOverride?: number; // شاخص مبنای اختصاصی ردیف جدید
 }
 
 export type BreakdownVariationType =
@@ -1134,6 +1520,11 @@ export interface VariationOrder {
   variationType?: BreakdownVariationType;
   directiveNumber?: string;
   technicalJustification?: string;
+  baseIndexPeriod?: string; // دوره شاخص مبنای تغییر مقادیر / ابلاغ کار جدید
+  timeImpactDays?: number;
+  consultantTimeImpactDays?: number;
+  employerTimeImpactDays?: number;
+  durationDifference?: number;
 
   // Phase 4A: Workflow
   assigneeId?: string;
@@ -1167,6 +1558,7 @@ export interface ChapterPeriodIndex {
   discipline?: string; // e.g., 'CIVIL' | 'MECHANICAL' | 'ELECTRICAL' | 'ROAD'
   disciplineTitle?: string; // e.g., 'ابنیه' | 'تاسیسات مکانیکی' | 'تاسیسات برقی'
   chapterTitle?: string; // e.g., 'عملیات تخریب' | 'لوله‌های فولادی'
+  starredBaseIndex?: number; // شاخص مبنای اختصاصی اقلام ستاره‌دار همین فصل (I₀*)
   isStarredCustomBase?: boolean; // آیا دارای شاخص مبنای اختصاصی (اقلام ستاره‌دار/قیمت جدید) است؟
   customBasePeriodTitle?: string; // عنوان دوره شاخص مبنای اختصاصی
 }
@@ -1176,6 +1568,43 @@ export interface AdjustmentPeriod {
   title: string;
   days: number;
   indices: ChapterPeriodIndex[];
+}
+
+export interface AdjustmentSnapshotChapterLine {
+  periodId: string;
+  chapterCode: string;
+  disciplineKey: string;
+  prevCumulativeWork: number;
+  currCumulativeWork: number;
+  periodWorkAmount: number;
+  excludedForeignAmount?: number;
+  starredPortionAmount: number;
+  baseIndex: number;
+  performanceIndex: number;
+  capIndex?: number;
+  starredBaseIndex?: number;
+  effectivePerfIndex: number;
+  adjustableFactor?: number;
+  adjustmentAmount: number;
+}
+
+export interface AdjustmentFinancialSnapshot {
+  grossAdjustment: number;
+  deductedProvisional: number;
+  netPayableAdjustment: number;
+  totalBaseWorkAmount: number;
+  excludedInvoiceAmount: number;
+  excludedForeignTotalAmount?: number;
+  starredTotalAmount: number;
+  weightedAverageK: number;
+  weightedIndexGrowthPercent: number;
+  adjustmentMode?: 'UNIT_PRICE_INDEX' | 'CBS_INDEX' | 'CBS_FORMULA_EPC';
+  formulaFixedCoeff?: number;
+  chapterLines: AdjustmentSnapshotChapterLine[];
+  capturedAt: string;
+  frozenAt?: string;
+  frozenBy?: string;
+  isFrozenSnapshot: boolean;
 }
 
 export interface AdjustmentRecord {
@@ -1197,10 +1626,27 @@ export interface AdjustmentRecord {
   adjustmentType?: 'PROVISIONAL' | 'FINAL' | 'DIFFERENTIAL'; // نوع تعدیل: علی‌الحساب (موقت) | قطعی | مابه‌التفاوت قطعی و موقت
   linkedProvisionalAdjustmentId?: string; // شناسه تعدیل علی‌الحساب قبلی همین صورت‌وضعیت
   deductedProvisionalAmount?: number; // مبلغ تعدیل علی‌الحساب کسر شده در تعدیل قطعی
-  starredBaseIndexOverride?: number; // شاخص مبنای اختصاصی اقلام ستاره‌دار
+  starredBaseIndexOverride?: number; // شاخص مبنای اختصاصی اقلام ستاره‌دار (مقدار پیش‌فرض کل سند)
   starredBasePeriodTitle?: string; // دوره شاخص مبنای اقلام ستاره‌دار
   recordedStatementNetAmount?: number; // مبلغ کارکرد خالص صورت‌وضعیت در زمان ثبت (جهت پایش همگام‌سازی)
-  
+  cbsFormulaParams?: {
+    fixedCoeff?: number;
+    engWeight?: number;
+    procWeight?: number;
+    constWeight?: number;
+    excludeForeignPortion?: boolean;
+    foreignCurrencyPortionPercent?: number;
+  };
+  financialSnapshot?: AdjustmentFinancialSnapshot; // اسنپ‌شات مالی تثبیت‌شده در زمان ثبت و تایید نهایی/قفل
+
+  // Finance & Treasury payment tracking (Phase 2)
+  netPayableAmount?: number;
+  paymentRecords?: StatementPaymentRecord[];
+  paidAmount?: number;
+  paymentStatus?: StatementPaymentStatus;
+  paymentDueDate?: string;
+  lastPaymentDate?: string;
+
   // Workflow fields
   assigneeId?: string;
   workflowHistory: WorkflowEvent[];
@@ -1208,6 +1654,154 @@ export interface AdjustmentRecord {
   ownerOrgId: string;
   currentOrgId: string;
   isFinalFrozen?: boolean;
+  frozenAt?: string;
+  frozenBy?: string;
+}
+
+// --- Finance & Accounting Module Types (Phase 2) ---
+export type FinanceBondType =
+  | 'TENDER'            // ضمانت‌نامه شرکت در مناقصه
+  | 'PERFORMANCE'       // ضمانت‌نامه انجام تعهدات (ماده ۳۴)
+  | 'ADVANCE'           // ضمانت‌نامه پیش‌پرداخت (ماده ۳۶)
+  | 'RETENTION_RELEASE'; // ضمانت‌نامه آزادسازی سپرده حسن انجام کار (ماده ۳۵)
+
+export type FinanceBondStatus =
+  | 'ACTIVE'
+  | 'EXTENDED'
+  | 'RELEASED'
+  | 'EXPIRED';
+
+export interface FinanceBankBond {
+  id: string;
+  projectId: string;
+  bondType: FinanceBondType;
+  bondNumber: string; // شماره ضمانت‌نامه بانکی
+  issuingBank: string; // نام بانک و شعبه صادرکننده
+  amount: number; // مبلغ ضمانت‌نامه (ریال)
+  issueDate: string; // تاریخ صدور (شمسی YYYY/MM/DD)
+  expiryDate: string; // تاریخ سررسید (شمسی YYYY/MM/DD)
+  status: FinanceBondStatus;
+  beneficiary?: string; // ذینفع (کارفرما)
+  note?: string;
+  createdBy?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export type FinanceTaxRecordKind =
+  | 'SSO_INSURANCE'    // بیمه تامین اجتماعی (ماده ۳۸)
+  | 'WITHHOLDING_TAX'  // مالیات تکلیفی پیمانکاری
+  | 'VAT_RETURN';      // مالیات بر ارزش افزوده (فصلی/صورت‌وضعیت)
+
+export type FinanceTaxRecordStatus =
+  | 'PENDING'   // در انتظار واریز / اخذ مفاصا
+  | 'PAID'      // واریز شده به سازمان مربوطه
+  | 'CLEARED';  // مفاصاحساب نهایی صادر شد
+
+export interface FinanceTaxClearanceRecord {
+  id: string;
+  projectId: string;
+  kind: FinanceTaxRecordKind;
+  statementId?: string; // شناسه صورت‌وضعیت مرتبط (اختیاری)
+  statementNumber?: string;
+  workshopRowCode?: string; // کد کارگاه / ردیف پیمان تامین اجتماعی
+  periodTitle: string; // دوره (مثلاً صورت‌وضعیت شماره ۳ / فصل پاییز ۱۴۰۴)
+  amount: number; // مبلغ واریزی یا تسویه‌شده (ریال)
+  paymentDate: string; // تاریخ واریز یا صدور مفاصاحساب (شمسی)
+  receiptNo?: string; // شماره فیش / شماره نامه مفاصاحساب ماده ۳۸
+  status: FinanceTaxRecordStatus;
+  note?: string;
+  createdBy?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+// --- Finance & Accounting Phase 3: Double-Entry Contracting Ledger & Job Costing ---
+export type FinanceAccountCategory =
+  | 'ASSET'       // دارایی‌ها
+  | 'LIABILITY'   // بدهی‌ها
+  | 'REVENUE'     // درآمد پیمان
+  | 'COST'        // بهای تمام‌شده پیمان
+  | 'EXPENSE';    // هزینه‌های مالی و عمومی
+
+export interface FinanceChartAccount {
+  code: string;
+  name: string;
+  category: FinanceAccountCategory;
+  normalSide: 'DEBIT' | 'CREDIT';
+  description?: string;
+}
+
+export interface FinanceJournalLine {
+  id: string;
+  accountCode: string;
+  accountName: string;
+  description?: string;
+  debit: number;
+  credit: number;
+  costCenter?: string; // کد کارگاه / مرکز هزینه / WBS
+}
+
+export type FinanceJournalStatus = 'DRAFT' | 'POSTED';
+
+export type FinanceJournalSourceType =
+  | 'MANUAL'
+  | 'STATEMENT_APPROVAL'
+  | 'DISBURSEMENT'
+  | 'EXPENSE'
+  | 'TAX_REMITTANCE';
+
+export interface FinanceJournalEntry {
+  id: string;
+  projectId: string;
+  voucherNumber: string; // شماره سند حسابداری (مثلاً V-1404-001)
+  date: string; // تاریخ سند (شمسی YYYY/MM/DD)
+  description: string;
+  status: FinanceJournalStatus;
+  sourceType: FinanceJournalSourceType;
+  sourceRefKey?: string; // کلید یکتا برای جلوگیری از سند تکراری روی یک صورت‌وضعیت/پرداخت/هزینه
+  lines: FinanceJournalLine[];
+  totalDebit: number;
+  totalCredit: number;
+  createdBy?: string;
+  createdAt?: string;
+  postedBy?: string;
+  postedAt?: string;
+  updatedAt?: string;
+}
+
+export type FinanceExpenseCategory =
+  | 'LABOR'          // دستمزد و نیروی انسانی کارگاه
+  | 'MATERIALS'      // مصالح، آهن‌آلات، بتن و تجهیزات
+  | 'MACHINERY'      // اجاره، تعمیرات و سوخت ماشین‌آلات
+  | 'SUBCONTRACTOR'  // پیمانکاران جزء و دستمزدی
+  | 'SITE_OVERHEAD'  // سربار کارگاه و هزینه‌های جاری تنخواه
+  | 'BOND_BANK_FEE'; // کارمزد بانک و تمدید ضمانت‌نامه
+
+export type FinanceExpensePaymentSource =
+  | 'PETTY_CASH'     // تنخواه کارگاه
+  | 'COMPANY_BANK'   // حساب بانکی شرکت
+  | 'CREDIT_PAYABLE'; // نسیه / حساب‌های پرداختنی
+
+export type FinanceExpenseStatus = 'DRAFT' | 'APPROVED' | 'PAID';
+
+export interface FinanceExpenseRecord {
+  id: string;
+  projectId: string;
+  expenseDate: string; // تاریخ هزینه (شمسی YYYY/MM/DD)
+  category: FinanceExpenseCategory;
+  title: string; // شرح هزینه / بابت
+  vendorName?: string; // طرف حساب / فروشنده / پیمانکار جزء
+  invoiceNo?: string; // شماره فاکتور یا قبض
+  costCenter?: string; // کد WBS / جبهه کاری / مرکز هزینه
+  paymentSource: FinanceExpensePaymentSource;
+  amount: number; // مبلغ کل (ریال)
+  status: FinanceExpenseStatus;
+  linkedJournalId?: string; // شناسه سند حسابداری صادرشده
+  note?: string;
+  createdBy?: string;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 // --- Execution Module Types (Daily Reports) ---
@@ -1372,6 +1966,10 @@ export interface PlanningActivity {
   replanDate?: string;
   claimedProgress?: number;
   executedQuantity?: number;
+  activityType?: 'NORMAL' | 'MILESTONE';
+  constraintType?: 'ASAP' | 'SNET' | 'FNLT' | 'MSO' | 'MFO';
+  constraintDate?: string;
+  manHours?: number;
 }
 
 export interface ReplanActivityEntry {

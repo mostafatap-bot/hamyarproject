@@ -1,34 +1,96 @@
-
-import React from 'react';
-import { AlertTriangle } from 'lucide-react';
+import React, { useState } from 'react';
+import { AlertTriangle, Trash2, X } from 'lucide-react';
+import { MotionModal } from './ui/MotionPrimitives';
+import { Button } from './ui/Button';
+import { appToast } from './ui/AppToaster';
 
 interface DeleteModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onConfirm: () => void;
+  onConfirm: () => void | Promise<void>;
   title: string;
   description: string;
   children?: React.ReactNode;
+  confirmLabel?: string;
 }
 
-const DeleteModal: React.FC<DeleteModalProps> = ({ isOpen, onClose, onConfirm, title, description, children }) => {
-  if (!isOpen) return null;
+const DeleteModal: React.FC<DeleteModalProps> = ({
+  isOpen,
+  onClose,
+  onConfirm,
+  title,
+  description,
+  children,
+  confirmLabel = 'تایید و حذف',
+}) => {
+  const [isDeleting, setIsDeleting] = useState(false);
+
+  const handleConfirm = async () => {
+    if (isDeleting) return;
+    setIsDeleting(true);
+    try {
+      await Promise.resolve(onConfirm());
+      appToast.success('عملیات حذف انجام شد', title);
+    } catch (err: any) {
+      appToast.error('خطا در انجام عملیات حذف', err?.message || 'لطفاً مجدداً تلاش کنید.');
+    } finally {
+      setIsDeleting(false);
+    }
+  };
 
   return (
-    <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-stone-900/60 backdrop-blur-md animate-fadeIn">
-      <div className="bg-white dark:bg-slate-900 rounded-3xl shadow-2xl p-7 w-full max-w-md text-center border border-slate-200/70 dark:border-slate-800">
-        <div className="w-14 h-14 bg-red-50 dark:bg-red-950/50 text-red-500 rounded-full mx-auto flex items-center justify-center mb-3.5">
-          <AlertTriangle size={28}/>
+    <MotionModal
+      isOpen={isOpen}
+      onClose={isDeleting ? undefined : onClose}
+      overlayClassName="z-[120]"
+      maxWidthClass="max-w-md"
+      className="p-6"
+    >
+      <div className="flex items-start justify-between gap-3 mb-3">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 rounded-xl border border-rose-200/80 dark:border-rose-900/60 flex items-center justify-center shrink-0">
+            <AlertTriangle size={20} strokeWidth={2} />
+          </div>
+          <h3 className="text-sm sm:text-base font-semibold text-zinc-900 dark:text-zinc-50 text-right">
+            {title}
+          </h3>
         </div>
-        <h3 className="text-lg font-black text-stone-800 dark:text-slate-100">{title}</h3>
-        <p className="text-sm text-stone-500 dark:text-slate-400 mt-2 leading-relaxed">{description}</p>
-        {children && <div className="mt-4 text-right">{children}</div>}
-        <div className="flex gap-3 mt-6">
-          <button onClick={onClose} className="flex-1 py-3 rounded-xl bg-slate-100 dark:bg-slate-800 text-stone-700 dark:text-slate-200 font-bold hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors cursor-pointer">انصراف</button>
-          <button onClick={onConfirm} className="flex-1 py-3 rounded-xl bg-red-600 text-white font-bold hover:bg-red-700 transition-colors cursor-pointer">تایید و حذف</button>
-        </div>
+        <Button
+          variant="ghost"
+          size="icon"
+          disabled={isDeleting}
+          onClick={onClose}
+          className="h-8 w-8 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+          aria-label="بستن"
+        >
+          <X size={16} />
+        </Button>
       </div>
-    </div>
+      <p className="text-xs sm:text-[13px] text-zinc-600 dark:text-zinc-400 leading-relaxed text-right">
+        {description}
+      </p>
+      {children && <div className="mt-4 text-right">{children}</div>}
+      <div className="flex items-center gap-2.5 mt-6">
+        <Button
+          variant="outline"
+          disabled={isDeleting}
+          onClick={onClose}
+          className="flex-1"
+        >
+          انصراف
+        </Button>
+        <Button
+          variant="destructive"
+          isLoading={isDeleting}
+          loadingText="در حال حذف..."
+          leftIcon={<Trash2 size={14} />}
+          onClick={handleConfirm}
+          className="flex-1"
+        >
+          {confirmLabel}
+        </Button>
+      </div>
+    </MotionModal>
   );
 };
 

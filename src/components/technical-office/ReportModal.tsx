@@ -9,6 +9,7 @@ import { SystemAdminService } from '../../../services/systemAdminService';
 import { OrganizationType } from '../../../systemAdminTypes';
 import { HRService } from '../../../services/hrService';
 import { formatUserDisplayFormal } from '../../utils/userFormatter';
+import { appToast } from '../../../components/ui';
 
 interface ReportModalProps {
   isOpen: boolean;
@@ -68,8 +69,9 @@ const ReportModal: React.FC<ReportModalProps> = ({
   if (!isOpen || !currentProject) return null;
 
   const showToast = (msg: string) => {
-    setToastMsg(msg);
-    setTimeout(() => setToastMsg(null), 4000);
+    if (msg.includes('خطا') || msg.includes('وارد حساب')) appToast.error(msg);
+    else appToast.success(msg);
+    setToastMsg(null);
   };
 
   const handleRegisterSignatureOnReport = () => {

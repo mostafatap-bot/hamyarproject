@@ -230,16 +230,23 @@ export const ContractRuleEngine = {
 
     const metreSynced =
       contractSummary.contractType === 'FEHREST_BAHA' ||
-      contractSummary.contractType === 'CBS'
+      contractSummary.contractType === 'CBS' ||
+      contractSummary.contractType === 'LUMP_SUM' ||
+      contractSummary.contractType === 'COST_PLUS'
         ? calculateWbsActualProgressFromMetres(asActivities, estimates, metres, pId)
         : asActivities;
 
     const metreProgressById = new Map<string, number>();
+    const metreQtyById = new Map<string, number>();
     metreSynced.forEach((a) => {
-      if (a) metreProgressById.set(a.id, safeNum(a.actualProgress, 0));
+      if (!a) return;
+      metreProgressById.set(a.id, safeNum(a.actualProgress, 0));
+      if (a.executedQuantity !== undefined) {
+        metreQtyById.set(a.id, safeNum(a.executedQuantity, 0));
+      }
     });
 
-    // 2. Statements cumulative mapping
+    // 2. Statements cumulative mapping (including CBS `values` array synced from Technical Office)
     const statements = [
       ...loadCleanArray<any>('hamyar_statements'),
       ...loadCleanArray<any>('hamyar_cbs_statements'),
@@ -256,7 +263,9 @@ export const ContractRuleEngine = {
     const stmtNodeProgress = new Map<string, number>();
     const stmtNodeQty = new Map<string, number>();
     statements.forEach((stmt) => {
-      const items = Array.isArray(stmt.items)
+      const items = Array.isArray(stmt.values) && stmt.values.length > 0
+        ? stmt.values
+        : Array.isArray(stmt.items)
         ? stmt.items
         : Array.isArray(stmt.nodes)
         ? stmt.nodes
@@ -265,23 +274,39 @@ export const ContractRuleEngine = {
         : [];
       items.forEach((it: any) => {
         if (!it || typeof it !== 'object') return;
-        const k = normKey(it.cbsNodeId || it.cbsCode || it.wbsCode || it.code || it.itemCode);
-        if (!k) return;
+        const keys = Array.from(
+          new Set(
+            [
+              normKey(it.cbsNodeId),
+              normKey(it.cbsId),
+              normKey(it.cbsCode),
+              normKey(it.wbsCode),
+              normKey(it.code),
+              normKey(it.itemCode),
+            ].filter(Boolean),
+          ),
+        );
+        if (keys.length === 0) return;
         const pct = safeNum(
           it.cumulativeProgressPercent ??
+            it.employerProgressPercent ??
+            it.consultantProgressPercent ??
+            it.currentProgressPercent ??
             it.progressPercent ??
             it.actualProgress ??
             it.cumulativePercent ??
             0,
           0,
         );
-        if (pct > 0) {
-          stmtNodeProgress.set(k, Math.max(stmtNodeProgress.get(k) || 0, Math.min(100, pct)));
-        }
-        const qty = safeNum(it.cumulativeQty ?? it.currentQty ?? it.quantity ?? 0, 0);
-        if (qty > 0) {
-          stmtNodeQty.set(k, (stmtNodeQty.get(k) || 0) + qty);
-        }
+        const qty = safeNum(it.cumulativeQuantity ?? it.cumulativeQty ?? it.currentQuantity ?? it.currentQty ?? it.quantity ?? 0, 0);
+        keys.forEach((k) => {
+          if (pct > 0) {
+            stmtNodeProgress.set(k, Math.max(stmtNodeProgress.get(k) || 0, Math.min(100, pct)));
+          }
+          if (qty > 0) {
+            stmtNodeQty.set(k, Math.max(stmtNodeQty.get(k) || 0, qty));
+          }
+        });
       });
     });
 
@@ -334,7 +359,7 @@ export const ContractRuleEngine = {
       const fromMetres = metreProgressById.get(node.id) || 0;
       if (fromMetres > candidatePct) candidatePct = fromMetres;
 
-      let bestQty = Number(node.executedQuantity || 0);
+      let bestQty = Math.max(Number(node.executedQuantity || 0), metreQtyById.get(node.id) || 0);
 
       keys.forEach((k) => {
         const sPct = stmtNodeProgress.get(k);
@@ -436,7 +461,9 @@ export const ContractRuleEngine = {
 
     const metreSynced =
       contractSummary.contractType === 'FEHREST_BAHA' ||
-      contractSummary.contractType === 'CBS'
+      contractSummary.contractType === 'CBS' ||
+      contractSummary.contractType === 'LUMP_SUM' ||
+      contractSummary.contractType === 'COST_PLUS'
         ? calculateWbsActualProgressFromMetres(asActivities, estimates, filteredMetres, pId)
         : asActivities;
 
@@ -470,7 +497,9 @@ export const ContractRuleEngine = {
     const stmtRefByKey = new Map<string, string>();
     statements.forEach((stmt) => {
       const refNum = stmt.statementNumber || stmt.number || stmt.title || 'صورت‌وضعیت';
-      const items = Array.isArray(stmt.items)
+      const items = Array.isArray(stmt.values) && stmt.values.length > 0
+        ? stmt.values
+        : Array.isArray(stmt.items)
         ? stmt.items
         : Array.isArray(stmt.nodes)
         ? stmt.nodes
@@ -483,6 +512,7 @@ export const ContractRuleEngine = {
           new Set(
             [
               normKey(it.cbsNodeId),
+              normKey(it.cbsId),
               normKey(it.cbsCode),
               normKey(it.wbsCode),
               normKey(it.code),
@@ -492,20 +522,23 @@ export const ContractRuleEngine = {
         );
         const pct = safeNum(
           it.cumulativeProgressPercent ??
+            it.employerProgressPercent ??
+            it.consultantProgressPercent ??
+            it.currentProgressPercent ??
             it.progressPercent ??
             it.actualProgress ??
             it.cumulativePercent ??
             0,
           0,
         );
-        const qty = safeNum(it.cumulativeQty ?? it.currentQty ?? it.quantity ?? 0, 0);
+        const qty = safeNum(it.cumulativeQuantity ?? it.cumulativeQty ?? it.currentQuantity ?? it.currentQty ?? it.quantity ?? 0, 0);
         keys.forEach((k) => {
           if (pct > (stmtPctByKey.get(k) || 0)) {
             stmtPctByKey.set(k, Math.min(100, pct));
             stmtRefByKey.set(k, String(refNum));
           }
           if (qty > 0) {
-            stmtQtyByKey.set(k, (stmtQtyByKey.get(k) || 0) + qty);
+            stmtQtyByKey.set(k, Math.max(stmtQtyByKey.get(k) || 0, qty));
             if (!stmtRefByKey.has(k)) stmtRefByKey.set(k, String(refNum));
           }
         });
@@ -831,6 +864,9 @@ export const ContractRuleEngine = {
       ev: safeNum(ev, 0),
       ac: safeNum(ac, 0),
       baseAC: safeNum(acData.baseAC, 0),
+      statementsAC: safeNum(acData.statementsAC ?? acData.baseAC, 0),
+      unbilledMaterialsAC: safeNum(acData.unbilledMaterialsAC, 0),
+      materialsInventoryValue: safeNum(acData.materialsInventoryValue, 0),
       adjustmentAmount: safeNum(contractSummary.adjustmentAmount || acData.adjustmentAmount, 0),
       sv: safeNum(std.sv, 0),
       cv: safeNum(std.cv, 0),

@@ -1,11 +1,10 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { ShieldAlert, X } from 'lucide-react';
 import { WorkflowAction, Project } from '../../types';
-import { OrganizationType, SystemUser } from '../../systemAdminTypes';
+import { SystemUser } from '../../systemAdminTypes';
 import { WorkflowService } from '../../services/workflowService';
 import { SystemAdminService } from '../../services/systemAdminService';
 import { HRService } from '../../services/hrService';
-import { formatUserDisplayFormal } from '../../src/utils/userFormatter';
 import { SignaturePreviewCard } from '../../src/components/common/WorkflowIdentityBadges';
 import {
   WorkflowApprovalModeSelector,
@@ -13,11 +12,19 @@ import {
   WorkflowRecipientCards,
   WorkflowQuickCommentChips,
 } from '../../src/components/workflow/WorkflowCustodyBadge';
+import {
+  Button,
+  FormField,
+  Textarea,
+  MotionModal,
+  MotionFormContainer,
+  appToast,
+} from '../ui';
 
 interface HseWorkflowModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onConfirm: () => void;
+  onConfirm: () => void | Promise<void>;
   actionType: WorkflowAction | null;
   item: any;
   assignee: string;
@@ -45,39 +52,47 @@ export const HseWorkflowModal: React.FC<HseWorkflowModalProps> = ({
   setAttachWorkflowSignature,
   currentProject,
 }) => {
-  if (!isOpen || !actionType) return null;
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [touchedSubmit, setTouchedSubmit] = useState(false);
 
   const { isPM, isWorkshopManager } = WorkflowService.getUserRoleFlags(currentUser);
   const isPMOrWorkshopManager =
     isPM || isWorkshopManager || currentUser?.role === 'SYSTEM_ADMIN';
 
-  const isRequiresAssignee =
-    [
-      'SUBMIT',
-      'RESUBMIT',
-      'REASSIGN',
-      'SEND_TO_CONSULTANT',
-      'SEND_TO_EMPLOYER',
-      'SEND_TO_CONTRACTOR',
-      'RETURN_TO_CONTRACTOR',
-      'RETURN_TO_CONSULTANT',
-      'REJECT',
-    ].includes(actionType as string) ||
-    (actionType === 'APPROVE' && !isPMOrWorkshopManager);
-
-  const isCommentRequired = [
-    'REJECT',
-    'RETURN_TO_CONTRACTOR',
-    'RETURN_TO_CONSULTANT',
-    'UNFREEZE_BY_VARIATION',
-  ].includes(actionType as string);
-
-  const recipientResolution = WorkflowService.getEligibleRecipientsForAction(
-    item,
-    actionType,
-    currentUser,
-    currentProject?.id || item?.projectId,
+  const isRequiresAssignee = Boolean(
+    actionType &&
+      ([
+        'SUBMIT',
+        'RESUBMIT',
+        'REASSIGN',
+        'SEND_TO_CONSULTANT',
+        'SEND_TO_EMPLOYER',
+        'SEND_TO_CONTRACTOR',
+        'RETURN_TO_CONTRACTOR',
+        'RETURN_TO_CONSULTANT',
+        'REJECT',
+      ].includes(actionType as string) ||
+        (actionType === 'APPROVE' && !isPMOrWorkshopManager))
   );
+
+  const isCommentRequired = Boolean(
+    actionType &&
+      [
+        'REJECT',
+        'RETURN_TO_CONTRACTOR',
+        'RETURN_TO_CONSULTANT',
+        'UNFREEZE_BY_VARIATION',
+      ].includes(actionType as string)
+  );
+
+  const recipientResolution = actionType
+    ? WorkflowService.getEligibleRecipientsForAction(
+        item,
+        actionType,
+        currentUser,
+        currentProject?.id || item?.projectId
+      )
+    : { users: [] };
   const targetUsers = recipientResolution.users;
 
   const hrSig =
@@ -92,140 +107,186 @@ export const HseWorkflowModal: React.FC<HseWorkflowModalProps> = ({
   const userOrgType = currentUser
     ? SystemAdminService.getOrganization(currentUser.orgId)?.type
     : undefined;
-  const actionLabel = WorkflowService.getActionLabel(
-    actionType,
-    userOrgType,
-    currentUser?.id,
-  );
+  const actionLabel = actionType
+    ? WorkflowService.getActionLabel(actionType, userOrgType, currentUser?.id)
+    : '';
+
+  const assigneeError =
+    touchedSubmit && isRequiresAssignee && !assignee
+      ? 'انتخاب گیرنده یا ارجاع‌شونده برای این اقدام الزامی است.'
+      : undefined;
+  const commentError =
+    (touchedSubmit || comment.length > 0) && isCommentRequired && !comment.trim()
+      ? 'برای اقدامات رد، عودت یا بازگشایی، ثبت توضیحات الزامی می‌باشد.'
+      : undefined;
+
   const isConfirmDisabled =
     (isRequiresAssignee && !assignee) || (isCommentRequired && !comment.trim());
 
+  const handleConfirmClick = async () => {
+    setTouchedSubmit(true);
+    if (isConfirmDisabled) {
+      appToast.error('لطفاً فیلدهای الزامی گردش کار را تکمیل نمایید.');
+      return;
+    }
+    setIsSubmitting(true);
+    try {
+      await Promise.resolve(onConfirm());
+      appToast.success(`اقدام «${actionLabel}» با موفقیت ثبت شد.`);
+      setTouchedSubmit(false);
+    } catch (err: any) {
+      appToast.error(err?.message || 'خطا در ثبت اقدام گردش کار.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   return (
-    <div
-      className="fixed inset-0 z-[150] flex items-center justify-center p-4 bg-stone-900/60 backdrop-blur-xs animate-fadeIn"
-      dir="rtl"
+    <MotionModal
+      isOpen={Boolean(isOpen && actionType)}
+      onClose={() => {
+        if (isSubmitting) return;
+        setTouchedSubmit(false);
+        onClose();
+      }}
+      overlayClassName="z-[150]"
+      maxWidthClass="max-w-lg"
+      className="overflow-hidden text-zinc-900 dark:text-zinc-50"
     >
-      <div className="bg-white dark:bg-slate-900 rounded-3xl shadow-2xl w-full max-w-lg overflow-hidden border border-stone-200 dark:border-slate-800">
-        <div className="p-5 border-b border-stone-200 dark:border-slate-800 flex justify-between items-center bg-stone-50/70 dark:bg-slate-800/50">
-          <h3 className="font-black text-stone-800 dark:text-white flex items-center gap-2 text-sm md:text-base">
-            <ShieldAlert size={20} className="text-amber-600" />
-            تایید اقدام گردش کار: {actionLabel}
-          </h3>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-2 hover:bg-stone-200 dark:hover:bg-slate-700 rounded-full transition-colors text-stone-500 cursor-pointer"
-          >
-            <X size={18} />
-          </button>
-        </div>
+      {actionType && (
+        <>
+          <div className="px-5 py-4 border-b border-zinc-200 dark:border-zinc-800 flex justify-between items-center bg-zinc-50/70 dark:bg-zinc-900/50">
+            <h3 className="font-semibold text-zinc-900 dark:text-zinc-50 flex items-center gap-2 text-sm md:text-base">
+              <ShieldAlert size={18} className="text-amber-600 shrink-0" />
+              <span>تایید اقدام گردش کار: {actionLabel}</span>
+            </h3>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={() => {
+                setTouchedSubmit(false);
+                onClose();
+              }}
+              disabled={isSubmitting}
+              className="h-8 w-8"
+              title="بستن"
+            >
+              <X size={16} />
+            </Button>
+          </div>
 
-        <div className="p-6 space-y-5 max-h-[80vh] overflow-y-auto">
-          <WorkflowDecisionHeader item={item} action={actionType} />
+          <MotionFormContainer className="p-5 sm:p-6 space-y-4 max-h-[80vh] overflow-y-auto custom-scrollbar">
+            <WorkflowDecisionHeader item={item} action={actionType} />
 
-          {(isRequiresAssignee || actionType === 'APPROVE') && (
-            <div className="space-y-3">
-              <WorkflowApprovalModeSelector
-                action={actionType}
-                currentUser={currentUser}
-                userOrgType={userOrgType}
-                hasAssigneeSelected={Boolean(assignee)}
-                onSelectFinalInternalApproval={() => onAssigneeChange('')}
-                onSelectStepReferral={() => {
-                  if (!assignee && targetUsers.length > 0) {
-                    onAssigneeChange(targetUsers[0].id);
-                  }
-                }}
-              />
-
-              {!(actionType === 'APPROVE' && isPMOrWorkshopManager && !assignee) && (
-                <WorkflowRecipientCards
-                  users={targetUsers}
-                  selectedUserId={assignee}
-                  onSelect={(id) => onAssigneeChange(id)}
+            {(isRequiresAssignee || actionType === 'APPROVE') && (
+              <div className="space-y-3">
+                <WorkflowApprovalModeSelector
                   action={actionType}
+                  currentUser={currentUser}
+                  userOrgType={userOrgType}
+                  hasAssigneeSelected={Boolean(assignee)}
+                  onSelectFinalInternalApproval={() => onAssigneeChange('')}
+                  onSelectStepReferral={() => {
+                    if (!assignee && targetUsers.length > 0) {
+                      onAssigneeChange(targetUsers[0].id);
+                    }
+                  }}
                 />
-              )}
-            </div>
-          )}
 
-          <div className="space-y-2">
-            <WorkflowQuickCommentChips
-              action={actionType}
-              currentComment={comment}
-              onSelectChip={(next) => onCommentChange(next)}
-            />
-            <label className="text-xs font-black text-stone-700 dark:text-slate-300 block">
-              توضیحات و هامش (دستور کار / ملاحظات ایمنی){isCommentRequired ? ' *' : ''}:
-            </label>
-            <textarea
-              value={comment}
-              onChange={(e) => onCommentChange(e.target.value)}
-              rows={3}
-              placeholder={
-                isCommentRequired
-                  ? 'درج دلیل و شرح دقیق اشکال/عودت یا بازگشایی الزامی است...'
-                  : 'توضیحات و ملاحظات نظارتی خود را اینجا ثبت فرمایید...'
-              }
-              className="w-full bg-stone-50 dark:bg-slate-800 border border-stone-300 dark:border-slate-700 rounded-2xl px-3.5 py-2.5 text-xs font-bold text-stone-800 dark:text-slate-200 outline-none focus:border-amber-500 resize-none"
-            />
-            {isCommentRequired && !comment.trim() && (
-              <p className="text-[11px] font-bold text-amber-700 dark:text-amber-400">
-                برای اقدامات رد، عودت یا بازگشایی، ثبت توضیحات الزامی می‌باشد.
-              </p>
-            )}
-          </div>
-
-          {!isNoSignatureAction && (
-            <div className="space-y-2 border-t border-stone-200 dark:border-slate-800 pt-3">
-              <div className="flex items-center justify-between">
-                <label className="flex items-center gap-2 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={attachWorkflowSignature}
-                    onChange={(e) => setAttachWorkflowSignature(e.target.checked)}
-                    className="w-4 h-4 rounded text-amber-600 focus:ring-amber-500 cursor-pointer accent-amber-600"
-                  />
-                  <span className="text-xs font-bold text-stone-800 dark:text-slate-200">
-                    درج امضای الکترونیکی دیجیتال در سوابق و فرم چاپی
-                  </span>
-                </label>
-                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-400 border border-amber-200 dark:border-amber-800">
-                  تایید رسمی
-                </span>
+                {!(actionType === 'APPROVE' && isPMOrWorkshopManager && !assignee) && (
+                  <FormField error={assigneeError}>
+                    <WorkflowRecipientCards
+                      users={targetUsers}
+                      selectedUserId={assignee}
+                      onSelect={(id) => onAssigneeChange(id)}
+                      action={actionType}
+                    />
+                  </FormField>
+                )}
               </div>
+            )}
 
-              {attachWorkflowSignature && (
-                <div className="p-3 bg-stone-50 dark:bg-slate-800/80 border border-stone-200 dark:border-slate-700 rounded-xl">
-                  <SignaturePreviewCard user={currentUser} signature={hrSig} />
-                </div>
-              )}
+            <div className="space-y-2">
+              <WorkflowQuickCommentChips
+                action={actionType}
+                currentComment={comment}
+                onSelectChip={(next) => onCommentChange(next)}
+              />
+              <FormField
+                label="توضیحات و هامش (دستور کار / ملاحظات ایمنی)"
+                htmlFor="hse-workflow-comment"
+                required={isCommentRequired}
+                error={commentError}
+              >
+                <Textarea
+                  id="hse-workflow-comment"
+                  value={comment}
+                  onChange={(e) => onCommentChange(e.target.value)}
+                  rows={3}
+                  hasError={Boolean(commentError)}
+                  placeholder={
+                    isCommentRequired
+                      ? 'درج دلیل و شرح دقیق اشکال/عودت یا بازگشایی الزامی است...'
+                      : 'توضیحات و ملاحظات نظارتی خود را اینجا ثبت فرمایید...'
+                  }
+                />
+              </FormField>
             </div>
-          )}
 
-          <div className="flex gap-3 pt-2">
-            <button
-              type="button"
-              onClick={onClose}
-              className="flex-1 py-2.5 rounded-xl bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 dark:hover:bg-slate-700 text-stone-600 dark:text-slate-300 font-bold text-xs transition-colors cursor-pointer"
-            >
-              انصراف
-            </button>
-            <button
-              type="button"
-              onClick={onConfirm}
-              disabled={isConfirmDisabled}
-              className={`flex-1 py-2.5 rounded-xl font-black text-xs shadow-md transition-all text-white ${
-                isConfirmDisabled
-                  ? 'bg-stone-300 dark:bg-slate-700 text-stone-500 cursor-not-allowed shadow-none'
-                  : 'bg-amber-600 hover:bg-amber-700 active:scale-95 cursor-pointer'
-              }`}
-            >
-              تایید و ثبت اقدام
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
+            {!isNoSignatureAction && (
+              <div className="space-y-2.5 border-t border-zinc-200 dark:border-zinc-800 pt-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="flex items-center gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={attachWorkflowSignature}
+                      onChange={(e) => setAttachWorkflowSignature(e.target.checked)}
+                      className="w-4 h-4 rounded text-amber-600 focus:ring-amber-500 cursor-pointer accent-amber-600"
+                    />
+                    <span className="text-xs font-medium text-zinc-800 dark:text-zinc-200">
+                      درج امضای الکترونیکی دیجیتال در سوابق و فرم چاپی
+                    </span>
+                  </label>
+                  <span className="text-[10.5px] font-semibold px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-400 border border-amber-200 dark:border-amber-800">
+                    تایید رسمی
+                  </span>
+                </div>
+
+                {attachWorkflowSignature && (
+                  <div className="p-3 bg-zinc-50 dark:bg-zinc-900/70 border border-zinc-200 dark:border-zinc-800 rounded-xl">
+                    <SignaturePreviewCard user={currentUser} signature={hrSig} />
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-zinc-200 dark:border-zinc-800">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  setTouchedSubmit(false);
+                  onClose();
+                }}
+                disabled={isSubmitting}
+              >
+                انصراف
+              </Button>
+              <Button
+                type="button"
+                variant={isNoSignatureAction ? 'destructive' : 'primary'}
+                onClick={handleConfirmClick}
+                disabled={isConfirmDisabled}
+                isLoading={isSubmitting}
+                loadingText="در حال ثبت اقدام..."
+              >
+                تایید و ثبت اقدام
+              </Button>
+            </div>
+          </MotionFormContainer>
+        </>
+      )}
+    </MotionModal>
   );
 };

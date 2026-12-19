@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { appToast } from '../components/ui';
 import {
   ClipboardCheck,
   AlertTriangle,
@@ -302,10 +303,11 @@ export default function QualityControl() {
   // In-app Toast Notification (replaces native browser alert)
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'warning' | 'info' } | null>(null);
   const showToast = useCallback((message: string, type: 'success' | 'error' | 'warning' | 'info' = 'info') => {
-    setToast({ message, type });
-    window.setTimeout(() => {
-      setToast((prev) => (prev?.message === message ? null : prev));
-    }, 4500);
+    if (type === 'success') appToast.success(message);
+    else if (type === 'error') appToast.error(message);
+    else if (type === 'warning') appToast.warning(message);
+    else appToast.info(message);
+    setToast(null);
   }, []);
 
   const [projects, setProjects] = useState<Project[]>(() => {
@@ -377,6 +379,8 @@ export default function QualityControl() {
       'user-changed',
       'projects-updated',
       'permits-updated',
+      'minutes-updated',
+      'metres-updated',
       'cbs-nodes-updated',
       'materials-updated',
       'hamyar-materials-extra-updated',

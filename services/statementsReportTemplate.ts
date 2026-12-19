@@ -1,3 +1,4 @@
+import * as XLSX from 'xlsx';
 import {
   AdjustmentRecord,
   EstimateItem,
@@ -8,9 +9,29 @@ import {
   Project,
   ProjectMinute,
   Statement,
+  VariationOrder,
   WorkflowStatus,
 } from '../types';
 import { WorkflowService } from './workflowService';
+import {
+  findMatchingBasePriceListItem,
+  findMatchingEstimateForMetre,
+  isBlockUnapprovedNewPricesInStatementsEnabled,
+  isMetreRowUnapprovedNewPrice,
+  isUnbudgetedBasePriceListAllowed,
+} from './minutesMetreService';
+import {
+  compareStatementsSequence,
+  computeAdjustmentChapterValue,
+  computeRevisedContractBudget,
+  computeStatementCustomLines,
+  computeStatementMaterialsOnSiteAmount,
+  computeStatementPaymentSummary,
+  computeStatementStatutoryBreakdown,
+  isMinuteAllowedInStatementStatus,
+  isStatementActiveInChain,
+  resolveAdjustmentNetAmount,
+} from './financialCalculationEngine';
 import {
   OfficialEstimateReportParts,
   OfficialPrintOrientation,
@@ -112,6 +133,19 @@ export interface StatementBreakdownResult {
   linkedAdjustmentCount: number;
   chaptersCount: number;
   progressPercent: number;
+  heldNewPriceCount: number;
+  heldNewPriceRaw: number;
+  heldNewPriceCoeff: number;
+  materialsOnSitePrevious: number;
+  materialsOnSitePeriod: number;
+  materialsOnSiteCumulative: number;
+  customDeductionsPrevious: number;
+  customAdditionsPrevious: number;
+  customDeductionsPeriod: number;
+  customAdditionsPeriod: number;
+  customDeductionsCumulative: number;
+  customAdditionsCumulative: number;
+  isFromFinancialSnapshot: boolean;
 }
 
 export interface TeksaMetreDetailRow {
@@ -512,6 +546,7 @@ export const getDisciplineChapterTitle = (
 };
 
 export const getStatementTypeLabel = (type?: Statement['statementType']): string => {
+  if (type === 'FINAL_SUPPLEMENT') return 'متمم صورت‌وضعیت قطعی (ماده ۴۰)';
   if (type === 'FINAL') return 'صورت‌وضعیت قطعی';
   if (type === 'PRE_FINAL') return 'ماقبل قطعی';
   return 'موقت کارکرد';
@@ -567,6 +602,7 @@ export interface ComputeStatementWorkspaceParams {
   minutes: ProjectMinute[];
   metres: MetreRow[];
   estimates: EstimateItem[];
+  variations?: VariationOrder[];
   adjustments: AdjustmentRecord[];
   cbsNodes?: any[];
   config: StatementsReportConfig;
@@ -592,6 +628,7 @@ export const computeStatementWorkspace = (
     minutes,
     metres,
     estimates,
+    variations = [],
     adjustments,
     cbsNodes,
     config,
@@ -603,6 +640,29 @@ export const computeStatementWorkspace = (
   } = params;
 
   const isCbs = isBreakdownContractProject(project);
+  const shouldHoldUnapprovedNewPrices =
+    !isCbs && isBlockUnapprovedNewPricesInStatementsEnabled(project);
+
+  const isRowHeldForNewPrice = (m: MetreRow): boolean =>
+    shouldHoldUnapprovedNewPrices &&
+    isMetreRowUnapprovedNewPrice({
+      row: m,
+      estimates,
+      variations,
+      project,
+      projectId: selectedProjectId,
+    });
+
+  const isRowUnbudgetedBase = (m: MetreRow, resolvedType?: ItemType): boolean => {
+    if (isCbs) return false;
+    const t = String(resolvedType || m.itemType || 'NORMAL').toUpperCase();
+    if (t === 'STARRED' || t === 'INVOICE') return false;
+    if (!isUnbudgetedBasePriceListAllowed(project)) return false;
+    if (findMatchingEstimateForMetre(estimates, selectedProjectId, m.itemCode, m.priceListId)) {
+      return false;
+    }
+    return Boolean(findMatchingBasePriceListItem(project, m.itemCode, m.priceListId));
+  };
   const cbsResolver = isCbs
     ? buildBreakdownHierarchyResolver(project, selectedProjectId, cbsNodes)
     : null;
@@ -613,33 +673,24 @@ export const computeStatementWorkspace = (
         !(s as any).isArchived &&
         checkItemVisibility(s, 'statement'),
     )
-    .sort((a, b) => parsePersianNum(a.number) - parsePersianNum(b.number));
+    .sort(compareStatementsSequence);
+
+  // Active non-rejected statements eligible for cumulative billing chain
+  const projStmtsActiveChain = projStmtsAll.filter((s) => isStatementActiveInChain(s));
 
   const stmtById = new Map(projStmtsAll.map((s) => [s.id, s]));
   const minuteById = new Map(minutes.map((m) => [m.id, m]));
 
-  const isMinuteAllowedInStatement = (min?: ProjectMinute): boolean => {
-    if (!min) return false;
-    if (isCbs) return true;
-    if (min.isFinalFrozen) return true;
-    const st = WorkflowService.getStatus(min as any);
-    return (
-      st === WorkflowStatus.APPROVED_FINAL ||
-      st === WorkflowStatus.APPROVED_BY_EMPLOYER ||
-      st === WorkflowStatus.APPROVED_BY_CONSULTANT ||
-      st === WorkflowStatus.APPROVED_INTERNAL ||
-      (min.status as any) === 'APPROVED'
-    );
-  };
+  const isMinuteAllowedInStatement = (min?: ProjectMinute): boolean =>
+    isMinuteAllowedInStatementStatus(min, isCbs);
 
-  // Resolve cumulative minute IDs preserving statement provenance
+  // Resolve cumulative minute IDs preserving statement provenance (excluding rejected/archived statements)
   const getCumulativeMinuteOriginMap = (stmt: Statement): Map<string, string> => {
     const originMap = new Map<string, string>(); // minuteId -> statement.number where first billed
-    const currNum = parsePersianNum(stmt.number);
 
-    projStmtsAll.forEach((s) => {
+    projStmtsActiveChain.forEach((s) => {
       if (s.id === stmt.id) return;
-      if (parsePersianNum(s.number) < currNum) {
+      if (compareStatementsSequence(s, stmt) < 0) {
         (s.selectedMinuteIds || []).forEach((mid) => {
           if (!originMap.has(mid)) {
             originMap.set(mid, s.number);
@@ -656,11 +707,10 @@ export const computeStatementWorkspace = (
   };
 
   const getPreviousStatementFor = (stmt: Statement): Statement | null => {
-    const currNum = parsePersianNum(stmt.number);
     let prev: Statement | null = null;
-    for (const s of projStmtsAll) {
+    for (const s of projStmtsActiveChain) {
       if (s.id === stmt.id) continue;
-      if (parsePersianNum(s.number) < currNum) {
+      if (compareStatementsSequence(s, stmt) < 0) {
         prev = s;
       }
     }
@@ -674,6 +724,9 @@ export const computeStatementWorkspace = (
     let contractorCoeff = 0;
     let consultantCoeff = 0;
     let employerCoeff = 0;
+    let heldNewPriceCount = 0;
+    let heldNewPriceRaw = 0;
+    let heldNewPriceCoeff = 0;
     const includedMinutes: ProjectMinute[] = [];
     const currentMinIds = new Set(stmt.selectedMinuteIds || []);
     const previousMinIds = new Set<string>();
@@ -700,14 +753,25 @@ export const computeStatementWorkspace = (
         const up = getRowEffectivePrice(m);
         const mult = isCbs
           ? 1
-          : getMultipliers(m.itemCode, m.itemType, m.independentCoefficient).total || 1;
+          : getMultipliers(m.itemCode, m.itemType, m.independentCoefficient, {
+              isUnbudgetedBasePriceListItem: isRowUnbudgetedBase(m),
+            }).total || 1;
         const effQty = Number(m.partialTotal || 0);
         const cQty = m.contractorTotal !== undefined ? Number(m.contractorTotal) : effQty;
         const consQty = m.consultantTotal !== undefined ? Number(m.consultantTotal) : cQty;
         const empQty = m.employerTotal !== undefined ? Number(m.employerTotal) : consQty;
 
-        const rowCoeff = effQty * up * mult;
-        totalRaw += effQty * up;
+        const rowRaw = effQty * up;
+        const rowCoeff = rowRaw * mult;
+
+        if (isRowHeldForNewPrice(m)) {
+          heldNewPriceCount += 1;
+          heldNewPriceRaw += rowRaw;
+          heldNewPriceCoeff += rowCoeff;
+          return;
+        }
+
+        totalRaw += rowRaw;
         totalCoeff += rowCoeff;
         contractorCoeff += cQty * up * mult;
         consultantCoeff += consQty * up * mult;
@@ -747,6 +811,9 @@ export const computeStatementWorkspace = (
       contractorCoeff,
       consultantCoeff,
       employerCoeff,
+      heldNewPriceCount,
+      heldNewPriceRaw,
+      heldNewPriceCoeff,
       includedMinutes,
       currentMinIds,
       previousMinIds,
@@ -772,56 +839,129 @@ export const computeStatementWorkspace = (
           chapterCoeffNoInv: new Map<string, number>(),
         };
 
+    const snap = stmt.financialSnapshot;
+    const isFromFinancialSnapshot = Boolean(
+      snap && Number.isFinite(snap.cumulativeGross),
+    );
+
     // NO Math.max(0, ...) clamping: preserve true positive or negative period corrections!
-    const previousRaw = prevT.totalRaw;
-    const cumulativeRaw = currT.totalRaw;
-    const periodRaw = cumulativeRaw - previousRaw;
+    const previousRaw = isFromFinancialSnapshot ? snap!.previousRaw : prevT.totalRaw;
+    const cumulativeRaw = isFromFinancialSnapshot ? snap!.cumulativeRaw : currT.totalRaw;
+    const periodRaw = isFromFinancialSnapshot ? snap!.periodRaw : cumulativeRaw - previousRaw;
 
-    const previousCoeff = prevT.totalCoeff;
-    const cumulativeCoeff = currT.totalCoeff;
-    const periodCoeff = cumulativeCoeff - previousCoeff;
+    const previousCoeff = isFromFinancialSnapshot ? snap!.previousGross : prevT.totalCoeff;
+    const cumulativeCoeff = isFromFinancialSnapshot ? snap!.cumulativeGross : currT.totalCoeff;
+    const periodCoeff = isFromFinancialSnapshot ? snap!.periodGross : cumulativeCoeff - previousCoeff;
 
-    const contractor = {
-      previous: prevT.contractorCoeff,
-      current: currT.contractorCoeff - prevT.contractorCoeff,
-      cumulative: currT.contractorCoeff,
-    };
-    const consultant = {
-      previous: prevT.consultantCoeff,
-      current: currT.consultantCoeff - prevT.consultantCoeff,
-      cumulative: currT.consultantCoeff,
-    };
-    const employer = {
-      previous: prevT.employerCoeff,
-      current: currT.employerCoeff - prevT.employerCoeff,
-      cumulative: currT.employerCoeff,
-    };
+    const contractor = isFromFinancialSnapshot
+      ? snap!.contractor
+      : {
+          previous: prevT.contractorCoeff,
+          current: currT.contractorCoeff - prevT.contractorCoeff,
+          cumulative: currT.contractorCoeff,
+        };
+    const consultant = isFromFinancialSnapshot
+      ? snap!.consultant
+      : {
+          previous: prevT.consultantCoeff,
+          current: currT.consultantCoeff - prevT.consultantCoeff,
+          cumulative: currT.consultantCoeff,
+        };
+    const employer = isFromFinancialSnapshot
+      ? snap!.employer
+      : {
+          previous: prevT.employerCoeff,
+          current: currT.employerCoeff - prevT.employerCoeff,
+          cumulative: currT.employerCoeff,
+        };
 
-    const applyDeductions = stmt.applyStatutoryDeductions !== false;
-    const applyVat = stmt.applyVat !== false;
+    const priorActiveForCustom = projStmtsActiveChain.filter(
+      (s) => s.id !== stmt.id && compareStatementsSequence(s, stmt) < 0,
+    );
+    const prevCustomAgg = priorActiveForCustom.reduce(
+      (acc, ps) => {
+        const c = computeStatementCustomLines(ps);
+        acc.deductions += c.deductions;
+        acc.additions += c.additions;
+        return acc;
+      },
+      { deductions: 0, additions: 0 },
+    );
+    const currCustom = computeStatementCustomLines(stmt);
 
-    const insPct = applyDeductions ? Number(project?.insurancePercent ?? 5) : 0;
-    const perfPct = applyDeductions ? Number(project?.goodPerformanceRetentionPercent ?? 10) : 0;
-    const taxPct = applyDeductions ? (project?.isTaxExempt ? 0 : Number(project?.taxPercent ?? 5)) : 0;
-    const advPct = applyDeductions ? Number(project?.advanceRetentionPercent ?? 0) : 0;
-    const vatPct = applyDeductions && applyVat ? Number(project?.taxPercent ?? 10) : 0;
+    const statutory = isFromFinancialSnapshot
+      ? null
+      : computeStatementStatutoryBreakdown({
+          project,
+          previousGross: previousCoeff,
+          cumulativeGross: cumulativeCoeff,
+          statementType: stmt.statementType,
+          applyStatutoryDeductions: stmt.applyStatutoryDeductions !== false,
+          applyVat: stmt.applyVat !== false,
+          previousMaterialsOnSite: prevStmt
+            ? computeStatementMaterialsOnSiteAmount(prevStmt, project?.materialsOnSitePercent ?? 70)
+            : 0,
+          cumulativeMaterialsOnSite: computeStatementMaterialsOnSiteAmount(
+            stmt,
+            project?.materialsOnSitePercent ?? 70,
+          ),
+          previousCustomDeductions: prevCustomAgg.deductions,
+          previousCustomAdditions: prevCustomAgg.additions,
+          periodCustomDeductions: currCustom.deductions,
+          periodCustomAdditions: currCustom.additions,
+        });
 
-    const periodInsurance = Math.round((periodCoeff * insPct) / 100);
-    const periodPerformance = Math.round((periodCoeff * perfPct) / 100);
-    const periodTax = Math.round((periodCoeff * taxPct) / 100);
-    const periodAdvance = Math.round((periodCoeff * advPct) / 100);
-    const periodTotalDeductions =
-      periodInsurance + periodPerformance + periodTax + periodAdvance;
-    const periodVat = Math.round((periodCoeff * vatPct) / 100);
-    const periodNetPayable = periodCoeff - periodTotalDeductions + periodVat;
+    const applyDeductions = isFromFinancialSnapshot ? snap!.applyDed : statutory!.applyDed;
+    const applyVat = isFromFinancialSnapshot ? snap!.applyVat : statutory!.applyVat;
+    const insPct = isFromFinancialSnapshot ? snap!.insPct : statutory!.insPct;
+    const perfPct = isFromFinancialSnapshot ? snap!.perfPct : statutory!.perfPct;
+    const taxPct = isFromFinancialSnapshot ? snap!.taxPct : statutory!.taxPct;
+    const advPct = isFromFinancialSnapshot ? snap!.advPct : statutory!.advPct;
+    const vatPct = isFromFinancialSnapshot ? snap!.vatPct : statutory!.vatPct;
 
-    const cumInsurance = Math.round((cumulativeCoeff * insPct) / 100);
-    const cumPerformance = Math.round((cumulativeCoeff * perfPct) / 100);
-    const cumTax = Math.round((cumulativeCoeff * taxPct) / 100);
-    const cumAdvance = Math.round((cumulativeCoeff * advPct) / 100);
-    const cumTotalDeductions = cumInsurance + cumPerformance + cumTax + cumAdvance;
-    const cumVat = Math.round((cumulativeCoeff * vatPct) / 100);
-    const cumNetPayable = cumulativeCoeff - cumTotalDeductions + cumVat;
+    const materialsOnSitePrevious = isFromFinancialSnapshot
+      ? snap!.materialsOnSitePrevious
+      : statutory!.materialsOnSitePrevious;
+    const materialsOnSitePeriod = isFromFinancialSnapshot
+      ? snap!.materialsOnSitePeriod
+      : statutory!.materialsOnSitePeriod;
+    const materialsOnSiteCumulative = isFromFinancialSnapshot
+      ? snap!.materialsOnSiteCumulative
+      : statutory!.materialsOnSiteCumulative;
+    const customDeductionsPrevious = isFromFinancialSnapshot
+      ? snap!.customDeductionsPrevious
+      : statutory!.customDeductionsPrevious;
+    const customAdditionsPrevious = isFromFinancialSnapshot
+      ? snap!.customAdditionsPrevious
+      : statutory!.customAdditionsPrevious;
+    const customDeductionsPeriod = isFromFinancialSnapshot
+      ? snap!.customDeductionsPeriod
+      : statutory!.customDeductionsPeriod;
+    const customAdditionsPeriod = isFromFinancialSnapshot
+      ? snap!.customAdditionsPeriod
+      : statutory!.customAdditionsPeriod;
+    const customDeductionsCumulative = isFromFinancialSnapshot
+      ? snap!.customDeductionsCumulative
+      : statutory!.customDeductionsCumulative;
+    const customAdditionsCumulative = isFromFinancialSnapshot
+      ? snap!.customAdditionsCumulative
+      : statutory!.customAdditionsCumulative;
+
+    const periodInsurance = isFromFinancialSnapshot ? snap!.periodInsurance : statutory!.periodInsurance;
+    const periodPerformance = isFromFinancialSnapshot ? snap!.periodPerformance : statutory!.periodPerformance;
+    const periodTax = isFromFinancialSnapshot ? snap!.periodTax : statutory!.periodTax;
+    const periodAdvance = isFromFinancialSnapshot ? snap!.periodAdvance : statutory!.periodAdvance;
+    const periodTotalDeductions = isFromFinancialSnapshot ? snap!.periodTotalDeductions : statutory!.periodTotalDeductions;
+    const periodVat = isFromFinancialSnapshot ? snap!.periodVat : statutory!.periodVat;
+    const periodNetPayable = isFromFinancialSnapshot ? snap!.periodNetPayable : statutory!.periodNetPayable;
+
+    const cumInsurance = isFromFinancialSnapshot ? snap!.cumInsurance : statutory!.cumInsurance;
+    const cumPerformance = isFromFinancialSnapshot ? snap!.cumPerformance : statutory!.cumPerformance;
+    const cumTax = isFromFinancialSnapshot ? snap!.cumTax : statutory!.cumTax;
+    const cumAdvance = isFromFinancialSnapshot ? snap!.cumAdvance : statutory!.cumAdvance;
+    const cumTotalDeductions = isFromFinancialSnapshot ? snap!.cumTotalDeductions : statutory!.cumTotalDeductions;
+    const cumVat = isFromFinancialSnapshot ? snap!.cumVat : statutory!.cumVat;
+    const cumNetPayable = isFromFinancialSnapshot ? snap!.cumNetPayable : statutory!.cumNetPayable;
 
     const linkedAdjs = adjustments.filter(
       (a) =>
@@ -831,8 +971,16 @@ export const computeStatementWorkspace = (
     );
 
     const computeAdjustmentRecordTotal = (rec: AdjustmentRecord): number => {
+      if (
+        rec.isFinalFrozen &&
+        rec.financialSnapshot?.isFrozenSnapshot &&
+        typeof rec.financialSnapshot.netPayableAdjustment === 'number' &&
+        Number.isFinite(rec.financialSnapshot.netPayableAdjustment)
+      ) {
+        return Math.round(rec.financialSnapshot.netPayableAdjustment);
+      }
       if (!rec.periods || rec.periods.length === 0) {
-        return Number((rec as any).totalAmount || (rec as any).netAmount || 0);
+        return Math.round(resolveAdjustmentNetAmount(rec));
       }
       const exclInv = rec.excludeInvoiceItems !== false;
       const currCh = exclInv ? currT.chapterCoeffNoInv : currT.chapterCoeffAll;
@@ -862,12 +1010,18 @@ export const computeStatementWorkspace = (
           if (!baseIdx) return;
           const perfIdx = Number(idx.performanceIndex || 0);
           const capIdx = Number(idx.capIndex || 0);
-          const effPerf =
-            rec.delayType === 'UNAUTHORIZED_DELAY' && capIdx > 0
-              ? Math.min(perfIdx, capIdx)
-              : perfIdx;
           const chAmount = periodChAmount(idx.chapterCode);
-          sum += chAmount * (effPerf / baseIdx - 1) * ratio * coeff;
+          const { val } = computeAdjustmentChapterValue({
+            amount: chAmount,
+            baseIdx,
+            perfIdx,
+            ratio,
+            coeff,
+            delayType: rec.delayType,
+            capIdx: capIdx > 0 ? capIdx : undefined,
+            starredBaseIndexOverride: idx.starredBaseIndex ?? rec.starredBaseIndexOverride,
+          });
+          sum += val;
         });
       });
       const deductedProv =
@@ -875,8 +1029,9 @@ export const computeStatementWorkspace = (
           ? Math.round(Number(rec.deductedProvisionalAmount) || 0)
           : 0;
       const computed = Math.round(sum) - deductedProv;
-      if (computed === 0 && ((rec as any).totalAmount || (rec as any).netAmount)) {
-        return Number((rec as any).totalAmount || (rec as any).netAmount || 0);
+      if (computed === 0) {
+        const resolved = Math.round(resolveAdjustmentNetAmount(rec));
+        if (resolved !== 0) return resolved;
       }
       return computed;
     };
@@ -886,8 +1041,13 @@ export const computeStatementWorkspace = (
       0,
     );
 
-    const budget = Number(project?.initialBudget || 0);
-    const progressPercent = budget > 0 ? (cumulativeCoeff / budget) * 100 : 0;
+    const revisedBudgetInfo = computeRevisedContractBudget(project, variations);
+    const effectiveBudget =
+      (isFromFinancialSnapshot && snap?.revisedContractBudget) ||
+      revisedBudgetInfo.revisedBudget ||
+      Number(project?.initialBudget || 0);
+    const progressPercent =
+      effectiveBudget > 0 ? (cumulativeCoeff / effectiveBudget) * 100 : 0;
 
     return {
       statement: stmt,
@@ -932,6 +1092,19 @@ export const computeStatementWorkspace = (
       linkedAdjustmentCount: linkedAdjs.length,
       chaptersCount: currT.chaptersCount,
       progressPercent,
+      heldNewPriceCount: currT.heldNewPriceCount,
+      heldNewPriceRaw: currT.heldNewPriceRaw,
+      heldNewPriceCoeff: currT.heldNewPriceCoeff,
+      materialsOnSitePrevious,
+      materialsOnSitePeriod,
+      materialsOnSiteCumulative,
+      customDeductionsPrevious,
+      customAdditionsPrevious,
+      customDeductionsPeriod,
+      customAdditionsPeriod,
+      customDeductionsCumulative,
+      customAdditionsCumulative,
+      isFromFinancialSnapshot,
     };
   };
 
@@ -1126,6 +1299,9 @@ export const computeStatementWorkspace = (
     );
 
     rowMetres.forEach((m) => {
+      // Exclude unapproved new-price items from payable Teksa 1-5 tables when statement hold is active
+      if (isRowHeldForNewPrice(m)) return;
+
       const hInfo =
         isCbs && cbsResolver
           ? cbsResolver.resolveItem(m.itemCode, m.description, m.wbsTitle)
@@ -1189,8 +1365,10 @@ export const computeStatementWorkspace = (
         },
         findPriceListItem,
       );
-      const multInfo = getMultipliers(m.itemCode, resolvedType, m.independentCoefficient);
-      const effectiveMultiplier = isCbs ? 1 : multInfo.total || 1;
+      const multInfo = getMultipliers(m.itemCode, resolvedType, m.independentCoefficient, {
+        isUnbudgetedBasePriceListItem: isRowUnbudgetedBase(m, resolvedType),
+      });
+      const effectiveMultiplier = multInfo.total || 1;
 
       const finalQty = Number(m.partialTotal || 0);
       const cQty = m.contractorTotal !== undefined ? Number(m.contractorTotal) : finalQty;
@@ -1528,7 +1706,7 @@ export const computeStatementWorkspace = (
         chapterCode: it.chapterCode,
         chapterTitle: it.chapterTitle,
         chapterCoeff,
-        totalCoeffMultiplier: isCbs ? 1 : baseMultiplier * chapterCoeff,
+        totalCoeffMultiplier: isCbs ? it.effectiveMultiplier || 1 : baseMultiplier * chapterCoeff,
         itemCount: 0,
         estimateRaw: chapEst || bcEst.raw,
         estimateCoeff: chapEst,
@@ -1710,6 +1888,7 @@ export const computeStatementWorkspace = (
             !(m as any).isArchived,
         )
         .forEach((m) => {
+          if (isRowHeldForNewPrice(m)) return;
           const hInfo =
             isCbs && cbsResolver
               ? cbsResolver.resolveItem(m.itemCode, m.description, m.wbsTitle)
@@ -1723,7 +1902,9 @@ export const computeStatementWorkspace = (
           const up = getRowEffectivePrice(m);
           const mult = isCbs
             ? 1
-            : getMultipliers(m.itemCode, m.itemType, m.independentCoefficient).total || 1;
+            : getMultipliers(m.itemCode, m.itemType, m.independentCoefficient, {
+                isUnbudgetedBasePriceListItem: isRowUnbudgetedBase(m),
+              }).total || 1;
           const qty = Number(m.partialTotal || 0);
           const amnt = qty * up * mult;
           const prev = baseItemsMap.get(key);
@@ -1914,11 +2095,37 @@ const renderStatementSpecCard = (
   extraInfo?: string,
 ): string => {
   const s = bd.statement;
+  const revBadge =
+    Number(s.revisionNumber || 0) > 0
+      ? ` — <strong>نسخه تجدیدنظر Rev.${formatFaNumber(Number(s.revisionNumber))}</strong>`
+      : '';
+  const supersededBanner = s.isSuperseded
+    ? `
+      <div style="margin:6px 0 8px 0; padding:8px 12px; border:1.5px solid #dc2626; background:#fef2f2; color:#991b1b; font-size:10.5px; font-weight:700; border-radius:4px;">
+        ⚠ این نسخه ابطال و جایگزین شده است (Superseded)${s.supersededByStatementNumber ? ` — جایگزین: صورت‌وضعیت شماره ${escapeHtml(s.supersededByStatementNumber)}` : ''}${s.supersededReason ? ` | علت: ${escapeHtml(s.supersededReason)}` : ''}
+      </div>
+    `
+    : '';
+  const revisionReferenceRow =
+    s.revisesStatementNumber || s.revisionReason
+      ? `
+        <tr>
+          <td class="spec-lbl">مرجع تجدیدنظر / متمم</td>
+          <td class="spec-val" colspan="3">
+            ${s.revisesStatementNumber ? `<strong>مرجع: صورت‌وضعیت شماره ${escapeHtml(s.revisesStatementNumber)}</strong>` : ''}
+            ${s.revisesStatementNumber && s.revisionReason ? ' — ' : ''}
+            ${s.revisionReason ? `علت مستند اصلاح: ${escapeHtml(s.revisionReason)}` : ''}
+          </td>
+        </tr>
+      `
+      : '';
+
   return `
+    ${supersededBanner}
     <table class="project-spec-table" style="margin-top:-6px;">
       <tr>
         <td class="spec-lbl">شماره و نوع صورت‌وضعیت</td>
-        <td class="spec-val"><strong>شماره ${escapeHtml(s.number)}</strong> — ${escapeHtml(bd.typeLabel)}</td>
+        <td class="spec-val"><strong>شماره ${escapeHtml(s.number)}</strong> — ${escapeHtml(bd.typeLabel)}${revBadge}</td>
         <td class="spec-lbl">بازه دوره کارکرد</td>
         <td class="spec-val">${escapeHtml(s.startDate || '---')} الی ${escapeHtml(s.endDate || '---')}</td>
       </tr>
@@ -1928,6 +2135,7 @@ const renderStatementSpecCard = (
         <td class="spec-lbl">صورت‌جلسات و واحد پول</td>
         <td class="spec-val">${formatFaNumber(s.selectedMinuteIds?.length || 0)} صورت‌جلسه دوره (${formatFaNumber(bd.includedMinutes.length)} تجمعی) | ${escapeHtml(currency)}</td>
       </tr>
+      ${revisionReferenceRow}
       ${
         s.description || extraInfo
           ? `
@@ -2020,6 +2228,20 @@ const renderWaterfallSettlementTable = (
           `
               : ''
           }
+          ${
+            bd.materialsOnSiteCumulative > 0 || bd.materialsOnSitePrevious > 0
+              ? `
+            <tr>
+              <td class="center-cell">م۳۷</td>
+              <td class="desc-cell">اضافه/تعدیل می‌شود: مصالح پای کار تاییدشده (ماده ۳۷ نشریه ۴۳۱۱)</td>
+              <td class="center-cell">پای‌کار</td>
+              <td class="num-cell">${formatAccountingCurrency(bd.materialsOnSitePrevious)}</td>
+              <td class="num-cell highlight-col">${formatAccountingCurrency(bd.materialsOnSitePeriod)}</td>
+              <td class="num-cell">${formatAccountingCurrency(bd.materialsOnSiteCumulative)}</td>
+            </tr>
+          `
+              : ''
+          }
           <tr>
             <td class="center-cell">${bd.taxPct > 0 || bd.advPct > 0 ? '۶' : '۴'}</td>
             <td class="desc-cell">اضافه می‌شود: مالیات و عوارض بر ارزش افزوده (VAT)</td>
@@ -2028,10 +2250,38 @@ const renderWaterfallSettlementTable = (
             <td class="num-cell highlight-col">${formatAccountingCurrency(bd.periodVat)}</td>
             <td class="num-cell">${formatAccountingCurrency(bd.cumVat)}</td>
           </tr>
+          ${
+            bd.customDeductionsCumulative > 0 || bd.customDeductionsPeriod > 0
+              ? `
+            <tr>
+              <td class="center-cell">ک</td>
+              <td class="desc-cell">کسر می‌شود: کسورات موردی و قراردادی (جریمه تاخیر ماده ۵۰ / خسارت کنترل کیفیت / علی‌الحساب)</td>
+              <td class="center-cell">موردی-</td>
+              <td class="num-cell">(${formatFaCurrency(bd.customDeductionsPrevious)})</td>
+              <td class="num-cell highlight-col">(${formatFaCurrency(bd.customDeductionsPeriod)})</td>
+              <td class="num-cell">(${formatFaCurrency(bd.customDeductionsCumulative)})</td>
+            </tr>
+          `
+              : ''
+          }
+          ${
+            bd.customAdditionsCumulative > 0 || bd.customAdditionsPeriod > 0
+              ? `
+            <tr>
+              <td class="center-cell">ا</td>
+              <td class="desc-cell">اضافه می‌شود: اضافات موردی و قراردادی مصوب</td>
+              <td class="center-cell">موردی+</td>
+              <td class="num-cell">${formatAccountingCurrency(bd.customAdditionsPrevious)}</td>
+              <td class="num-cell highlight-col">${formatAccountingCurrency(bd.customAdditionsPeriod)}</td>
+              <td class="num-cell">${formatAccountingCurrency(bd.customAdditionsCumulative)}</td>
+            </tr>
+          `
+              : ''
+          }
         </tbody>
         <tfoot>
           <tr class="grand-total-row">
-            <td colspan="3" style="text-align:right; padding:6px 10px;">خالص مبلغ قابل پرداخت صورت‌وضعیت پس از کسورات قانونی و ارزش افزوده:</td>
+            <td colspan="3" style="text-align:right; padding:6px 10px;">خالص مبلغ قابل پرداخت صورت‌وضعیت پس از کسورات قانونی، ارزش افزوده و اقلام قراردادی:</td>
             <td class="num-cell">${formatAccountingCurrency(bd.cumNetPayable - bd.periodNetPayable)}</td>
             <td class="num-cell" style="background:#0f172a; color:#ffffff; font-size:9.5pt;">${formatAccountingCurrency(bd.periodNetPayable)}</td>
             <td class="num-cell">${formatAccountingCurrency(bd.cumNetPayable)}</td>
@@ -2041,6 +2291,7 @@ const renderWaterfallSettlementTable = (
       <div class="sub-note-bar" style="border-top:none; padding:6px 10px; font-weight:700;">
         مبلغ خالص قابل پرداخت دوره جاری به حروف: <span style="color:#0f172a; font-weight:800;">${escapeHtml(numberToPersianWords(bd.periodNetPayable, currency))}</span>
         ${!bd.applyDeductions ? ' <span style="color:#b45309;">(تنظیم‌شده در حالت بدون اعمال کسورات قانونی)</span>' : ''}
+        ${bd.isFromFinancialSnapshot ? ' <span style="color:#047857;">(استناد به مبالغ منجمدشده تایید نهایی)</span>' : ''}
       </div>
     </section>
   `;
@@ -2628,9 +2879,26 @@ export const buildOfficialStatementReportParts = (
       `
       : '';
 
+    const heldNewPriceNoticeHtml =
+      !isCbs && breakdown.heldNewPriceCount > 0
+        ? `
+        <section class="keep-together block-gap" style="border:1px solid #fecdd3; background:#fff1f2; border-radius:6px; padding:8px 12px; font-size:8.2pt; color:#9f1239;">
+          <div style="font-weight:800; margin-bottom:2px;">تذکر قراردادی — اقلام معلق تا تصویب قیمت جدید / تغییر مقادیر:</div>
+          <div>
+            تعداد <strong>${formatFaNumber(breakdown.heldNewPriceCount)}</strong> ردیف ریزمتره به مبلغ خام
+            <strong class="num-inline">${formatFaCurrency(breakdown.heldNewPriceRaw)}</strong> ${escapeHtml(currency)}
+            و مبلغ با ضرایب
+            <strong class="num-inline">${formatFaCurrency(breakdown.heldNewPriceCoeff)}</strong> ${escapeHtml(currency)}
+            به دلیل فقدان مصوبه قیمت جدید / تغییر مقادیر، مطابق شرایط پیمان در تعلیق قرار گرفته و از مبالغ قابل پرداخت این صورت‌وضعیت کسر شده است.
+          </div>
+        </section>
+      `
+        : '';
+
     const sections = [
       renderStatementSpecCard(breakdown, currency),
       kpiHtml,
+      heldNewPriceNoticeHtml,
       config.includeStatutorySettlement ? renderWaterfallSettlementTable(breakdown, project, currency) : '',
       threePartyMatrixHtml,
       booksHtml,
@@ -3723,9 +3991,20 @@ export const buildOfficialStatementReportParts = (
 // Excel / CSV Exports for Statements & Teksa Reports
 // =====================================================================
 
+const sanitizeSpreadsheetCellText = (v: unknown): string | number => {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : 0;
+  const s = String(v ?? '');
+  if (!s) return '';
+  // Neutralize CSV/Excel formula injection (=, +, -, @, tab, CR) unless it is a pure numeric literal
+  if (/^[=+\-@\t\r]/.test(s) && !/^[+-]?\d+(\.\d+)?$/.test(s.trim())) {
+    return `'${s}`;
+  }
+  return s;
+};
+
 const downloadCsv = (filename: string, headers: string[], rows: (string | number)[][]) => {
   const esc = (v: unknown) => {
-    const s = String(v ?? '');
+    const s = String(sanitizeSpreadsheetCellText(v));
     if (s.includes(',') || s.includes('"') || s.includes('\n')) {
       return `"${s.replace(/"/g, '""')}"`;
     }
@@ -3767,6 +4046,9 @@ export const exportStatementReportCsv = (
           'مجموع کسورات دوره',
           'ارزش افزوده دوره',
           'خالص قابل پرداخت دوره',
+          'پرداخت‌شده',
+          'مانده مطالبات',
+          'وضعیت پرداخت',
           'پیشرفت (٪)',
           'وضعیت',
         ]
@@ -3779,16 +4061,25 @@ export const exportStatementReportCsv = (
           'شرح',
           'تجمعی قبلی',
           'کارکرد ناخالص دوره',
+          'مصالح پای‌کار دوره (م۳۷)',
           'تجمعی کل',
-          'مجموع کسورات دوره',
+          'مجموع کسورات قانونی دوره',
+          'کسورات موردی دوره',
+          'اضافات موردی دوره',
           'ارزش افزوده دوره',
           'خالص قابل پرداخت دوره',
+          'پرداخت‌شده',
+          'مانده مطالبات',
+          'وضعیت پرداخت',
           'تعدیل مرتبط',
           'پیشرفت (٪)',
           'وضعیت',
         ];
-    const rows = workspace.allBreakdowns.map((b, i) =>
-      isCbs
+    const payLabel = (st: string) =>
+      st === 'PAID' ? 'تسویه‌شده' : st === 'PARTIAL' ? 'پرداخت جزئی' : 'پرداخت‌نشده';
+    const rows = workspace.allBreakdowns.map((b, i) => {
+      const pay = computeStatementPaymentSummary(b.statement, b.periodNetPayable);
+      return isCbs
         ? [
             i + 1,
             b.statement.number,
@@ -3802,6 +4093,9 @@ export const exportStatementReportCsv = (
             Math.round(b.periodTotalDeductions),
             Math.round(b.periodVat),
             Math.round(b.periodNetPayable),
+            Math.round(pay.paidAmount),
+            Math.round(pay.remainingPayable),
+            payLabel(pay.paymentStatus),
             b.progressPercent.toFixed(2),
             b.workflowLabel,
           ]
@@ -3814,15 +4108,21 @@ export const exportStatementReportCsv = (
             b.statement.description || '',
             Math.round(b.previousCoeff),
             Math.round(b.periodCoeff),
+            Math.round(b.materialsOnSitePeriod),
             Math.round(b.cumulativeCoeff),
             Math.round(b.periodTotalDeductions),
+            Math.round(b.customDeductionsPeriod),
+            Math.round(b.customAdditionsPeriod),
             Math.round(b.periodVat),
             Math.round(b.periodNetPayable),
+            Math.round(pay.paidAmount),
+            Math.round(pay.remainingPayable),
+            payLabel(pay.paymentStatus),
             Math.round(b.linkedAdjustmentAmount),
             b.progressPercent.toFixed(2),
             b.workflowLabel,
-          ],
-    );
+          ];
+    });
     downloadCsv(`${isCbs ? 'CBS_' : ''}Statements_Summary_${safeProj}.csv`, headers, rows);
     return;
   }
@@ -4154,7 +4454,284 @@ export const exportStatementReportCsv = (
     return;
   }
 
-  // SINGLE_COVER or TEKSA_3_FINANCIAL_ITEMS
+  if (config.kind === 'SINGLE_COVER') {
+    const bd = workspace.breakdown;
+    const pay = computeStatementPaymentSummary(bd.statement, bd.periodNetPayable);
+    const payLabel =
+      pay.paymentStatus === 'PAID'
+        ? 'تسویه‌شده'
+        : pay.paymentStatus === 'PARTIAL'
+          ? 'پرداخت جزئی'
+          : 'پرداخت‌نشده';
+    const currency = project?.currency || 'ریال';
+    const prevPerf = bd.applyDeductions ? bd.cumPerformance - bd.periodPerformance : 0;
+    const prevIns = bd.applyDeductions ? bd.cumInsurance - bd.periodInsurance : 0;
+    const prevTax = bd.applyDeductions ? bd.cumTax - bd.periodTax : 0;
+    const prevAdv = bd.applyDeductions ? bd.cumAdvance - bd.periodAdvance : 0;
+    const prevTotalDed = bd.applyDeductions ? bd.cumTotalDeductions - bd.periodTotalDeductions : 0;
+    const prevVat = bd.cumVat - bd.periodVat;
+    const prevNet = bd.cumNetPayable - bd.periodNetPayable;
+    const prevGrossTotal = bd.previousCoeff + bd.materialsOnSitePrevious;
+    const periodGrossTotal = bd.periodCoeff + bd.materialsOnSitePeriod;
+    const cumGrossTotal = bd.cumulativeCoeff + bd.materialsOnSiteCumulative;
+
+    const headers = [
+      'بخش',
+      'ردیف',
+      'شرح ردیف مالی / مشخصات',
+      'نرخ / مبنا',
+      `تجمعی تا دوره قبل (${currency})`,
+      `دوره جاری (${currency})`,
+      `تجمعی تا پایان دوره (${currency})`,
+      'توضیحات',
+    ];
+
+    const rows: (string | number)[][] = [
+      [
+        'مشخصات پیمان و سند',
+        '۱',
+        `پروژه: ${project?.title || '---'}`,
+        project?.contractNumber || '---',
+        '',
+        '',
+        '',
+        isCbs ? 'قرارداد ساختار شکست (CBS)' : 'قرارداد فهرست‌بهایی',
+      ],
+      [
+        'مشخصات پیمان و سند',
+        '۲',
+        `صورت‌وضعیت شماره ${bd.statement.number} (${bd.typeLabel})`,
+        `${bd.statement.startDate || '---'} الی ${bd.statement.endDate || '---'}`,
+        '',
+        '',
+        '',
+        `${bd.workflowLabel} | ${bd.isFromFinancialSnapshot ? 'مبالغ منجمدشده (Snapshot)' : 'محاسبه زنده'}`,
+      ],
+    ];
+
+    if (!isCbs) {
+      rows.push([
+        'مشخصات پیمان و سند',
+        '۳',
+        'ضریب ترکیبی پایه پیمان و پیشرفت ریالی',
+        workspace.coefficientsBreakdown.baseMultiplier.toFixed(4),
+        '',
+        '',
+        '',
+        `پیشرفت مالی: ${bd.progressPercent.toFixed(2)}٪`,
+      ]);
+      rows.push([
+        'تسویه‌حساب روکش',
+        '۰',
+        'مبلغ خام کارکرد (بدون ضرایب پیمان)',
+        'پایه',
+        Math.round(bd.previousRaw),
+        Math.round(bd.periodRaw),
+        Math.round(bd.cumulativeRaw),
+        '',
+      ]);
+    }
+
+    rows.push([
+      'تسویه‌حساب روکش',
+      '۱',
+      isCbs
+        ? 'مبلغ ناخالص کارکرد ساختار شکست (تأییدشده)'
+        : 'مبلغ ناخالص کارکرد با اعمال ضرایب پیمان',
+      '100%',
+      Math.round(bd.previousCoeff),
+      Math.round(bd.periodCoeff),
+      Math.round(bd.cumulativeCoeff),
+      '',
+    ]);
+
+    if (!isCbs || bd.materialsOnSiteCumulative !== 0 || bd.materialsOnSitePrevious !== 0) {
+      rows.push([
+        'تسویه‌حساب روکش',
+        'م۳۷',
+        'مصالح پای کار تاییدشده (ماده ۳۷ نشریه ۴۳۱۱)',
+        'پای‌کار',
+        Math.round(bd.materialsOnSitePrevious),
+        Math.round(bd.materialsOnSitePeriod),
+        Math.round(bd.materialsOnSiteCumulative),
+        '',
+      ]);
+      rows.push([
+        'تسویه‌حساب روکش',
+        'جمع ناخالص',
+        'جمع کل کارکرد ناخالص و مصالح پای کار',
+        '',
+        Math.round(prevGrossTotal),
+        Math.round(periodGrossTotal),
+        Math.round(cumGrossTotal),
+        '',
+      ]);
+    }
+
+    rows.push(
+      [
+        'کسورات قانونی',
+        '۲',
+        'کسر سپرده حسن انجام کار (ماده ۳۵)',
+        `${bd.perfPct}%`,
+        -Math.round(prevPerf),
+        -Math.round(bd.applyDeductions ? bd.periodPerformance : 0),
+        -Math.round(bd.applyDeductions ? bd.cumPerformance : 0),
+        bd.applyDeductions ? 'اعمال‌شده' : 'غیرفعال',
+      ],
+      [
+        'کسورات قانونی',
+        '۳',
+        'کسر حق بیمه تامین اجتماعی (ماده ۳۸)',
+        `${bd.insPct}%`,
+        -Math.round(prevIns),
+        -Math.round(bd.applyDeductions ? bd.periodInsurance : 0),
+        -Math.round(bd.applyDeductions ? bd.cumInsurance : 0),
+        bd.applyDeductions ? 'اعمال‌شده' : 'غیرفعال',
+      ],
+      [
+        'کسورات قانونی',
+        '۴',
+        'کسر مالیات تکلیفی قرارداد',
+        `${bd.taxPct}%`,
+        -Math.round(prevTax),
+        -Math.round(bd.applyDeductions ? bd.periodTax : 0),
+        -Math.round(bd.applyDeductions ? bd.cumTax : 0),
+        project?.isTaxExempt ? 'معاف از مالیات' : bd.applyDeductions ? 'اعمال‌شده' : 'غیرفعال',
+      ],
+      [
+        'کسورات قانونی',
+        '۵',
+        'کسر استهلاک پیش‌پرداخت (ماده ۳۶)',
+        `${bd.advPct}%`,
+        -Math.round(prevAdv),
+        -Math.round(bd.applyDeductions ? bd.periodAdvance : 0),
+        -Math.round(bd.applyDeductions ? bd.cumAdvance : 0),
+        bd.applyDeductions ? 'اعمال‌شده' : 'غیرفعال',
+      ],
+      [
+        'کسورات قانونی',
+        'جمع کسور',
+        'مجموع کسورات قانونی پیمان',
+        `${(bd.perfPct + bd.insPct + bd.taxPct + bd.advPct).toFixed(2)}%`,
+        -Math.round(prevTotalDed),
+        -Math.round(bd.applyDeductions ? bd.periodTotalDeductions : 0),
+        -Math.round(bd.applyDeductions ? bd.cumTotalDeductions : 0),
+        '',
+      ],
+      [
+        'ارزش افزوده',
+        '۶',
+        'اضافه مالیات و عوارض بر ارزش افزوده (VAT)',
+        `${bd.vatPct}%`,
+        Math.round(prevVat),
+        Math.round(bd.periodVat),
+        Math.round(bd.cumVat),
+        bd.applyVat ? 'اعمال‌شده' : 'غیرفعال / معاف',
+      ],
+    );
+
+    if (
+      bd.customDeductionsCumulative !== 0 ||
+      bd.customDeductionsPeriod !== 0 ||
+      bd.customAdditionsCumulative !== 0 ||
+      bd.customAdditionsPeriod !== 0
+    ) {
+      rows.push(
+        [
+          'اقلام موردی پیمان',
+          'ک',
+          'کسورات موردی و قراردادی (ماده ۵۰ / کنترل کیفیت / علی‌الحساب)',
+          'موردی-',
+          -Math.round(bd.customDeductionsPrevious),
+          -Math.round(bd.customDeductionsPeriod),
+          -Math.round(bd.customDeductionsCumulative),
+          '',
+        ],
+        [
+          'اقلام موردی پیمان',
+          'ا',
+          'اضافات موردی و قراردادی مصوب',
+          'موردی+',
+          Math.round(bd.customAdditionsPrevious),
+          Math.round(bd.customAdditionsPeriod),
+          Math.round(bd.customAdditionsCumulative),
+          '',
+        ],
+      );
+    }
+
+    rows.push(
+      [
+        'خالص قابل پرداخت',
+        'نهایی',
+        'مبلغ خالص قابل پرداخت صورت‌وضعیت',
+        'خالص',
+        Math.round(prevNet),
+        Math.round(bd.periodNetPayable),
+        Math.round(bd.cumNetPayable),
+        '',
+      ],
+      [
+        'ممیزی سه‌جانبه',
+        '۱',
+        'ادعای پیمانکار (تنظیم‌کننده)',
+        'پیمانکار',
+        Math.round(bd.contractor.previous),
+        Math.round(bd.contractor.current),
+        Math.round(bd.contractor.cumulative),
+        '',
+      ],
+      [
+        'ممیزی سه‌جانبه',
+        '۲',
+        'رسیدگی دستگاه نظارت (مشاور)',
+        'مشاور',
+        Math.round(bd.consultant.previous),
+        Math.round(bd.consultant.current),
+        Math.round(bd.consultant.cumulative),
+        `اختلاف دوره با پیمانکار: ${Math.round(bd.consultant.current - bd.contractor.current)}`,
+      ],
+      [
+        'ممیزی سه‌جانبه',
+        '۳',
+        'تصویب نهایی کارفرما',
+        'کارفرما',
+        Math.round(bd.employer.previous),
+        Math.round(bd.employer.current),
+        Math.round(bd.employer.cumulative),
+        `اختلاف دوره با پیمانکار: ${Math.round(bd.employer.current - bd.contractor.current)}`,
+      ],
+      [
+        'وضعیت پرداخت و تعدیل',
+        '۱',
+        'پرداختی ثبت‌شده و مانده مطالبات دوره جاری',
+        payLabel,
+        0,
+        Math.round(pay.paidAmount),
+        Math.round(pay.remainingPayable),
+        `ستون دوره=پرداخت‌شده | ستون تجمعی=مانده قابل پرداخت | تعدیل مرتبط: ${Math.round(bd.linkedAdjustmentAmount)}`,
+      ],
+    );
+
+    if (!isCbs && bd.heldNewPriceCount > 0) {
+      rows.push([
+        'اقلام معلق قیمت جدید',
+        'تذکر',
+        `تعداد ${bd.heldNewPriceCount} ردیف فاقد مصوبه قیمت جدید (معلق)`,
+        'معلق',
+        0,
+        Math.round(bd.heldNewPriceCoeff),
+        Math.round(bd.heldNewPriceCoeff),
+        `مبلغ خام معلق: ${Math.round(bd.heldNewPriceRaw)}`,
+      ]);
+    }
+
+    downloadCsv(`${isCbs ? 'CBS' : 'Statement'}_Cover_Stmt${stmtNo}_${safeProj}.csv`, headers, rows);
+    return;
+  }
+
+  // TEKSA_3_FINANCIAL_ITEMS
   if (isCbs) {
     const headers = [
       'ردیف',
@@ -4222,3 +4799,192 @@ export const exportStatementReportCsv = (
   ]);
   downloadCsv(`Teksa3_Financial_Stmt${stmtNo}_${safeProj}.csv`, headers, rows);
 };
+
+/**
+ * Multi-sheet RTL Excel workbook export (.xlsx) for all statements, payment vouchers, and latest chapter summary.
+ */
+export const exportStatementsSummaryExcelWorkbook = (params: {
+  project?: Project;
+  statements: Statement[];
+  breakdowns: {
+    statement: Statement;
+    previousGross: number;
+    periodGross: number;
+    cumulativeGross: number;
+    materialsOnSitePeriod: number;
+    materialsOnSiteCumulative: number;
+    customDeductionsPeriod: number;
+    customAdditionsPeriod: number;
+    periodInsurance: number;
+    periodPerformance: number;
+    periodTax: number;
+    periodAdvance: number;
+    periodTotalDeductions: number;
+    periodVat: number;
+    periodNetPayable: number;
+    chapters: { chapterCode: string; chapterTitle?: string; rowCount: number; periodCoeffAmount: number; coeffAmount: number }[];
+  }[];
+  revisedContractBudget: number;
+  adjustments: AdjustmentRecord[];
+}): void => {
+  const { project, breakdowns, revisedContractBudget, adjustments } = params;
+  const safeProj = (project?.title || 'project').replace(/[^\w\u0600-\u06FF-]+/g, '_').slice(0, 40);
+  const currency = project?.currency || 'ریال';
+  const methodLabel = (m?: string) =>
+    m === 'TREASURY_BILL'
+      ? 'اسناد خزانه اسلامی (اخزا)'
+      : m === 'CHEQUE'
+        ? 'چک بانکی'
+        : m === 'OFFSET'
+          ? 'تهاتر / پایاپای'
+          : 'حواله بانکی';
+  const payStatusLabel = (st: string) =>
+    st === 'PAID' ? 'تسویه‌شده' : st === 'PARTIAL' ? 'پرداخت جزئی' : 'پرداخت‌نشده';
+
+  const wb = XLSX.utils.book_new();
+
+  // Sheet 1: Statements Ledger & Receivables
+  const s1Headers = [
+    'ردیف',
+    'شماره صورت‌وضعیت',
+    'نوع سند',
+    'بازه دوره',
+    'شرح',
+    `تجمعی قبلی (${currency})`,
+    `ناخالص دوره (${currency})`,
+    `مصالح پای‌کار دوره (${currency})`,
+    `تجمعی کل (${currency})`,
+    `سپرده بیمه دوره (${currency})`,
+    `حسن انجام کار دوره (${currency})`,
+    `مالیات تکلیفی دوره (${currency})`,
+    `استهلاک پیش‌پرداخت (${currency})`,
+    `کسورات موردی دوره (${currency})`,
+    `اضافات موردی دوره (${currency})`,
+    `ارزش افزوده دوره (${currency})`,
+    `خالص قابل پرداخت دوره (${currency})`,
+    `پرداخت‌شده (${currency})`,
+    `مانده مطالبات (${currency})`,
+    'وضعیت پرداخت',
+    'تاخیر پرداخت ۵۰۹۰ (روز)',
+    `تعدیل مرتبط (${currency})`,
+    'پیشرفت مالی (٪)',
+    'اسنپ‌شات منجمد',
+  ];
+
+  const s1Rows = breakdowns.map((item, idx) => {
+    const st = item.statement;
+    const pay = computeStatementPaymentSummary(st, item.periodNetPayable);
+    const linkedAdj = adjustments.find(
+      (a) => a.projectId === st.projectId && a.statementId === st.id && !(a as any).isArchived,
+    );
+    const pct =
+      revisedContractBudget > 0
+        ? Number(((item.cumulativeGross / revisedContractBudget) * 100).toFixed(2))
+        : 0;
+    return [
+      idx + 1,
+      sanitizeSpreadsheetCellText(st.number),
+      getStatementTypeLabel(st.statementType),
+      sanitizeSpreadsheetCellText(`${st.startDate || ''} الی ${st.endDate || ''}`),
+      sanitizeSpreadsheetCellText(st.description || ''),
+      Math.round(item.previousGross),
+      Math.round(item.periodGross),
+      Math.round(item.materialsOnSitePeriod),
+      Math.round(item.cumulativeGross),
+      Math.round(item.periodInsurance),
+      Math.round(item.periodPerformance),
+      Math.round(item.periodTax),
+      Math.round(item.periodAdvance),
+      Math.round(item.customDeductionsPeriod),
+      Math.round(item.customAdditionsPeriod),
+      Math.round(item.periodVat),
+      Math.round(item.periodNetPayable),
+      Math.round(pay.paidAmount),
+      Math.round(pay.remainingPayable),
+      payStatusLabel(pay.paymentStatus),
+      pay.overdueDays,
+      Math.round(Number((linkedAdj as any)?.adjustmentAmount || 0)),
+      pct,
+      st.financialSnapshot ? 'بله (ثبت‌شده)' : 'خیر',
+    ];
+  });
+
+  const ws1 = XLSX.utils.aoa_to_sheet([s1Headers, ...s1Rows]);
+  (ws1 as any)['!views'] = [{ rightToLeft: true }];
+  ws1['!cols'] = s1Headers.map((_, i) => ({ wch: i === 4 ? 32 : i === 3 ? 22 : 17 }));
+  XLSX.utils.book_append_sheet(wb, ws1, 'خلاصه صورت‌وضعیت‌ها');
+
+  // Sheet 2: Payment Vouchers & Treasury Bills
+  const s2Headers = [
+    'ردیف',
+    'شماره صورت‌وضعیت',
+    'تاریخ پرداخت',
+    'روش پرداخت',
+    'شماره حواله / سند خزانه / چک',
+    `مبلغ پرداختی (${currency})`,
+    'توضیحات',
+    'ثبت‌کننده',
+  ];
+  const s2Rows: (string | number)[][] = [];
+  breakdowns.forEach((item) => {
+    const recs = Array.isArray(item.statement.paymentRecords)
+      ? item.statement.paymentRecords
+      : [];
+    recs.forEach((rec) => {
+      s2Rows.push([
+        s2Rows.length + 1,
+        sanitizeSpreadsheetCellText(item.statement.number),
+        sanitizeSpreadsheetCellText(rec.date || ''),
+        methodLabel(rec.method),
+        sanitizeSpreadsheetCellText(rec.referenceNo || ''),
+        Math.round(Number(rec.amount || 0)),
+        sanitizeSpreadsheetCellText(rec.note || ''),
+        sanitizeSpreadsheetCellText(rec.recordedBy || ''),
+      ]);
+    });
+  });
+  const ws2 = XLSX.utils.aoa_to_sheet([
+    s2Headers,
+    ...(s2Rows.length > 0 ? s2Rows : [['', 'هنوز پرداختی ثبت نشده است', '', '', '', 0, '', '']]),
+  ]);
+  (ws2 as any)['!views'] = [{ rightToLeft: true }];
+  ws2['!cols'] = [
+    { wch: 8 },
+    { wch: 18 },
+    { wch: 15 },
+    { wch: 24 },
+    { wch: 24 },
+    { wch: 20 },
+    { wch: 30 },
+    { wch: 18 },
+  ];
+  XLSX.utils.book_append_sheet(wb, ws2, 'ریز پرداخت‌ها و خزانه');
+
+  // Sheet 3: Latest Statement Chapter Breakdown
+  const latest = breakdowns.length > 0 ? breakdowns[breakdowns.length - 1] : null;
+  const s3Headers = [
+    'ردیف',
+    'کد فصل / سرفصل',
+    'عنوان',
+    'تعداد ردیف',
+    `کارکرد این دوره (${currency})`,
+    `کارکرد تجمعی (${currency})`,
+  ];
+  const s3Rows = latest
+    ? latest.chapters.map((ch, idx) => [
+        idx + 1,
+        sanitizeSpreadsheetCellText(ch.chapterCode),
+        sanitizeSpreadsheetCellText(ch.chapterTitle || `فصل ${ch.chapterCode}`),
+        ch.rowCount,
+        Math.round(ch.periodCoeffAmount),
+        Math.round(ch.coeffAmount),
+      ])
+    : [];
+  const ws3 = XLSX.utils.aoa_to_sheet([s3Headers, ...s3Rows]);
+  (ws3 as any)['!views'] = [{ rightToLeft: true }];
+  ws3['!cols'] = [{ wch: 8 }, { wch: 16 }, { wch: 32 }, { wch: 14 }, { wch: 22 }, { wch: 22 }];
+  XLSX.utils.book_append_sheet(wb, ws3, 'خلاصه فصول آخرین دوره');
+
+  XLSX.writeFile(wb, `Statements_Report_${safeProj}.xlsx`);
+};
+

@@ -537,6 +537,7 @@ const WorkPermitsOfficialPrintModal: React.FC<WorkPermitsOfficialPrintModalProps
                   <iframe
                     ref={iframeRef}
                     title="پیش‌نمایش گزارش رسمی مجوز کار مهندسی"
+                    sandbox="allow-same-origin"
                     srcDoc={reportParts.standaloneHtml}
                     style={{
                       width: '100%',

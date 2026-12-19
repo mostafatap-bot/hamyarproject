@@ -8,6 +8,11 @@ import {
 } from '../types';
 import { WorkflowService } from './workflowService';
 import {
+  isVariationOrderApproved,
+  resolveBreakdownVariationMultiplier,
+  resolveContractVariationCeilingPercent,
+} from './financialCalculationEngine';
+import {
   OfficialEstimateReportParts,
   OfficialPrintOrientation,
   OfficialSignatoryBox,
@@ -34,7 +39,8 @@ export type VariationReportKind =
   | 'SUMMARY_ALL'
   | 'SINGLE_WORKSHEET'
   | 'THREE_PARTY_AUDIT'
-  | 'CHAPTERS_AND_BOOKS';
+  | 'CHAPTERS_AND_BOOKS'
+  | 'CLAUSE_C_NEW_PRICES';
 
 export type VariationScopeMode = 'ALL_PROJECT' | 'ACTIVE_FILTERS';
 export type VariationWorkflowFilter = 'ALL' | 'IN_REVIEW_AND_APPROVED' | 'APPROVED_ONLY';
@@ -60,6 +66,7 @@ export interface VariationsReportConfig {
   includeChapterSummaryInWorksheet: boolean;
   includeCbsWeights: boolean;
   includeDigitalSignatures: boolean;
+  clauseCScope?: 'ALL_PROJECT' | 'SINGLE_VO';
   activeFiltersSummary?: string;
 }
 
@@ -101,6 +108,8 @@ export interface ComputedVariationEnrichedItem {
   isModified: boolean;
   isNewOrStarred: boolean;
   isNewRow: boolean;
+  isBasePriceListClauseItem: boolean;
+  priceAnalysisRef?: string;
 }
 
 export interface ComputedVariationChapter {
@@ -165,28 +174,47 @@ export interface VariationOrderBreakdownSummary {
   isOverAdd25: boolean;
   isOverRed25: boolean;
   isOverAbs25: boolean;
+  isOverStarred10: boolean;
+  missingPriceAnalysisRefCount: number;
   enrichedItems: ComputedVariationEnrichedItem[];
   books: ComputedVariationBook[];
   chapters: ComputedVariationChapter[];
+}
+
+export interface ClauseCReportRow extends ComputedVariationEnrichedItem {
+  variationId: string;
+  variationNumber: string;
+  variationDate: string;
+  variationStatusLabel: string;
+  isApproved: boolean;
+  pctOfInitialContract: number;
 }
 
 export interface ComputedVariationWorkspace {
   isCBS: boolean;
   initialBudget: number;
   revisedContractBudget: number;
+  approvedRevisedBudget: number;
   cumulativeAdditions: number;
   cumulativeReductions: number;
   cumulativeStarred: number;
+  cumulativeStarredPct: number;
   cumulativeNetDiff: number;
   cumulativeAdditionPct: number;
   cumulativeReductionPct: number;
   cumulativeNetPct: number;
+  approvedAdditions: number;
+  approvedReductions: number;
+  approvedStarred: number;
+  approvedStarredPct: number;
   approvedNetDiff: number;
   approvedCount: number;
   inReviewCount: number;
   draftCount: number;
+  missingPriceAnalysisRefCount: number;
   isCumulativeOverAdd25: boolean;
   isCumulativeOverRed25: boolean;
+  isCumulativeOverStarred10: boolean;
   maxAllowedAddPct: number;
   maxAllowedRedPct: number;
   contractTypeLabel: string;
@@ -196,6 +224,7 @@ export interface ComputedVariationWorkspace {
   filteredItems: ComputedVariationEnrichedItem[];
   filteredBooks: ComputedVariationBook[];
   auditRows: ComputedVariationEnrichedItem[];
+  clauseCRows: ClauseCReportRow[];
   signatories: OfficialSignatoryBox[];
 }
 
@@ -288,11 +317,7 @@ const getEffectFilterLabel = (filter: VariationEffectFilter, isCBS: boolean): st
 
 const classifyVariationWorkflow = (vo: VariationOrder) => {
   const wf = WorkflowService.getStatus(vo as any);
-  const isApproved =
-    Boolean(vo.isFinalFrozen) ||
-    wf === WorkflowStatus.APPROVED_INTERNAL ||
-    wf === WorkflowStatus.APPROVED_BY_EMPLOYER ||
-    (vo.status as any) === 'APPROVED';
+  const isApproved = isVariationOrderApproved(vo);
   const isDraft = wf === WorkflowStatus.DRAFT || wf === WorkflowStatus.REJECTED;
   const isInReview = !isApproved && !isDraft;
   const label = vo.isFinalFrozen
@@ -327,17 +352,20 @@ export const computeVariationWorkspace = ({
         ? 'قرارداد ساختار شکست'
         : 'فهرست‌بهایی';
 
+  const defaultCeilingPct = resolveContractVariationCeilingPercent(project);
   const maxAllowedAddPct = Number(
     (isLumpSum
       ? (project?.lumpSumTerms?.maxVariationCeilingPercent ?? project?.lumpSumTerms?.variationPlusMinusPercent)
       : isCostPlus
         ? (project as any)?.costPlusTerms?.maxCeilingIncreasePercent
-        : ((project as any)?.cbsTerms?.maxVariationCeilingPercent ?? (project as any)?.cbsTerms?.maxAllowedAdditionPct)) ?? 25,
+        : ((project as any)?.cbsTerms?.maxVariationCeilingPercent ?? (project as any)?.cbsTerms?.maxAllowedAdditionPct)) ??
+      defaultCeilingPct,
   );
   const maxAllowedRedPct = Number(
     (isLumpSum
       ? (project?.lumpSumTerms?.maxVariationCeilingPercent ?? project?.lumpSumTerms?.variationPlusMinusPercent)
-      : ((project as any)?.cbsTerms?.maxVariationCeilingPercent ?? (project as any)?.cbsTerms?.maxAllowedReductionPct)) ?? 25,
+      : ((project as any)?.cbsTerms?.maxVariationCeilingPercent ?? (project as any)?.cbsTerms?.maxAllowedReductionPct)) ??
+      defaultCeilingPct,
   );
 
   const projEstimates = estimates.filter(
@@ -392,7 +420,9 @@ export const computeVariationWorkspace = ({
     ? baselineCbsNodes.reduce((s, n) => s + Number(n.budget || 0), 0)
     : projEstimates.reduce((sum, e) => {
         const mult =
-          getMultipliers(e.code, e.itemType, e.independentCoefficient).total || 1;
+          getMultipliers(e.code, e.itemType, e.independentCoefficient, {
+            priceListId: e.priceListId,
+          }).total || 1;
         return sum + Number(e.quantity || 0) * Number(e.unitPrice || 0) * mult;
       }, 0);
 
@@ -469,6 +499,7 @@ export const computeVariationWorkspace = ({
     let decreasedCount = 0;
     let starredCount = 0;
     let discrepancyCount = 0;
+    let missingPriceAnalysisRefCount = 0;
 
     const enrichedItems: ComputedVariationEnrichedItem[] = items.map((item) => {
       const code = cleanItemCode(item.code || item.itemCode);
@@ -497,8 +528,12 @@ export const computeVariationWorkspace = ({
       const fallbackOrigQty = isCBS
         ? Number(matchedCbs?.quantity || 0)
         : Number(matchedEst?.quantity || 0);
-      const origQty =
-        item.originalQty !== undefined && Number(item.originalQty) !== 0
+      const isExplicitNew =
+        Boolean((item as any).isNewItem) ||
+        (item.originalQty !== undefined && Number(item.originalQty) === 0);
+      const origQty = isExplicitNew
+        ? 0
+        : item.originalQty !== undefined
           ? Number(item.originalQty)
           : fallbackOrigQty;
 
@@ -536,37 +571,25 @@ export const computeVariationWorkspace = ({
       });
 
       const multObj = isCBS
-        ? isLumpSum
-          ? {
-              total:
-                resolvedType === 'STARRED' || resolvedType === 'INVOICE'
-                  ? Number(item.independentCoefficient || 1)
-                  : Number(
-                      project?.lumpSumTerms?.variationCoefficient ??
-                        (project?.lumpSumTerms?.variationPlusMinusPercent !== undefined
-                          ? 1 + Number(project.lumpSumTerms.variationPlusMinusPercent) / 100
-                          : 1),
-                    ) || 1,
-            }
-          : isCostPlus
-            ? {
-                total: Number(
-                  (
-                    1 +
-                    Number(
-                      matchedCbs?.costPlusFeePercent ??
-                        project?.costPlusTerms?.baseManagementFeePercent ??
-                        12,
-                    ) /
-                      100
-                  ).toFixed(4),
-                ),
-              }
-            : { total: 1 }
+        ? {
+            total: resolveBreakdownVariationMultiplier(
+              project,
+              {
+                independentCoefficient: item.independentCoefficient,
+                costPlusFeePercent: matchedCbs?.costPlusFeePercent,
+                itemType: resolvedType,
+              },
+              resolvedType,
+            ),
+          }
         : getMultipliers(
             code,
             resolvedType,
             item.independentCoefficient ?? matchedEst?.independentCoefficient ?? 1,
+            {
+              priceListId: resolvedPlId,
+              isUnbudgetedBasePriceListItem: Boolean(item.isBasePriceListClauseItem),
+            },
           );
       const mult = multObj?.total || 1;
 
@@ -621,14 +644,20 @@ export const computeVariationWorkspace = ({
       consultantTotalWithCoeff += consWithCoeff;
       employerTotalWithCoeff += empWithCoeff;
 
+      const isBasePriceListClauseItem = Boolean(item.isBasePriceListClauseItem);
+      const priceAnalysisRef = String(
+        item.priceAnalysisRef || (matchedEst as any)?.priceAnalysisRef || '',
+      ).trim() || undefined;
+
       const isModified =
         Math.abs(diffQty) > 0.0001 ||
         Math.abs(diffWithCoeff) > 1 ||
         (origQty === 0 && effQty > 0);
       const isNewOrStarred =
-        resolvedType === 'STARRED' ||
-        resolvedType === 'INVOICE' ||
-        (origQty === 0 && origRaw === 0 && (effQty > 0 || effRaw > 0));
+        !isBasePriceListClauseItem &&
+        (resolvedType === 'STARRED' ||
+          resolvedType === 'INVOICE' ||
+          (origQty === 0 && origRaw === 0 && (effQty > 0 || effRaw > 0)));
 
       if (isModified) {
         modifiedCount += 1;
@@ -644,6 +673,15 @@ export const computeVariationWorkspace = ({
       if (isNewOrStarred && effWithCoeff > 0) {
         starredCount += 1;
         starredNewWithCoeff += diffWithCoeff > 0 ? diffWithCoeff : effWithCoeff;
+      }
+      if (
+        !isCBS &&
+        !isBasePriceListClauseItem &&
+        (resolvedType === 'STARRED' || resolvedType === 'INVOICE') &&
+        effQty > 0 &&
+        !priceAnalysisRef
+      ) {
+        missingPriceAnalysisRefCount += 1;
       }
 
       const hasDiscrepancyBetweenParties =
@@ -701,7 +739,9 @@ export const computeVariationWorkspace = ({
           ? origQty === 0 && origRaw === 0
             ? 'ردیف جدید'
             : 'ردیف پیمان'
-          : getItemTypeFormalLabel(resolvedType),
+          : isBasePriceListClauseItem
+            ? 'پایه فهرست‌بها (جدید)'
+            : getItemTypeFormalLabel(resolvedType),
         unitPrice,
         mult,
         origQty,
@@ -728,7 +768,9 @@ export const computeVariationWorkspace = ({
         hasDiscrepancyBetweenParties,
         isModified,
         isNewOrStarred,
-        isNewRow: !matchedEst && !matchedCbs && origQty === 0 && origRaw === 0,
+        isNewRow: isExplicitNew || (!matchedEst && !matchedCbs && origQty === 0 && origRaw === 0),
+        isBasePriceListClauseItem,
+        priceAnalysisRef,
       };
     });
 
@@ -815,6 +857,8 @@ export const computeVariationWorkspace = ({
         Math.abs(netPctOfContract) > 25 ||
         additionPctOfContract > 25 ||
         reductionPctOfContract > 25,
+      isOverStarred10: !isCBS && starredPctOfContract > 10,
+      missingPriceAnalysisRefCount,
       enrichedItems,
       books,
       chapters,
@@ -890,18 +934,26 @@ export const computeVariationWorkspace = ({
   let cumulativeReductions = 0;
   let cumulativeStarred = 0;
   let cumulativeNetDiff = 0;
+  let approvedAdditions = 0;
+  let approvedReductions = 0;
+  let approvedStarred = 0;
   let approvedNetDiff = 0;
   let approvedCount = 0;
   let inReviewCount = 0;
   let draftCount = 0;
+  let missingPriceAnalysisRefCount = 0;
 
   filteredBreakdowns.forEach((bd) => {
     cumulativeAdditions += bd.totalAdditionsWithCoeff;
     cumulativeReductions += bd.totalReductionsWithCoeff;
     cumulativeStarred += bd.starredNewWithCoeff;
     cumulativeNetDiff += bd.netDiffWithCoeff;
+    missingPriceAnalysisRefCount += bd.missingPriceAnalysisRefCount;
     if (bd.isApproved) {
       approvedCount += 1;
+      approvedAdditions += bd.totalAdditionsWithCoeff;
+      approvedReductions += bd.totalReductionsWithCoeff;
+      approvedStarred += bd.starredNewWithCoeff;
       approvedNetDiff += bd.netDiffWithCoeff;
     } else if (bd.isInReview) {
       inReviewCount += 1;
@@ -913,8 +965,11 @@ export const computeVariationWorkspace = ({
   const budgetDenom = initialBudget > 0 ? initialBudget : 1;
   const cumulativeAdditionPct = (cumulativeAdditions / budgetDenom) * 100;
   const cumulativeReductionPct = (cumulativeReductions / budgetDenom) * 100;
+  const cumulativeStarredPct = (cumulativeStarred / budgetDenom) * 100;
   const cumulativeNetPct = (cumulativeNetDiff / budgetDenom) * 100;
+  const approvedStarredPct = (approvedStarred / budgetDenom) * 100;
   const revisedContractBudget = initialBudget + cumulativeNetDiff;
+  const approvedRevisedBudget = initialBudget + approvedNetDiff;
 
   // Target Variation for single-document modes
   const resolvedTarget =
@@ -952,8 +1007,31 @@ export const computeVariationWorkspace = ({
             : true,
   );
 
+  // Build Clause C (بند ج ماده ۲۹) Starred / Invoice / New Price Schedule rows
+  const clauseCSourceBreakdowns =
+    config.clauseCScope === 'SINGLE_VO' && targetBreakdown
+      ? [targetBreakdown]
+      : filteredBreakdowns;
+  const clauseCRows: ClauseCReportRow[] = [];
+  clauseCSourceBreakdowns.forEach((bd) => {
+    bd.enrichedItems.forEach((it) => {
+      if (!it.isNewOrStarred || it.effWithCoeff <= 0) return;
+      const contrib = it.diffWithCoeff > 0 ? it.diffWithCoeff : it.effWithCoeff;
+      clauseCRows.push({
+        ...it,
+        variationId: bd.variation.id,
+        variationNumber: bd.variation.number || '---',
+        variationDate: bd.variation.date || '---',
+        variationStatusLabel: bd.workflowLabel,
+        isApproved: bd.isApproved,
+        pctOfInitialContract: (contrib / budgetDenom) * 100,
+      });
+    });
+  });
+
   const signatoryRecords =
-    config.kind === 'SUMMARY_ALL'
+    config.kind === 'SUMMARY_ALL' ||
+    (config.kind === 'CLAUSE_C_NEW_PRICES' && config.clauseCScope !== 'SINGLE_VO')
       ? filteredBreakdowns.map((b) => b.variation)
       : resolvedTarget
         ? [resolvedTarget]
@@ -968,19 +1046,27 @@ export const computeVariationWorkspace = ({
     isCBS,
     initialBudget,
     revisedContractBudget,
+    approvedRevisedBudget,
     cumulativeAdditions,
     cumulativeReductions,
     cumulativeStarred,
+    cumulativeStarredPct,
     cumulativeNetDiff,
     cumulativeAdditionPct,
     cumulativeReductionPct,
     cumulativeNetPct,
+    approvedAdditions,
+    approvedReductions,
+    approvedStarred,
+    approvedStarredPct,
     approvedNetDiff,
     approvedCount,
     inReviewCount,
     draftCount,
+    missingPriceAnalysisRefCount,
     isCumulativeOverAdd25: cumulativeAdditionPct > maxAllowedAddPct,
     isCumulativeOverRed25: cumulativeReductionPct > maxAllowedRedPct,
+    isCumulativeOverStarred10: !isCBS && cumulativeStarredPct > 10,
     maxAllowedAddPct,
     maxAllowedRedPct,
     contractTypeLabel,
@@ -990,6 +1076,7 @@ export const computeVariationWorkspace = ({
     filteredItems,
     filteredBooks,
     auditRows,
+    clauseCRows,
     signatories,
   };
 };
@@ -1108,12 +1195,12 @@ function buildGroupedBooksAndChapters(
 const VARIATION_CUSTOM_CSS = `
   <style>
     .var-section-title {
-      font-size: 11px;
+      font-size: 10px;
       font-weight: 800;
       color: #0f172a;
-      border-bottom: 1.5px solid #0f172a;
-      padding-bottom: 4px;
-      margin: 14px 0 8px 0;
+      border-bottom: 1.3px solid #0f172a;
+      padding-bottom: 2px;
+      margin: 5px 0 3px 0;
       display: flex;
       justify-content: space-between;
       align-items: center;
@@ -1121,55 +1208,55 @@ const VARIATION_CUSTOM_CSS = `
     .var-kpi-grid {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 6px;
-      margin: 8px 0 10px 0;
+      gap: 4px;
+      margin: 3px 0 4px 0;
     }
     .var-kpi-card {
       border: 1px solid #cbd5e1;
-      border-radius: 4px;
-      padding: 7px 9px;
+      border-radius: 3px;
+      padding: 4px 6px;
       background: #f8fafc;
     }
     .var-kpi-lbl {
-      font-size: 8.5px;
+      font-size: 7.8px;
       font-weight: 700;
       color: #475569;
-      margin-bottom: 3px;
+      margin-bottom: 1px;
     }
     .var-kpi-val {
-      font-size: 11.5px;
+      font-size: 10.2px;
       font-weight: 800;
       color: #0f172a;
       font-variant-numeric: tabular-nums;
     }
     .var-kpi-sub {
-      font-size: 8px;
+      font-size: 7.4px;
       color: #64748b;
-      margin-top: 2px;
+      margin-top: 1px;
       font-variant-numeric: tabular-nums;
     }
     .art29-strip {
       border: 1px solid #334155;
-      border-radius: 4px;
-      padding: 8px 10px;
-      margin: 8px 0 12px 0;
+      border-radius: 3px;
+      padding: 4px 7px;
+      margin: 3px 0 4px 0;
       background: #ffffff;
     }
     .art29-strip-header {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      font-size: 9.5px;
+      font-size: 8.8px;
       font-weight: 800;
       color: #0f172a;
-      margin-bottom: 6px;
-      padding-bottom: 4px;
+      margin-bottom: 3px;
+      padding-bottom: 2px;
       border-bottom: 1px dashed #cbd5e1;
     }
     .art29-badge {
-      font-size: 8.5px;
+      font-size: 7.8px;
       font-weight: 800;
-      padding: 2px 7px;
+      padding: 1px 5px;
       border: 1px solid #334155;
       border-radius: 3px;
       background: #f8fafc;
@@ -1183,18 +1270,18 @@ const VARIATION_CUSTOM_CSS = `
     .art29-bars-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 10px;
+      gap: 6px;
     }
     .art29-bar-label {
       display: flex;
       justify-content: space-between;
-      font-size: 8.5px;
+      font-size: 7.8px;
       font-weight: 700;
       color: #334155;
-      margin-bottom: 3px;
+      margin-bottom: 2px;
     }
     .art29-track {
-      height: 7px;
+      height: 5px;
       border: 1px solid #64748b;
       background: #f1f5f9;
       border-radius: 2px;
@@ -1211,8 +1298,8 @@ const VARIATION_CUSTOM_CSS = `
     .var-table {
       width: 100%;
       border-collapse: collapse;
-      margin-top: 6px;
-      font-size: 8.7px;
+      margin-top: 2px;
+      font-size: 8.1px;
       page-break-inside: auto;
     }
     .var-table thead {
@@ -1227,16 +1314,16 @@ const VARIATION_CUSTOM_CSS = `
       color: #0f172a;
       font-weight: 800;
       border: 1px solid #334155;
-      padding: 5px 4px;
+      padding: 2.5px 3.5px;
       text-align: center;
-      line-height: 1.35;
+      line-height: 1.22;
     }
     .var-table td {
       border: 1px solid #64748b;
-      padding: 4px 4px;
+      padding: 2.5px 3.5px;
       color: #0f172a;
       vertical-align: middle;
-      line-height: 1.38;
+      line-height: 1.25;
       font-variant-numeric: tabular-nums;
     }
     .var-table tbody tr:nth-child(even) td {
@@ -1244,30 +1331,30 @@ const VARIATION_CUSTOM_CSS = `
     }
     .var-table tfoot td {
       background: #f1f5f9;
-      border: 1.5px solid #0f172a;
+      border: 1.3px solid #0f172a;
       font-weight: 800;
-      padding: 6px 5px;
+      padding: 3.5px 4px;
       color: #0f172a;
     }
     .var-chapter-row td {
       background: #f1f5f9 !important;
       font-weight: 800;
       color: #0f172a;
-      border-top: 1.5px solid #334155;
+      border-top: 1.3px solid #334155;
       border-bottom: 1px solid #334155;
     }
     .var-subtotal-row td {
       background: #f8fafc !important;
       font-weight: 700;
       border-top: 1px solid #334155;
-      border-bottom: 1.5px solid #334155;
+      border-bottom: 1.3px solid #334155;
     }
     .var-book-header {
-      margin-top: 12px;
-      padding: 6px 9px;
-      border: 1.5px solid #0f172a;
+      margin-top: 5px;
+      padding: 3px 7px;
+      border: 1.3px solid #0f172a;
       background: #f1f5f9;
-      font-size: 9.8px;
+      font-size: 9px;
       font-weight: 800;
       color: #0f172a;
       display: flex;
@@ -1276,23 +1363,23 @@ const VARIATION_CUSTOM_CSS = `
       page-break-after: avoid;
     }
     .var-words-box {
-      margin-top: 8px;
+      margin-top: 3px;
       border: 1px solid #334155;
-      border-radius: 4px;
-      padding: 7px 10px;
+      border-radius: 3px;
+      padding: 3.5px 7px;
       background: #f8fafc;
-      font-size: 9px;
-      line-height: 1.7;
+      font-size: 8.3px;
+      line-height: 1.4;
       color: #0f172a;
     }
     .var-meta-banner {
       border: 1px solid #334155;
       background: #f8fafc;
-      padding: 7px 10px;
-      border-radius: 4px;
-      margin: 8px 0;
-      font-size: 9px;
-      line-height: 1.65;
+      padding: 3.5px 7px;
+      border-radius: 3px;
+      margin: 3px 0;
+      font-size: 8.3px;
+      line-height: 1.38;
     }
     .num-cell {
       text-align: center;
@@ -1312,10 +1399,11 @@ const VARIATION_CUSTOM_CSS = `
       direction: ltr;
       text-align: center;
       font-weight: 700;
-      font-size: 8.3px;
+      font-size: 7.8px;
     }
     .desc-cell {
-      text-align: right;
+      text-align: center !important;
+      vertical-align: middle !important;
     }
     .tag-pill {
       display: inline-block;
@@ -1341,6 +1429,47 @@ const VARIATION_CUSTOM_CSS = `
       color: #991b1b;
       background: #fef2f2;
     }
+    .tag-ref {
+      display: inline-block;
+      margin-top: 2px;
+      padding: 0.5px 4px;
+      border: 1px dashed #64748b;
+      border-radius: 2px;
+      font-size: 6.8px;
+      font-weight: 700;
+      color: #334155;
+      background: #f8fafc;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      direction: ltr;
+    }
+    .tag-ref-missing {
+      border-color: #b45309;
+      color: #92400e;
+      background: #fffbeb;
+    }
+    .art29-bars-grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 6px;
+    }
+    .art29-fill-starred {
+      height: 100%;
+      background: #b45309;
+    }
+    .art29-fill-breach {
+      height: 100%;
+      background: #991b1b;
+    }
+    .var-audit-notice {
+      margin: 3px 0 4px 0;
+      padding: 3.5px 7px;
+      border: 1px solid #b45309;
+      background: #fffbeb;
+      border-radius: 3px;
+      font-size: 7.9px;
+      font-weight: 700;
+      color: #92400e;
+    }
   </style>
 `;
 
@@ -1353,6 +1482,7 @@ const renderArticle29ControlStrip = (
   currency: string,
   maxAddPct: number = 25,
   maxRedPct: number = 25,
+  options?: { starredAmount?: number; isCBS?: boolean; starredCapPct?: number },
 ): string => {
   const denom = initialBudget > 0 ? initialBudget : 1;
   const addPct = (additions / denom) * 100;
@@ -1360,38 +1490,69 @@ const renderArticle29ControlStrip = (
   const netPct = (netDiff / denom) * 100;
   const addCap = maxAddPct > 0 ? maxAddPct : 25;
   const redCap = maxRedPct > 0 ? maxRedPct : 25;
-  const isOver = addPct > addCap || redPct > redCap || netPct > addCap || netPct < -redCap;
+  const showClauseC = !options?.isCBS && options?.starredAmount !== undefined;
+  const starredAmount = Math.max(0, Number(options?.starredAmount || 0));
+  const starredCap = options?.starredCapPct && options.starredCapPct > 0 ? options.starredCapPct : 10;
+  const starredPct = (starredAmount / denom) * 100;
+  const isStarredOver = showClauseC && starredPct > starredCap;
+  const isAddRedOver = addPct > addCap || redPct > redCap || netPct > addCap || netPct < -redCap;
+  const isOver = isAddRedOver || isStarredOver;
 
   const addBarWidth = Math.min(100, (addPct / addCap) * 100);
   const redBarWidth = Math.min(100, (redPct / redCap) * 100);
+  const starredBarWidth = Math.min(100, (starredPct / starredCap) * 100);
+
+  const badgeText =
+    isAddRedOver && isStarredOver
+      ? 'هشدار عبور از سقف ±۲۵٪ و سقف ۱۰٪ بند ج ماده ۲۹'
+      : isStarredOver
+        ? `هشدار عبور اقلام جدید از سقف ${formatFaNumber(starredCap)}٪ بند ج ماده ۲۹`
+        : isAddRedOver
+          ? 'هشدار عبور از سقف مجاز پیمان'
+          : 'در محدوده مجاز پیمان';
 
   return `
     <div class="art29-strip">
       <div class="art29-strip-header">
-        <span>${escapeHtml(title)} (سقف قراردادی +${formatFaNumber(addCap)}٪ / −${formatFaNumber(redCap)}٪)</span>
+        <span>${escapeHtml(title)} (سقف قراردادی +${formatFaNumber(addCap)}٪ / −${formatFaNumber(redCap)}٪${showClauseC ? ` · بند ج ${formatFaNumber(starredCap)}٪` : ''})</span>
         <span class="art29-badge ${isOver ? 'art29-badge-warn' : ''}">
-          ${isOver ? 'هشدار عبور از سقف مجاز پیمان' : 'در محدوده مجاز پیمان'}
+          ${badgeText}
         </span>
       </div>
-      <div class="art29-bars-grid">
+      <div class="${showClauseC ? 'art29-bars-grid-3' : 'art29-bars-grid'}">
         <div>
           <div class="art29-bar-label">
             <span>تجمع اضافه‌کارها (+${formatFaNumber(addCap)}٪ مجاز)</span>
-            <span>${formatFaNumber(addPct, 2)}٪ معادل ${formatFaCurrency(additions)} ${escapeHtml(currency)}</span>
+            <span>${formatFaNumber(addPct, 2)}٪ (${formatFaCurrency(additions)} ${escapeHtml(currency)})</span>
           </div>
           <div class="art29-track">
-            <div class="art29-fill-add" style="width: ${addBarWidth.toFixed(1)}%;"></div>
+            <div class="${addPct > addCap ? 'art29-fill-breach' : 'art29-fill-add'}" style="width: ${addBarWidth.toFixed(1)}%;"></div>
           </div>
         </div>
         <div>
           <div class="art29-bar-label">
             <span>تجمع کسرکارها (−${formatFaNumber(redCap)}٪ مجاز)</span>
-            <span>${formatFaNumber(redPct, 2)}٪ معادل ${formatFaCurrency(reductions)} ${escapeHtml(currency)}</span>
+            <span>${formatFaNumber(redPct, 2)}٪ (${formatFaCurrency(reductions)} ${escapeHtml(currency)})</span>
           </div>
           <div class="art29-track">
-            <div class="art29-fill-red" style="width: ${redBarWidth.toFixed(1)}%;"></div>
+            <div class="${redPct > redCap ? 'art29-fill-breach' : 'art29-fill-red'}" style="width: ${redBarWidth.toFixed(1)}%;"></div>
           </div>
         </div>
+        ${
+          showClauseC
+            ? `
+        <div>
+          <div class="art29-bar-label">
+            <span>اقلام جدید/ستاره‌دار (سقف ${formatFaNumber(starredCap)}٪ بند ج)</span>
+            <span>${formatFaNumber(starredPct, 2)}٪ (${formatFaCurrency(starredAmount)} ${escapeHtml(currency)})</span>
+          </div>
+          <div class="art29-track">
+            <div class="${isStarredOver ? 'art29-fill-breach' : 'art29-fill-starred'}" style="width: ${starredBarWidth.toFixed(1)}%;"></div>
+          </div>
+        </div>
+        `
+            : ''
+        }
       </div>
     </div>
   `;
@@ -1424,8 +1585,8 @@ const renderSummaryAllHtml = (
       </div>
       <div class="var-kpi-card">
         <div class="var-kpi-lbl">مبلغ اصلاح‌شده پیمان (تعدیل‌نشده)</div>
-        <div class="var-kpi-val">${formatFaCurrency(ws.revisedContractBudget)}</div>
-        <div class="var-kpi-sub">خالص تغییرات: ${formatSignedCurrency(ws.cumulativeNetDiff)} (${formatSignedPct(ws.cumulativeNetPct)})</div>
+        <div class="var-kpi-val">${formatFaCurrency(ws.approvedRevisedBudget)}</div>
+        <div class="var-kpi-sub">مصوب قطعی (${ws.approvedCount.toLocaleString('fa-IR')} فقره)${Math.abs(ws.revisedContractBudget - ws.approvedRevisedBudget) > 1 ? ` · با احتساب در جریان: ${formatFaCurrency(ws.revisedContractBudget)}` : ` · خالص: ${formatSignedPct(ws.cumulativeNetPct)}`}</div>
       </div>
     </div>
   `;
@@ -1440,8 +1601,14 @@ const renderSummaryAllHtml = (
         currency,
         ws.maxAllowedAddPct,
         ws.maxAllowedRedPct,
+        { starredAmount: ws.cumulativeStarred, isCBS: ws.isCBS, starredCapPct: 10 },
       )
     : '';
+
+  const auditNoticeHtml =
+    !ws.isCBS && ws.missingPriceAnalysisRefCount > 0
+      ? `<div class="var-audit-notice">هشدار کنترل کیفی اسناد: تعداد ${ws.missingPriceAnalysisRefCount.toLocaleString('fa-IR')} ردیف ستاره‌دار / فاکتوری در دستورکارهای این گزارش فاقد «شماره صورتجلسه آنالیز بها» هستند.</div>`
+      : '';
 
   const rowsHtml =
     bds.length === 0
@@ -1487,6 +1654,7 @@ const renderSummaryAllHtml = (
     ${VARIATION_CUSTOM_CSS}
     ${kpiCards}
     ${art29Html}
+    ${auditNoticeHtml}
     <div class="var-section-title">
       <span>${ws.isCBS ? 'فهرست جامع ابلاغیه‌های تغییر مقادیر پیمان' : 'فهرست جامع دستورکارها و تراز تغییر مقادیر پروژه'}</span>
       <span>واحد مبالغ: ${escapeHtml(currency)}</span>
@@ -1501,7 +1669,7 @@ const renderSummaryAllHtml = (
           <th style="width:60px;">اقلام متغیر</th>
           <th>${ws.isCBS ? 'جمع اضافات (+)' : 'اضافه‌کار با ضرایب'}</th>
           <th>${ws.isCBS ? 'جمع کاهش‌ها (−)' : 'کسرکار با ضرایب'}</th>
-          <th>${ws.isCBS ? 'ردیف‌های جدید' : 'ستاره‌دار / فاکتوری'}</th>
+          <th>${ws.isCBS ? 'ردیف‌های جدید' : 'ستاره‌دار / فاکتوری (بند ج)'}</th>
           <th>خالص تغییرات (±)</th>
           <th style="width:55px;">درصد پیمان</th>
           ${partyHeaders}
@@ -1516,7 +1684,7 @@ const renderSummaryAllHtml = (
           <td colspan="5" class="desc-cell">جمع کل ${ws.isCBS ? 'ابلاغیه‌های تغییر مقادیر' : 'دستورکارهای'} درج‌شده (${bds.length.toLocaleString('fa-IR')} فقره · مصوب: ${ws.approvedCount.toLocaleString('fa-IR')} فقره)</td>
           <td class="num-cell pos-val">+${formatFaCurrency(ws.cumulativeAdditions)}</td>
           <td class="num-cell neg-val">(${formatFaCurrency(ws.cumulativeReductions)}-)</td>
-          <td class="num-cell">${formatFaCurrency(ws.cumulativeStarred)}</td>
+          <td class="num-cell ${ws.isCumulativeOverStarred10 ? 'neg-val' : ''}">${formatFaCurrency(ws.cumulativeStarred)}${!ws.isCBS ? ` (${formatFaNumber(ws.cumulativeStarredPct, 1)}٪)` : ''}</td>
           <td class="num-cell ${ws.cumulativeNetDiff >= 0 ? 'pos-val' : 'neg-val'}">${formatSignedCurrency(ws.cumulativeNetDiff)}</td>
           <td class="num-cell">${formatSignedPct(ws.cumulativeNetPct)}</td>
           ${
@@ -1524,13 +1692,14 @@ const renderSummaryAllHtml = (
               ? `<td class="num-cell">${formatSignedCurrency(totalContractor)}</td><td class="num-cell">${formatSignedCurrency(totalConsultant)}</td>`
               : ''
           }
-          <td class="num-cell">${ws.isCumulativeOverAdd25 || ws.isCumulativeOverRed25 ? `خارج از سقف (+${formatFaNumber(ws.maxAllowedAddPct)}٪/−${formatFaNumber(ws.maxAllowedRedPct)}٪)` : `مجاز (+${formatFaNumber(ws.maxAllowedAddPct)}٪/−${formatFaNumber(ws.maxAllowedRedPct)}٪)`}</td>
+          <td class="num-cell">${ws.isCumulativeOverAdd25 || ws.isCumulativeOverRed25 || ws.isCumulativeOverStarred10 ? 'خارج از سقف ماده ۲۹' : `مجاز (+${formatFaNumber(ws.maxAllowedAddPct)}٪/−${formatFaNumber(ws.maxAllowedRedPct)}٪)`}</td>
         </tr>
       </tfoot>
     </table>
     <div class="var-words-box">
       <div><strong>خالص تغییرات تجمعی پیمان به حروف:</strong> ${escapeHtml(numberToPersianWords(ws.cumulativeNetDiff, currency))}</div>
-      <div><strong>مبلغ نهایی اصلاح‌شده پیمان به حروف:</strong> ${escapeHtml(numberToPersianWords(ws.revisedContractBudget, currency))}</div>
+      <div><strong>مبلغ رسمی اصلاح‌شده پیمان (مصوب قطعی) به حروف:</strong> ${escapeHtml(numberToPersianWords(ws.approvedRevisedBudget, currency))}</div>
+      ${Math.abs(ws.revisedContractBudget - ws.approvedRevisedBudget) > 1 ? `<div><strong>مبلغ پیش‌بینی‌شده (با احتساب دستورکارهای در جریان) به حروف:</strong> ${escapeHtml(numberToPersianWords(ws.revisedContractBudget, currency))}</div>` : ''}
     </div>
   `;
 };
@@ -1571,7 +1740,7 @@ const renderSingleWorksheetHtml = (
     ? renderArticle29ControlStrip(
         ws.isCBS
           ? `تاثیر تغییر مقادیر شماره ${vo.number || '---'} بر سقف پیمان`
-          : `تاثیر دستورکار شماره ${vo.number || '---'} بر سقف پیمان`,
+          : `تاثیر دستورکار شماره ${vo.number || '---'} بر سقف ماده ۲۹ پیمان`,
         ws.initialBudget,
         bd.totalAdditionsWithCoeff,
         bd.totalReductionsWithCoeff,
@@ -1579,8 +1748,14 @@ const renderSingleWorksheetHtml = (
         currency,
         ws.maxAllowedAddPct,
         ws.maxAllowedRedPct,
+        { starredAmount: bd.starredNewWithCoeff, isCBS: ws.isCBS, starredCapPct: 10 },
       )
     : '';
+
+  const singleAuditNoticeHtml =
+    !ws.isCBS && bd.missingPriceAnalysisRefCount > 0
+      ? `<div class="var-audit-notice">تذکر مستندات قیمت جدید: تعداد ${bd.missingPriceAnalysisRefCount.toLocaleString('fa-IR')} ردیف ستاره‌دار/فاکتوری در این دستورکار فاقد «شماره صورتجلسه آنالیز بها» است.</div>`
+      : '';
 
   const chapterSummarySection =
     config.includeChapterSummaryInWorksheet && ws.filteredBooks.length > 0
@@ -1652,12 +1827,18 @@ const renderSingleWorksheetHtml = (
                         <td class="num-cell">${formatFaNumber(it.effWeightPct, 2)}٪</td>
                       `
                       : '';
+                    const priceRefHtml =
+                      !ws.isCBS && (it.resolvedType === 'STARRED' || it.resolvedType === 'INVOICE')
+                        ? it.priceAnalysisRef
+                          ? `<div><span class="tag-ref">آنالیز: ${escapeHtml(it.priceAnalysisRef)}</span></div>`
+                          : `<div><span class="tag-ref tag-ref-missing">فاقد مرجع آنالیز بها</span></div>`
+                        : '';
                     return `
                       <tr>
                         <td class="num-cell">${rowCounter.toLocaleString('fa-IR')}</td>
                         <td class="code-cell">${escapeHtml(it.code)}</td>
                         <td class="num-cell"><span class="${badgeClass}">${escapeHtml(it.typeLabel)}</span></td>
-                        <td class="desc-cell">${escapeHtml(it.description)}</td>
+                        <td class="desc-cell">${escapeHtml(it.description)}${priceRefHtml}</td>
                         <td class="num-cell">${escapeHtml(it.unit)}</td>
                         <td class="num-cell">${formatFaNumber(it.origQty, 2)}</td>
                         <td class="num-cell">${formatFaNumber(it.effQty, 2)}</td>
@@ -1768,6 +1949,7 @@ const renderSingleWorksheetHtml = (
       </div>
     </div>
     ${art29Html}
+    ${singleAuditNoticeHtml}
     ${chapterSummarySection}
     <div class="var-section-title">
       <span>کاربرگ تفصیلی تغییر مقادیر ردیف‌ها — ${escapeHtml(getEffectFilterLabel(config.itemsEffectFilter, ws.isCBS))}</span>
@@ -1806,11 +1988,15 @@ const renderThreePartyAuditHtml = (
             const diffStatus = it.hasDiscrepancyBetweenParties
               ? '<span class="tag-pill tag-diff">دارای اختلاف نظر</span>'
               : '<span class="tag-pill">توافق سه‌جانبه</span>';
+            const priceRefTag =
+              !ws.isCBS && (it.resolvedType === 'STARRED' || it.resolvedType === 'INVOICE') && it.priceAnalysisRef
+                ? `<div><span class="tag-ref">آنالیز: ${escapeHtml(it.priceAnalysisRef)}</span></div>`
+                : '';
             return `
               <tr>
                 <td class="num-cell">${(idx + 1).toLocaleString('fa-IR')}</td>
                 <td class="code-cell">${escapeHtml(it.code)}</td>
-                <td class="desc-cell">${escapeHtml(it.description)}</td>
+                <td class="desc-cell">${escapeHtml(it.description)}${priceRefTag}</td>
                 <td class="num-cell">${escapeHtml(it.unit)}</td>
                 <td class="num-cell">${formatFaNumber(it.origQty, 2)}</td>
                 <td class="num-cell">${formatFaNumber(it.contQty, 2)}</td>
@@ -2055,6 +2241,134 @@ const renderChaptersAndBooksHtml = (
   `;
 };
 
+const renderClauseCNewPricesHtml = (
+  project: Project | undefined,
+  ws: ComputedVariationWorkspace,
+  config: VariationsReportConfig,
+): string => {
+  const currency = project?.currency || 'ریال';
+  const rows = ws.clauseCRows;
+  const totalAmount = rows.reduce(
+    (s, r) => s + (r.diffWithCoeff > 0 ? r.diffWithCoeff : r.effWithCoeff),
+    0,
+  );
+  const approvedTotal = rows
+    .filter((r) => r.isApproved)
+    .reduce((s, r) => s + (r.diffWithCoeff > 0 ? r.diffWithCoeff : r.effWithCoeff), 0);
+  const denom = ws.initialBudget > 0 ? ws.initialBudget : 1;
+  const totalPct = (totalAmount / denom) * 100;
+  const approvedPct = (approvedTotal / denom) * 100;
+  const ceilingAmount = Math.round(ws.initialBudget * 0.1);
+  const remainingCap = ceilingAmount - totalAmount;
+  const missingRefCount = rows.filter(
+    (r) => (r.resolvedType === 'STARRED' || r.resolvedType === 'INVOICE') && !r.priceAnalysisRef,
+  ).length;
+  const isOver10 = totalPct > 10;
+
+  const rowsHtml =
+    rows.length === 0
+      ? `<tr><td colspan="12" class="num-cell" style="padding:16px;">هیچ ردیف ستاره‌دار، فاکتوری یا قیمت جدید مشمول بند ج ماده ۲۹ در دامنه انتخاب‌شده ثبت نشده است.</td></tr>`
+      : rows
+          .map((it, idx) => {
+            const contrib = it.diffWithCoeff > 0 ? it.diffWithCoeff : it.effWithCoeff;
+            const badgeClass =
+              it.resolvedType === 'STARRED'
+                ? 'tag-pill tag-starred'
+                : it.resolvedType === 'INVOICE'
+                  ? 'tag-pill tag-invoice'
+                  : 'tag-pill';
+            return `
+              <tr>
+                <td class="num-cell">${(idx + 1).toLocaleString('fa-IR')}</td>
+                <td class="code-cell">${escapeHtml(it.variationNumber)}</td>
+                <td class="code-cell">${escapeHtml(it.code)}</td>
+                <td class="num-cell"><span class="${badgeClass}">${escapeHtml(it.typeLabel)}</span></td>
+                <td class="desc-cell">${escapeHtml(it.description)}</td>
+                <td class="num-cell">${escapeHtml(it.unit)}</td>
+                <td class="num-cell">${formatFaNumber(it.effQty, 2)}</td>
+                <td class="num-cell">${formatFaCurrency(it.unitPrice)}</td>
+                <td class="num-cell">${formatFaNumber(it.mult, 4)}</td>
+                <td class="num-cell pos-val">${formatFaCurrency(contrib)}</td>
+                <td class="num-cell">${formatFaNumber(it.pctOfInitialContract, 2)}٪</td>
+                <td class="num-cell">${
+                  it.priceAnalysisRef
+                    ? `<span class="tag-ref">${escapeHtml(it.priceAnalysisRef)}</span>`
+                    : `<span class="tag-ref tag-ref-missing">ثبت نشده</span>`
+                }</td>
+              </tr>
+            `;
+          })
+          .join('');
+
+  return `
+    ${VARIATION_CUSTOM_CSS}
+    <div class="var-kpi-grid">
+      <div class="var-kpi-card">
+        <div class="var-kpi-lbl">سقف مجاز ۱۰٪ بند ج ماده ۲۹ (${escapeHtml(currency)})</div>
+        <div class="var-kpi-val">${formatFaCurrency(ceilingAmount)}</div>
+        <div class="var-kpi-sub">۱۰٪ مبلغ اولیه پیمان (${formatFaCurrency(ws.initialBudget)})</div>
+      </div>
+      <div class="var-kpi-card">
+        <div class="var-kpi-lbl">مجموع اقلام جدید در گزارش</div>
+        <div class="var-kpi-val ${isOver10 ? 'neg-val' : ''}">${formatFaCurrency(totalAmount)}</div>
+        <div class="var-kpi-sub">${formatFaNumber(totalPct, 2)}٪ از مبلغ اولیه پیمان (${rows.length.toLocaleString('fa-IR')} ردیف)</div>
+      </div>
+      <div class="var-kpi-card">
+        <div class="var-kpi-lbl">بخش مصوب قطعی (ابلاغ‌شده)</div>
+        <div class="var-kpi-val">${formatFaCurrency(approvedTotal)}</div>
+        <div class="var-kpi-sub">${formatFaNumber(approvedPct, 2)}٪ از مبلغ اولیه پیمان</div>
+      </div>
+      <div class="var-kpi-card">
+        <div class="var-kpi-lbl">${remainingCap >= 0 ? 'ظرفیت باقیمانده سقف ۱۰٪' : 'مازاد عبور از سقف ۱۰٪'}</div>
+        <div class="var-kpi-val ${remainingCap >= 0 ? 'pos-val' : 'neg-val'}">${formatFaCurrency(Math.abs(remainingCap))}</div>
+        <div class="var-kpi-sub">${isOver10 ? 'نیاز به مصوبه مراجع ذی‌صلاح / الحاقیه' : 'در محدوده مجاز بند ج ماده ۲۹'}</div>
+      </div>
+    </div>
+    ${
+      missingRefCount > 0
+        ? `<div class="var-audit-notice">هشدار حسابرسی بند ج ماده ۲۹: تعداد ${missingRefCount.toLocaleString('fa-IR')} ردیف ستاره‌دار/فاکتوری فاقد شماره صورتجلسه آنالیز بها هستند. تکمیل مرجع آنالیز بها پیش از ابلاغ نهایی الزامی است.</div>`
+        : ''
+    }
+    <div class="var-section-title">
+      <span>فهرست تفصیلی اقلام قیمت جدید، ستاره‌دار و فاکتوری مشمول بند «ج» ماده ۲۹ (${config.clauseCScope === 'SINGLE_VO' ? `دستورکار شماره ${escapeHtml(ws.targetVariation?.number || '---')}` : 'تجمعی کل پروژه'})</span>
+      <span>واحد مبالغ: ${escapeHtml(currency)}</span>
+    </div>
+    <table class="var-table">
+      <thead>
+        <tr>
+          <th style="width:26px;">ردیف</th>
+          <th style="width:52px;">دستورکار</th>
+          <th style="width:62px;">شماره ردیف</th>
+          <th style="width:58px;">نوع قلم</th>
+          <th>شرح ردیف قیمت جدید / ستاره‌دار</th>
+          <th style="width:38px;">واحد</th>
+          <th style="width:52px;">مقدار</th>
+          <th style="width:68px;">بهای واحد</th>
+          <th style="width:46px;">ضریب</th>
+          <th>مبلغ کل با ضریب</th>
+          <th style="width:52px;">سهم پیمان</th>
+          <th style="width:76px;">صورتجلسه آنالیز بها</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${rowsHtml}
+      </tbody>
+      <tfoot>
+        <tr>
+          <td colspan="9" class="desc-cell">جمع کل اقلام قیمت جدید مشمول بند ج ماده ۲۹ (${rows.length.toLocaleString('fa-IR')} ردیف)</td>
+          <td class="num-cell ${isOver10 ? 'neg-val' : 'pos-val'}">${formatFaCurrency(totalAmount)}</td>
+          <td class="num-cell ${isOver10 ? 'neg-val' : ''}">${formatFaNumber(totalPct, 2)}٪</td>
+          <td class="num-cell">${isOver10 ? 'عبور از سقف ۱۰٪' : 'مجاز (≤ ۱۰٪)'}</td>
+        </tr>
+      </tfoot>
+    </table>
+    <div class="var-words-box">
+      <div><strong>جمع کل اقلام جدید (موضوع بند ج ماده ۲۹) به حروف:</strong> ${escapeHtml(numberToPersianWords(totalAmount, currency))}</div>
+      <div><strong>توضیح مقرراتی:</strong> ردیف‌های پایه فهرست‌بهای منضم به پیمان (که خارج از برآورد اولیه اجرا شده‌اند) مطابق شرایط عمومی پیمان مشمول سقف ۱۰٪ قیمت جدید نبوده و صرفاً در سقف ±۲۵٪ کل تغییرات محاسبه می‌شوند.</div>
+    </div>
+  `;
+};
+
 export const buildOfficialVariationReportParts = (
   project: Project | undefined,
   ws: ComputedVariationWorkspace,
@@ -2123,6 +2437,17 @@ export const buildOfficialVariationReportParts = (
       innerSectionsHtml = renderChaptersAndBooksHtml(project, ws, config);
       break;
     }
+    case 'CLAUSE_C_NEW_PRICES': {
+      reportTitle = 'جدول کنترل اقلام قیمت جدید، ستاره‌دار و فاکتوری (بند ج ماده ۲۹)';
+      subTitle = 'پایش سقف مجاز ۱۰٪ قیمت‌های جدید نسبت به مبلغ اولیه پیمان و مرجع صورتجلسات آنالیز بها';
+      docCode = config.clauseCScope === 'SINGLE_VO' ? `VO-CLSC-${voNum}` : 'VO-CLSC-ALL';
+      scopeText =
+        config.clauseCScope === 'SINGLE_VO'
+          ? `دستورکار شماره ${voNum} · ${PERSPECTIVE_LABELS[config.perspective]}`
+          : filterMeta;
+      innerSectionsHtml = renderClauseCNewPricesHtml(project, ws, config);
+      break;
+    }
   }
 
   return assembleOfficialReportParts({
@@ -2142,8 +2467,17 @@ export const buildOfficialVariationReportParts = (
 // =====================================================================
 
 const escapeCsvCell = (val: unknown): string => {
-  const s = String(val ?? '');
-  if (s.includes(',') || s.includes('"') || s.includes('\n')) {
+  let s = String(val ?? '');
+  const trimmedStart = s.replace(/^\uFEFF/, '');
+  const isSignedNumeric = /^[+-]\d+(?:[.,]\d+)?%?$/.test(trimmedStart.trim());
+  if (
+    !isSignedNumeric &&
+    trimmedStart.length > 0 &&
+    /^[=@\t\r+-]/.test(trimmedStart)
+  ) {
+    s = `'${s}`;
+  }
+  if (s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r')) {
     return `"${s.replace(/"/g, '""')}"`;
   }
   return s;
@@ -2177,7 +2511,8 @@ export const exportVariationReportCsv = (
         'کل اقلام',
         ws.isCBS ? 'جمع اضافات' : 'اضافه‌کار با ضرایب',
         ws.isCBS ? 'جمع کاهش‌ها' : 'کسرکار با ضرایب',
-        ws.isCBS ? 'ردیف‌های جدید' : 'اقلام ستاره‌دار/فاکتوری',
+        ws.isCBS ? 'ردیف‌های جدید' : 'اقلام ستاره‌دار/فاکتوری (بند ج)',
+        ...(ws.isCBS ? [] : ['سهم بند ج (%)']),
         ws.isCBS ? 'خالص تغییرات' : 'خالص تغییرات با ضرایب',
         'درصد از پیمان',
         'خالص پیمانکار',
@@ -2199,11 +2534,59 @@ export const exportVariationReportCsv = (
           Math.round(bd.totalAdditionsWithCoeff),
           Math.round(bd.totalReductionsWithCoeff),
           Math.round(bd.starredNewWithCoeff),
+          ...(ws.isCBS ? [] : [bd.starredPctOfContract.toFixed(2)]),
           Math.round(bd.netDiffWithCoeff),
           bd.netPctOfContract.toFixed(2),
           Math.round(bd.contractorNetDiff),
           Math.round(bd.consultantNetDiff),
           bd.workflowLabel,
+        ]
+          .map(escapeCsvCell)
+          .join(','),
+      );
+    });
+  } else if (config.kind === 'CLAUSE_C_NEW_PRICES') {
+    fileName = `VO_ClauseC_NewPrices_${config.clauseCScope === 'SINGLE_VO' ? voNum : 'All'}_${safeProj}.csv`;
+    lines.push(
+      [
+        'ردیف',
+        'شماره دستورکار',
+        'تاریخ دستورکار',
+        'دفترچه فهرست بها',
+        'شماره ردیف',
+        'نوع قلم',
+        'شرح ردیف قیمت جدید',
+        'واحد',
+        'مقدار',
+        'بهای واحد',
+        'ضریب',
+        'مبلغ کل با ضریب',
+        'درصد از مبلغ اولیه پیمان',
+        'شماره صورتجلسه آنالیز بها',
+        'وضعیت دستورکار',
+      ]
+        .map(escapeCsvCell)
+        .join(','),
+    );
+    ws.clauseCRows.forEach((it, idx) => {
+      const contrib = it.diffWithCoeff > 0 ? it.diffWithCoeff : it.effWithCoeff;
+      lines.push(
+        [
+          idx + 1,
+          it.variationNumber,
+          it.variationDate,
+          it.priceListTitle,
+          it.code,
+          it.typeLabel,
+          it.description,
+          it.unit,
+          it.effQty,
+          Math.round(it.unitPrice),
+          it.mult.toFixed(4),
+          Math.round(contrib),
+          it.pctOfInitialContract.toFixed(2),
+          it.priceAnalysisRef || 'ثبت نشده',
+          it.variationStatusLabel,
         ]
           .map(escapeCsvCell)
           .join(','),
@@ -2224,7 +2607,7 @@ export const exportVariationReportCsv = (
         'مقدار مشاور',
         'مقدار کارفرما',
         'بهای واحد',
-        ...(ws.isCBS ? [] : ['ضریب']),
+        ...(ws.isCBS ? [] : ['ضریب', 'شماره صورتجلسه آنالیز بها']),
         'مبلغ پیمان',
         'مبلغ پیمانکار',
         'مبلغ مشاور',
@@ -2248,7 +2631,7 @@ export const exportVariationReportCsv = (
           it.consQty,
           it.empQty,
           Math.round(it.unitPrice),
-          ...(ws.isCBS ? [] : [it.mult.toFixed(4)]),
+          ...(ws.isCBS ? [] : [it.mult.toFixed(4), it.priceAnalysisRef || '']),
           Math.round(it.origWithCoeff),
           Math.round(it.contWithCoeff),
           Math.round(it.consWithCoeff),
@@ -2321,7 +2704,7 @@ export const exportVariationReportCsv = (
         'تفاوت مقدار',
         ...(ws.isCBS ? ['وزن اولیه (%)', 'وزن جدید (%)'] : []),
         'بهای واحد',
-        ...(ws.isCBS ? [] : ['ضریب']),
+        ...(ws.isCBS ? [] : ['ضریب', 'شماره صورتجلسه آنالیز بها']),
         ws.isCBS ? 'مبلغ اولیه پیمان' : 'مبلغ پیمان با ضرایب',
         ws.isCBS ? 'مبلغ جدید پیمان' : 'مبلغ جدید با ضرایب',
         ws.isCBS ? 'مبلغ تغییر' : 'مبلغ تغییر با ضرایب',
@@ -2344,7 +2727,7 @@ export const exportVariationReportCsv = (
           it.diffQty,
           ...(ws.isCBS ? [it.origWeightPct, it.effWeightPct] : []),
           Math.round(it.unitPrice),
-          ...(ws.isCBS ? [] : [it.mult.toFixed(4)]),
+          ...(ws.isCBS ? [] : [it.mult.toFixed(4), it.priceAnalysisRef || '']),
           Math.round(it.origWithCoeff),
           Math.round(it.effWithCoeff),
           Math.round(it.diffWithCoeff),

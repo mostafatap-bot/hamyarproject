@@ -418,14 +418,14 @@ export class HseService {
       if (idx < 0) return;
 
       const cur = list[idx];
-      // Do not downgrade SWO from HSE; propagate extension/closure notes gently
+      // Propagate suspension, resume (VALID/EXTENDED -> ACTIVE), and closure states
       const syncedValidity =
-        cur.validityStatus === 'SUSPENDED_SWO' || cur.validityStatus === 'SUSPENDED'
-          ? cur.validityStatus
-          : ep.validityStatus === 'CLOSED'
-            ? 'CLOSED'
-            : ep.validityStatus === 'SUSPENDED'
-              ? 'SUSPENDED_SWO'
+        ep.validityStatus === 'CLOSED'
+          ? 'CLOSED'
+          : ep.validityStatus === 'SUSPENDED'
+            ? 'SUSPENDED_SWO'
+            : ep.validityStatus === 'VALID' || ep.validityStatus === 'EXTENDED'
+              ? 'ACTIVE'
               : cur.validityStatus;
 
       list[idx] = {

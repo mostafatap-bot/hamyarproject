@@ -1,13 +1,22 @@
 import {
+  EstimateItem,
   ItemType,
   MetreRow,
   Project,
   ProjectMinute,
   Statement,
+  VariationOrder,
   WorkPermit,
   WorkflowStatus,
 } from '../types';
 import { WorkflowService } from './workflowService';
+import {
+  findMatchingBasePriceListItem,
+  findMatchingEstimateForMetre,
+  isBlockUnapprovedNewPricesInStatementsEnabled,
+  isMetreRowUnapprovedNewPrice,
+  isUnbudgetedBasePriceListAllowed,
+} from './minutesMetreService';
 import {
   OfficialEstimateReportParts,
   OfficialPrintOrientation,
@@ -27,8 +36,13 @@ import {
 
 export type MinutePrintMode = 'FULL' | 'SUMMARY';
 export type MinutesSummaryScope = 'ALL_PROJECT' | 'ACTIVE_FILTERS';
-export type MinutesWorkflowFilter = 'ALL' | 'APPROVED_ONLY' | 'IN_REVIEW_AND_APPROVED';
+export type MinutesWorkflowFilter =
+  | 'ALL_VALID'
+  | 'APPROVED_ONLY'
+  | 'IN_REVIEW_AND_APPROVED'
+  | 'ALL';
 export type MinutesBillingFilter = 'ALL' | 'BILLED' | 'UNBILLED';
+export type CumulativeMetreViewMode = 'AGGREGATED_ITEMS' | 'DETAILED_ROWS';
 
 export interface SingleMinuteReportConfig {
   mode: MinutePrintMode;
@@ -83,6 +97,7 @@ export interface MinuteMetreReportRow {
   formattedContractorValue?: string;
   formattedConsultantValue?: string;
   formattedEmployerValue?: string;
+  isHeldForNewPrice?: boolean;
 }
 
 export interface MinuteChapterGroup {
@@ -132,6 +147,11 @@ export interface SingleMinuteComputedData {
   deductionRowCount: number;
   totalRaw: number;
   totalWithCoeff: number;
+  payableRaw: number;
+  payableWithCoeff: number;
+  heldNewPriceCount: number;
+  heldNewPriceRaw: number;
+  heldNewPriceWithCoeff: number;
   totalContractorWithCoeff: number;
   totalAuditDiff: number;
   hasAudit: boolean;
@@ -176,6 +196,8 @@ export interface MinutesSummaryComputedData {
   isCbs: boolean;
   rows: MinutesSummaryRow[];
   totalCount: number;
+  validCount: number;
+  excludedRejectedCount: number;
   totalMetreRows: number;
   totalRaw: number;
   totalWithCoeff: number;
@@ -195,6 +217,8 @@ export interface MinutesSummaryComputedData {
     REJECTED: { count: number; raw: number; coeff: number };
   };
   chapterBreakdown: {
+    priceListId: string;
+    priceListTitle: string;
     chapterCode: string;
     chapterTitle: string;
     minuteCount: number;
@@ -220,6 +244,7 @@ export const MINUTE_CATEGORY_LABELS: Record<string, string> = {
   SITE_MATERIAL: 'صورت‌جلسه مصالح پای‌کار',
   DEMOLITION: 'صورت‌جلسه تخریب و اصلاح',
   EXTRA_ORDER: 'دستورکار و عملیات مازاد',
+  RECTIFICATION: 'صورت‌جلسه اصلاحی / برگشت مقدار (+/-)',
   PROGRESS_CBS: 'گواهی پیشرفت فیزیکی بسته‌های کاری (CBS)',
   MILESTONE_DELIVERY: 'تحقق مرحله پرداخت / تحویل مایلستون',
   COST_PLUS_EXPENSE: 'تأیید هزینه‌های اجرایی و فاکتورها (مدیریت پیمان)',
@@ -237,6 +262,7 @@ export type MultiplierResolver = (
   itemCode: string,
   itemType?: ItemType,
   independentCoef?: number,
+  options?: { priceListId?: string; isUnbudgetedBasePriceListItem?: boolean },
 ) => {
   total: number;
   base?: number;
@@ -254,9 +280,7 @@ export const isMinuteApprovedFinal = (m: ProjectMinute): boolean => {
   const st = WorkflowService.getStatus(m as any);
   return (
     st === WorkflowStatus.APPROVED_FINAL ||
-    st === WorkflowStatus.APPROVED_BY_EMPLOYER ||
-    st === WorkflowStatus.APPROVED_BY_CONSULTANT ||
-    st === WorkflowStatus.APPROVED_INTERNAL
+    st === WorkflowStatus.APPROVED_BY_EMPLOYER
   );
 };
 
@@ -274,6 +298,8 @@ export interface ComputeSingleMinuteParams {
   minute: ProjectMinute;
   metres: MetreRow[];
   statements: Statement[];
+  estimates?: EstimateItem[];
+  variations?: VariationOrder[];
   workPermits: WorkPermit[];
   project: Project | undefined;
   selectedProjectId: string;
@@ -289,6 +315,8 @@ export const computeSingleMinuteReportData = ({
   minute,
   metres,
   statements,
+  estimates = [],
+  variations = [],
   workPermits,
   project,
   selectedProjectId,
@@ -321,9 +349,18 @@ export const computeSingleMinuteReportData = ({
 
   let totalRaw = 0;
   let totalWithCoeff = 0;
+  let payableRaw = 0;
+  let payableWithCoeff = 0;
+  let heldNewPriceCount = 0;
+  let heldNewPriceRaw = 0;
+  let heldNewPriceWithCoeff = 0;
   let totalContractorWithCoeff = 0;
   let deductionRowCount = 0;
   let hasAudit = false;
+
+  const shouldHoldUnapproved =
+    !isCbs && isBlockUnapprovedNewPricesInStatementsEnabled(project);
+  const allowUnbudgetedBase = !isCbs && isUnbudgetedBasePriceListAllowed(project);
 
   const byTypeCounts = {
     NORMAL: { count: 0, raw: 0, coeff: 0 },
@@ -350,7 +387,7 @@ export const computeSingleMinuteReportData = ({
   sortedMetres.forEach((m) => {
     const code = String(m.itemCode || '---').trim();
     const hInfo = cbsResolver
-      ? cbsResolver.resolveItem(code, m.description, m.wbsTitle)
+      ? cbsResolver.resolveItem(code, m.description, m.wbsTitle, (m as any).cbsNodeId)
       : undefined;
     const isPercentBasis =
       isCbs && cbsResolver ? cbsResolver.isRowPercentBasis(m, hInfo) : false;
@@ -375,8 +412,16 @@ export const computeSingleMinuteReportData = ({
       findPriceListItem,
     );
 
-    const multObj = getMultipliers(code, resolvedType, m.independentCoefficient);
-    const effectiveMultiplier = isCbs ? 1 : multObj.total;
+    const isUnbudgetedBase =
+      allowUnbudgetedBase &&
+      resolvedType === 'NORMAL' &&
+      !findMatchingEstimateForMetre(estimates, selectedProjectId, code, m.priceListId) &&
+      Boolean(findMatchingBasePriceListItem(project, code, m.priceListId));
+
+    const multObj = getMultipliers(code, resolvedType, m.independentCoefficient, {
+      isUnbudgetedBasePriceListItem: isUnbudgetedBase,
+    });
+    const effectiveMultiplier = multObj.total;
     const unitPrice = Number(getRowEffectivePrice(m)) || 0;
     const finalQty = Number(m.partialTotal) || 0;
     const contractorQty =
@@ -397,6 +442,26 @@ export const computeSingleMinuteReportData = ({
     const coeffAmount = rawAmount * effectiveMultiplier;
     const contractorCoeffAmount = contractorQty * unitPrice * effectiveMultiplier;
     const auditDiffAmount = coeffAmount - contractorCoeffAmount;
+
+    const isHeldForNewPrice =
+      shouldHoldUnapproved &&
+      isMetreRowUnapprovedNewPrice({
+        row: m,
+        estimates,
+        variations,
+        project,
+        projectId: selectedProjectId,
+      });
+
+    if (isHeldForNewPrice) {
+      heldNewPriceCount += 1;
+      heldNewPriceRaw += rawAmount;
+      heldNewPriceWithCoeff += coeffAmount;
+    } else {
+      payableRaw += rawAmount;
+      payableWithCoeff += coeffAmount;
+    }
+
     const chapterCode =
       isCbs && hInfo ? hInfo.headingCode : extractChapterFromRowCode(code) || '00';
     const chapterTitleResolved =
@@ -465,6 +530,7 @@ export const computeSingleMinuteReportData = ({
         m.consultantTotal !== undefined ? fmtVal(consultantQty) : '---',
       formattedEmployerValue:
         m.employerTotal !== undefined ? fmtVal(employerQty) : '---',
+      isHeldForNewPrice,
     };
     rows.push(reportRow);
 
@@ -534,7 +600,7 @@ export const computeSingleMinuteReportData = ({
   });
 
   const avgMultiplier =
-    Math.abs(totalRaw) > 0 ? totalWithCoeff / totalRaw : isCbs ? 1 : 1;
+    Math.abs(totalRaw) > 0 ? totalWithCoeff / totalRaw : 1;
   const totalAuditDiff = totalWithCoeff - totalContractorWithCoeff;
 
   const linkedStatements = statements.filter(
@@ -595,6 +661,11 @@ export const computeSingleMinuteReportData = ({
     deductionRowCount,
     totalRaw,
     totalWithCoeff,
+    payableRaw,
+    payableWithCoeff,
+    heldNewPriceCount,
+    heldNewPriceRaw,
+    heldNewPriceWithCoeff,
     totalContractorWithCoeff,
     totalAuditDiff,
     hasAudit,
@@ -625,6 +696,26 @@ export const computeSingleMinuteReportData = ({
     },
     signatories,
   };
+};
+
+const buildCostPlusTermsNoteHtml = (project: Project | undefined): string => {
+  if (!project || project.contractType !== 'COST_PLUS') return '';
+  const feePct = Number(
+    project.costPlusTerms?.baseManagementFeePercent ?? (project as any)?.managementFeePercent ?? 0,
+  );
+  const feeModelMap: Record<string, string> = {
+    FLAT_PERCENT: 'درصد ثابت از هزینه‌های قابل قبول',
+    TIERED_BY_CATEGORY: 'درصد پلکانی به تفکیک سرفصل هزینه',
+    FIXED_FEE_PLUS_PERCENT: 'حق‌الزحمه ثابت بعلاوه درصد مدیریت',
+  };
+  const modelLabel =
+    feeModelMap[String(project.costPlusTerms?.feeModel || '')] ||
+    'پیمان امانی / مدیریت پیمان (Cost-Plus)';
+  const feeText =
+    feePct > 0
+      ? ` | ضریب حق‌الزحمه مدیریت پیمان: <strong>${formatFaNumber(feePct, 2)}٪</strong>`
+      : '';
+  return `<div style="margin-top: 5px; font-size: 7.4pt; color: #0f766e; background: #f0fdfa; border: 1px solid #99f6e4; border-radius: 4px; padding: 4px 8px;"><strong>الزامات قرارداد امانی (Cost-Plus):</strong> مدل محاسبه: ${escapeHtml(modelLabel)}${feeText} — ارقام بر اساس هزینه‌های مستند و قابل بازپرداخت تنظیم شده است.</div>`;
 };
 
 export const buildOfficialSingleMinuteReportParts = (
@@ -660,8 +751,31 @@ export const buildOfficialSingleMinuteReportParts = (
   let sectionNum = 1;
 
   // 1. Minute Engineering & Site Identity Block + Resolution
+  const supersededBannerHtml = minute.isSuperseded
+    ? `
+      <div style="margin:0 0 8px 0; padding:8px 12px; border:1.5px solid #dc2626; background:#fef2f2; color:#991b1b; font-size:10.5px; font-weight:700; border-radius:4px;">
+        ⚠ این صورت‌جلسه ابطال و جایگزین شده است (Superseded)${minute.supersededByMinuteNumber ? ` — جایگزین: صورت‌جلسه شماره ${escapeHtml(minute.supersededByMinuteNumber)}` : ''}${minute.supersededReason ? ` | علت ابطال: ${escapeHtml(minute.supersededReason)}` : ''}
+      </div>
+    `
+    : '';
+  const rectificationRowHtml =
+    minute.isRectification || minute.rectifiesMinuteNumber || minute.originalWorkPeriod
+      ? `
+        <tr>
+          <td class="spec-lbl">ارجاع اصلاحی / دوره واقعی</td>
+          <td class="spec-val" colspan="3">
+            <strong>صورت‌جلسه اصلاحی / برگشت مقدار (+/-)</strong>
+            ${minute.rectifiesMinuteNumber ? ` | مرجع: صورت‌جلسه شماره <strong>${escapeHtml(minute.rectifiesMinuteNumber)}</strong>` : ''}
+            ${minute.originalWorkPeriod ? ` | دوره/فصل واقعی وقوع عملیات (تعدیل): <strong>${escapeHtml(minute.originalWorkPeriod)}</strong>` : ''}
+            ${minute.rectificationReason ? ` | علت اصلاح: ${escapeHtml(minute.rectificationReason)}` : ''}
+          </td>
+        </tr>
+      `
+      : '';
+
   const identityHtml = `
     <section class="keep-together block-gap">
+      ${supersededBannerHtml}
       <div class="section-bar">${formatFaNumber(sectionNum++)}. شناسنامه مهندسی، کارگاهی و وضعیت صورت‌جلسه</div>
       <table class="project-spec-table" style="margin-bottom: 0; border-top: none;">
         <tr>
@@ -686,6 +800,7 @@ export const buildOfficialSingleMinuteReportParts = (
               : 'آماده منظور شدن در صورت‌وضعیت'
           }</td>
         </tr>
+        ${rectificationRowHtml}
         <tr>
           <td class="spec-lbl">مرجع نقشه و کروکی</td>
           <td class="spec-val">${
@@ -857,6 +972,7 @@ export const buildOfficialSingleMinuteReportParts = (
           `
           : ''
       }
+      ${buildCostPlusTermsNoteHtml(project)}
     </section>
   `
     : `
@@ -1190,6 +1306,9 @@ export const buildOfficialSingleMinuteReportParts = (
                                       `ضریب مستقل: ${formatFaNumber(r.row.independentCoefficient, 4)}`,
                                     );
                                   }
+                                  if (r.isHeldForNewPrice) {
+                                    subNotes.push('معلق تا تصویب قیمت جدید / تغییر مقادیر');
+                                  }
 
                                   const rowClass = r.isDeduction
                                     ? 'deduction-row'
@@ -1289,10 +1408,27 @@ export const buildOfficialSingleMinuteReportParts = (
     `
     : '';
 
+  const heldSummaryHtml =
+    !isCbs && data.heldNewPriceCount > 0
+      ? `
+      <section class="keep-together block-gap" style="border:1px solid #fecdd3; background:#fff1f2; border-radius:6px; padding:7px 11px; font-size:7.8pt; color:#9f1239;">
+        <strong>تفکیک قراردادی پرداخت (معلق قیمت جدید):</strong>
+        مبلغ قابل پرداخت فعلی در صورت‌وضعیت:
+        <strong class="num-inline">${formatFaCurrency(data.payableWithCoeff)}</strong> ${escapeHtml(currency)}
+        (خام: <span class="num-inline">${formatFaCurrency(data.payableRaw)}</span>)
+        &nbsp;|&nbsp;
+        معلق تا تصویب قیمت جدید (${formatFaNumber(data.heldNewPriceCount)} ردیف):
+        <strong class="num-inline">${formatFaCurrency(data.heldNewPriceWithCoeff)}</strong> ${escapeHtml(currency)}
+        (خام: <span class="num-inline">${formatFaCurrency(data.heldNewPriceRaw)}</span>)
+      </section>
+    `
+      : '';
+
   const innerSectionsHtml = `
     ${identityHtml}
     ${coeffHtml}
     ${financialHtml}
+    ${heldSummaryHtml}
     ${detailsHtml}
   `;
 
@@ -1312,6 +1448,7 @@ export interface ComputeMinutesSummaryParams {
   minutes: ProjectMinute[];
   metres: MetreRow[];
   statements: Statement[];
+  estimates?: EstimateItem[];
   project: Project | undefined;
   selectedProjectId: string;
   config: MinutesSummaryReportConfig;
@@ -1322,16 +1459,35 @@ export interface ComputeMinutesSummaryParams {
   extractChapterFromRowCode: (itemCode?: string) => string;
   activeFilters?: {
     minStatusFilter?: string;
+    minWorkflowFilter?: string;
+    minCategoryFilter?: string;
+    minDisciplineFilter?: string;
     minChapterFilter?: string;
     minLocationFilter?: string;
     searchTerm?: string;
   };
 }
 
+const resolveMetrePriceListId = (
+  m: MetreRow,
+  estimatePriceListByCode: Map<string, string>,
+  fallbackPlId: string,
+): string => {
+  if (m.priceListId && String(m.priceListId).trim() !== '') {
+    return String(m.priceListId);
+  }
+  const normCode = String(m.itemCode || '').trim();
+  if (normCode && estimatePriceListByCode.has(normCode)) {
+    return estimatePriceListByCode.get(normCode)!;
+  }
+  return fallbackPlId;
+};
+
 export const computeMinutesSummaryReportData = ({
   minutes,
   metres,
   statements,
+  estimates = [],
   project,
   selectedProjectId,
   config,
@@ -1358,17 +1514,38 @@ export const computeMinutesSummaryReportData = ({
     });
   });
 
+  const defaultPlId =
+    project?.priceLists && project.priceLists.length > 0
+      ? project.priceLists[0].id
+      : 'default';
+
+  const estimatePriceListByCode = new Map<string, string>();
+  estimates.forEach((est) => {
+    if (
+      est.projectId === selectedProjectId &&
+      !(est as any).isArchived &&
+      est.code &&
+      est.priceListId
+    ) {
+      const norm = String(est.code).trim();
+      if (!estimatePriceListByCode.has(norm)) {
+        estimatePriceListByCode.set(norm, String(est.priceListId));
+      }
+    }
+  });
+
   const filteredMinutes = minutes.filter((minRow) => {
     if (minRow.projectId !== selectedProjectId) return false;
     if ((minRow as any).isArchived) return false;
     if (!checkItemVisibility(minRow, 'minute')) return false;
 
     const bucket = getMinuteWorkflowBucket(minRow);
-    if (config.workflowFilter === 'APPROVED_ONLY' && bucket !== 'APPROVED') return false;
+    const isSuperseded = Boolean((minRow as any).isSuperseded);
+    if (config.workflowFilter === 'ALL_VALID' && (bucket === 'REJECTED' || isSuperseded)) return false;
+    if (config.workflowFilter === 'APPROVED_ONLY' && (bucket !== 'APPROVED' || isSuperseded)) return false;
     if (
       config.workflowFilter === 'IN_REVIEW_AND_APPROVED' &&
-      bucket !== 'APPROVED' &&
-      bucket !== 'IN_REVIEW'
+      (isSuperseded || (bucket !== 'APPROVED' && bucket !== 'IN_REVIEW'))
     ) {
       return false;
     }
@@ -1399,12 +1576,47 @@ export const computeMinutesSummaryReportData = ({
         return false;
       }
 
+      if (
+        activeFilters.minWorkflowFilter &&
+        activeFilters.minWorkflowFilter !== 'ALL' &&
+        bucket !== activeFilters.minWorkflowFilter
+      ) {
+        return false;
+      }
+
+      if (
+        activeFilters.minCategoryFilter &&
+        activeFilters.minCategoryFilter !== 'ALL'
+      ) {
+        const cat = minRow.minuteCategory || 'WORK_VOLUME';
+        if (cat !== activeFilters.minCategoryFilter) return false;
+      }
+
+      if (
+        activeFilters.minDisciplineFilter &&
+        activeFilters.minDisciplineFilter !== 'ALL'
+      ) {
+        const hasDiscipline = minMetres.some((m) => {
+          const effPl = resolveMetrePriceListId(m, estimatePriceListByCode, defaultPlId);
+          return effPl === activeFilters.minDisciplineFilter;
+        });
+        if (!hasDiscipline) return false;
+      }
+
       if (activeFilters.minChapterFilter && activeFilters.minChapterFilter !== 'ALL') {
-        const hasCh = minMetres.some(
-          (m) =>
+        const hasCh = minMetres.some((m) => {
+          if (
+            activeFilters.minDisciplineFilter &&
+            activeFilters.minDisciplineFilter !== 'ALL'
+          ) {
+            const effPl = resolveMetrePriceListId(m, estimatePriceListByCode, defaultPlId);
+            if (effPl !== activeFilters.minDisciplineFilter) return false;
+          }
+          return (
             (extractChapterFromRowCode(m.itemCode) || '00') ===
-            activeFilters.minChapterFilter,
-        );
+            activeFilters.minChapterFilter
+          );
+        });
         if (!hasCh) return false;
       }
 
@@ -1415,7 +1627,28 @@ export const computeMinutesSummaryReportData = ({
 
       if (activeFilters.searchTerm && activeFilters.searchTerm.trim() !== '') {
         const term = activeFilters.searchTerm.trim().toLowerCase();
-        if (!JSON.stringify(minRow).toLowerCase().includes(term)) return false;
+        const catLabel = (
+          MINUTE_CATEGORY_LABELS[minRow.minuteCategory || 'WORK_VOLUME'] || ''
+        ).toLowerCase();
+        const discLabel = (
+          MINUTE_DISCIPLINE_LABELS[minRow.discipline || 'ALL'] ||
+          minRow.disciplineTitle ||
+          ''
+        ).toLowerCase();
+        const matchesHeader =
+          String(minRow.number || '').toLowerCase().includes(term) ||
+          String(minRow.description || '').toLowerCase().includes(term) ||
+          String(minRow.location || '').toLowerCase().includes(term) ||
+          String(minRow.date || '').toLowerCase().includes(term) ||
+          catLabel.includes(term) ||
+          discLabel.includes(term);
+        const matchesBoq = minMetres.some(
+          (m) =>
+            String(m.itemCode || '').toLowerCase().includes(term) ||
+            String(m.description || '').toLowerCase().includes(term) ||
+            String(m.locationNote || '').toLowerCase().includes(term),
+        );
+        if (!matchesHeader && !matchesBoq) return false;
       }
     }
 
@@ -1428,6 +1661,24 @@ export const computeMinutesSummaryReportData = ({
     }),
   );
 
+  // Detect whether contract has multiple price lists so chapter breakdown avoids cross-discipline collision
+  const encounteredPlIds = new Set<string>();
+  sortedMinutes.forEach((minRow) => {
+    metres.forEach((m) => {
+      if (
+        m.minuteId === minRow.id &&
+        m.projectId === selectedProjectId &&
+        !(m as any).isArchived
+      ) {
+        encounteredPlIds.add(
+          resolveMetrePriceListId(m, estimatePriceListByCode, defaultPlId),
+        );
+      }
+    });
+  });
+  const hasMultiplePriceLists =
+    !isCbs && ((project?.priceLists?.length || 0) > 1 || encounteredPlIds.size > 1);
+
   let totalRaw = 0;
   let totalWithCoeff = 0;
   let totalContractorWithCoeff = 0;
@@ -1438,6 +1689,8 @@ export const computeMinutesSummaryReportData = ({
   let unbilledCount = 0;
   let unbilledCoeff = 0;
   let emptyMetreCount = 0;
+  let validCount = 0;
+  let excludedRejectedCount = 0;
 
   const byWorkflow = {
     APPROVED: { count: 0, raw: 0, coeff: 0 },
@@ -1449,6 +1702,8 @@ export const computeMinutesSummaryReportData = ({
   const chapterMap = new Map<
     string,
     {
+      priceListId: string;
+      priceListTitle: string;
       chapterCode: string;
       chapterTitle: string;
       minuteCount: number;
@@ -1472,6 +1727,11 @@ export const computeMinutesSummaryReportData = ({
   const rows: MinutesSummaryRow[] = [];
 
   sortedMinutes.forEach((minRow) => {
+    const wfBucket = getMinuteWorkflowBucket(minRow);
+    const isRejected = wfBucket === 'REJECTED';
+    const isSuperseded = Boolean((minRow as any).isSuperseded);
+    const isExcludedFromTotals = isRejected || isSuperseded;
+
     const minMetres = metres.filter(
       (m) =>
         m.minuteId === minRow.id &&
@@ -1485,13 +1745,22 @@ export const computeMinutesSummaryReportData = ({
     let minCoeff = 0;
     let minContractorCoeff = 0;
     let minHasAudit = false;
-    const minChaptersSet = new Set<string>();
+    const minChapterKeysSet = new Set<string>();
+    const minChapterLabelsSet = new Set<string>();
 
     minMetres.forEach((m) => {
       const up = Number(getRowEffectivePrice(m)) || 0;
-      const mult = isCbs
-        ? 1
-        : getMultipliers(m.itemCode, m.itemType, m.independentCoefficient).total;
+      const mType = String(m.itemType || 'NORMAL').toUpperCase();
+      const isUnbudgetedBase =
+        !isCbs &&
+        mType !== 'STARRED' &&
+        mType !== 'INVOICE' &&
+        isUnbudgetedBasePriceListAllowed(project) &&
+        !findMatchingEstimateForMetre(estimates, selectedProjectId, m.itemCode, m.priceListId) &&
+        Boolean(findMatchingBasePriceListItem(project, m.itemCode, m.priceListId));
+      const mult = getMultipliers(m.itemCode, m.itemType, m.independentCoefficient, {
+        isUnbudgetedBasePriceListItem: isUnbudgetedBase,
+      }).total;
       const qty = Number(m.partialTotal) || 0;
       const cQty = m.contractorTotal !== undefined ? Number(m.contractorTotal) : qty;
       if (m.consultantTotal !== undefined || m.employerTotal !== undefined) {
@@ -1507,65 +1776,99 @@ export const computeMinutesSummaryReportData = ({
 
       const hInfo =
         isCbs && cbsResolver
-          ? cbsResolver.resolveItem(m.itemCode, m.description, m.wbsTitle)
+          ? cbsResolver.resolveItem(m.itemCode, m.description, m.wbsTitle, (m as any).cbsNodeId)
           : undefined;
+      const effPlId =
+        isCbs && hInfo
+          ? hInfo.rootId
+          : resolveMetrePriceListId(m, estimatePriceListByCode, defaultPlId);
+      const effPlTitle =
+        isCbs && hInfo
+          ? hInfo.rootTitle
+          : getPriceListDisplayTitle(project, effPlId);
+
       const ch =
-        isCbs && hInfo ? hInfo.headingCode : extractChapterFromRowCode(m.itemCode) || '00';
+        isCbs && hInfo
+          ? hInfo.headingCode
+          : extractChapterFromRowCode(m.itemCode) || '00';
+      const compositeKey = isCbs ? ch : `${effPlId}::${ch}`;
+      const baseChLabel =
+        ch === '00' ? 'اقلام عمومی / بدون فصل' : `فصل ${ch}`;
       const chTitle =
         isCbs && hInfo
           ? hInfo.headingTitle.includes(hInfo.headingCode)
             ? hInfo.headingTitle
             : `${hInfo.headingCode} — ${hInfo.headingTitle}`
-          : ch === '00'
-            ? 'اقلام عمومی / بدون فصل'
-            : `فصل ${ch}`;
-      minChaptersSet.add(ch);
-      const chEntry = chapterMap.get(ch) || {
-        chapterCode: ch,
-        chapterTitle: chTitle,
+          : hasMultiplePriceLists
+            ? `${effPlTitle} — ${baseChLabel}`
+            : baseChLabel;
+
+      minChapterKeysSet.add(compositeKey);
+      minChapterLabelsSet.add(isCbs ? ch : `ف${ch}`);
+
+      // Exclude rejected or superseded minutes from financial chapter breakdown so valid totals stay pure
+      if (!isExcludedFromTotals) {
+        const chEntry = chapterMap.get(compositeKey) || {
+          priceListId: effPlId,
+          priceListTitle: effPlTitle,
+          chapterCode: ch,
+          chapterTitle: chTitle,
+          minuteCount: 0,
+          rowCount: 0,
+          rawTotal: 0,
+          coeffTotal: 0,
+        };
+        chEntry.rowCount += 1;
+        chEntry.rawTotal += lineRaw;
+        chEntry.coeffTotal += lineCoeff;
+        chapterMap.set(compositeKey, chEntry);
+      }
+    });
+
+    if (!isExcludedFromTotals) {
+      minChapterKeysSet.forEach((ck) => {
+        const chEntry = chapterMap.get(ck);
+        if (chEntry) chEntry.minuteCount += 1;
+      });
+
+      const locKey = String(minRow.location || '').trim() || 'ثبت‌نشده';
+      const locEntry = locationMap.get(locKey) || {
+        location: locKey,
         minuteCount: 0,
         rowCount: 0,
         rawTotal: 0,
         coeffTotal: 0,
       };
-      chEntry.rowCount += 1;
-      chEntry.rawTotal += lineRaw;
-      chEntry.coeffTotal += lineCoeff;
-      chapterMap.set(ch, chEntry);
-    });
+      locEntry.minuteCount += 1;
+      locEntry.rowCount += minMetres.length;
+      locEntry.rawTotal += minRaw;
+      locEntry.coeffTotal += minCoeff;
+      locationMap.set(locKey, locEntry);
+    }
 
-    minChaptersSet.forEach((ch) => {
-      const chEntry = chapterMap.get(ch);
-      if (chEntry) chEntry.minuteCount += 1;
-    });
+    if (!isSuperseded) {
+      byWorkflow[wfBucket].count += 1;
+      byWorkflow[wfBucket].raw += minRaw;
+      byWorkflow[wfBucket].coeff += minCoeff;
+    }
 
-    const locKey = String(minRow.location || '').trim() || 'ثبت‌نشده';
-    const locEntry = locationMap.get(locKey) || {
-      location: locKey,
-      minuteCount: 0,
-      rowCount: 0,
-      rawTotal: 0,
-      coeffTotal: 0,
-    };
-    locEntry.minuteCount += 1;
-    locEntry.rowCount += minMetres.length;
-    locEntry.rawTotal += minRaw;
-    locEntry.coeffTotal += minCoeff;
-    locationMap.set(locKey, locEntry);
-
-    const wfBucket = getMinuteWorkflowBucket(minRow);
-    byWorkflow[wfBucket].count += 1;
-    byWorkflow[wfBucket].raw += minRaw;
-    byWorkflow[wfBucket].coeff += minCoeff;
-
-    totalRaw += minRaw;
-    totalWithCoeff += minCoeff;
-    totalContractorWithCoeff += minContractorCoeff;
-    totalMetreRows += minMetres.length;
-    if (minHasAudit) auditedCount += 1;
+    if (isExcludedFromTotals) {
+      excludedRejectedCount += 1;
+    } else {
+      validCount += 1;
+      totalRaw += minRaw;
+      totalWithCoeff += minCoeff;
+      totalContractorWithCoeff += minContractorCoeff;
+      totalMetreRows += minMetres.length;
+      if (minHasAudit) auditedCount += 1;
+    }
 
     let billingStatusLabel = isCbs ? 'فاقد ردیف کارکرد' : 'فاقد ریزمتره';
-    if (minMetres.length === 0) {
+    if (isSuperseded) {
+      billingStatusLabel = 'ابطال و جایگزین‌شده (خارج از جمع)';
+    } else if (isRejected) {
+      billingStatusLabel = 'عودت‌داده‌شده (خارج از جمع)';
+    } else if (minMetres.length === 0) {
       emptyMetreCount += 1;
     } else if (linkedStatementNumbers.length > 0) {
       billedCount += 1;
@@ -1594,10 +1897,9 @@ export const computeMinutesSummaryReportData = ({
       billingStatusLabel,
       linkedStatementNumbers,
       chaptersText:
-        minChaptersSet.size > 0
-          ? Array.from(minChaptersSet)
+        minChapterLabelsSet.size > 0
+          ? Array.from(minChapterLabelsSet)
               .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
-              .map((c) => (isCbs ? c : `ف${c}`))
               .join('، ')
           : '---',
       rowCount: minMetres.length,
@@ -1613,7 +1915,11 @@ export const computeMinutesSummaryReportData = ({
   const denomForShare = Math.abs(totalWithCoeff) > 0 ? Math.abs(totalWithCoeff) : 1;
 
   const chapterBreakdown = Array.from(chapterMap.values())
-    .sort((a, b) => a.chapterCode.localeCompare(b.chapterCode, undefined, { numeric: true }))
+    .sort((a, b) => {
+      const plCmp = a.priceListTitle.localeCompare(b.priceListTitle, 'fa');
+      if (plCmp !== 0) return plCmp;
+      return a.chapterCode.localeCompare(b.chapterCode, undefined, { numeric: true });
+    })
     .map((ch) => ({
       ...ch,
       sharePercent: (ch.coeffTotal / denomForShare) * 100,
@@ -1630,7 +1936,9 @@ export const computeMinutesSummaryReportData = ({
   const totalAuditDiff = totalWithCoeff - totalContractorWithCoeff;
 
   const signatories = resolveAggregatedSignatories(
-    sortedMinutes,
+    sortedMinutes.filter(
+      (m) => getMinuteWorkflowBucket(m) !== 'REJECTED' && !(m as any).isSuperseded,
+    ),
     project,
     config.includeDigitalSignatures,
   );
@@ -1639,6 +1947,8 @@ export const computeMinutesSummaryReportData = ({
     isCbs,
     rows,
     totalCount: rows.length,
+    validCount,
+    excludedRejectedCount,
     totalMetreRows,
     totalRaw,
     totalWithCoeff,
@@ -1689,12 +1999,18 @@ export const buildOfficialMinutesSummaryReportParts = (
       ? config.activeFiltersSummary
       : 'کل صورت‌جلسات مجاز پروژه',
   );
-  if (config.workflowFilter === 'APPROVED_ONLY') scopeParts.push('فقط تایید نهایی');
+  if (config.workflowFilter === 'ALL_VALID') scopeParts.push('همه معتبر (بدون مردود)');
+  else if (config.workflowFilter === 'APPROVED_ONLY') scopeParts.push('فقط تایید نهایی');
   else if (config.workflowFilter === 'IN_REVIEW_AND_APPROVED') scopeParts.push('قطعی و در جریان');
+  else scopeParts.push('شامل عودت‌داده‌شده (خارج از جمع مالی)');
   if (config.billingFilter === 'BILLED') scopeParts.push('منظور شده در صورت‌وضعیت');
   else if (config.billingFilter === 'UNBILLED') scopeParts.push('آماده صورت‌وضعیت');
 
   let sectionNum = 1;
+  const rejectedNoteHtml =
+    data.excludedRejectedCount > 0
+      ? `<div style="margin-top: 4px; font-size: 7.4pt; color: #92400e; background: #fffbeb; border: 1px solid #fde68a; border-radius: 4px; padding: 4px 8px;">توجه کنترلی: ${formatFaNumber(data.excludedRejectedCount)} صورت‌جلسه عودت‌داده‌شده / نیازمند اصلاح در جدول نمایش داده شده اما از جمع کل مالی پیمان و تفکیک فصول مستثنی گردیده است.</div>`
+      : '';
 
   // 1. Executive KPI & Workflow/Billing Breakdown
   const overviewHtml = isCbs
@@ -1704,9 +2020,9 @@ export const buildOfficialMinutesSummaryReportParts = (
       <table class="formal-table summary-kpi-table">
         <thead>
           <tr>
-            <th>تعداد صورت‌جلسات</th>
+            <th>صورت‌جلسات معتبر</th>
             <th>تعداد کل ردیف کارکرد</th>
-            <th>جمع کل کارکرد (${escapeHtml(currency)})</th>
+            <th>جمع کل کارکرد معتبر (${escapeHtml(currency)})</th>
             <th>سهم وزنی از کل پیمان</th>
             <th>منظور در صورت‌وضعیت (${formatFaNumber(data.billedCount)} ص.ج)</th>
             <th>آماده صورت‌وضعیت (${formatFaNumber(data.unbilledCount)} ص.ج)</th>
@@ -1714,7 +2030,7 @@ export const buildOfficialMinutesSummaryReportParts = (
         </thead>
         <tbody>
           <tr>
-            <td class="num-cell strong">${formatFaNumber(data.totalCount)}</td>
+            <td class="num-cell strong">${formatFaNumber(data.validCount)}</td>
             <td class="num-cell strong">${formatFaNumber(data.totalMetreRows)}</td>
             <td class="num-cell strong">${formatFaCurrency(data.totalWithCoeff)}</td>
             <td class="num-cell strong">${contractBudgetSafe > 0 ? `${formatFaNumber(totalContractSharePct, 2)}٪` : '---'}</td>
@@ -1735,22 +2051,22 @@ export const buildOfficialMinutesSummaryReportParts = (
         </thead>
         <tbody>
           ${[
-            { label: 'تایید نهایی و ابلاغ‌شده (قطعی)', item: data.byWorkflow.APPROVED },
-            { label: 'در جریان بررسی و تایید بین کارفرما / مشاور', item: data.byWorkflow.IN_REVIEW },
-            { label: 'پیش‌نویس داخلی در دست تنظیم', item: data.byWorkflow.DRAFT },
-            { label: 'نیازمند اصلاح / عودت‌داده‌شده', item: data.byWorkflow.REJECTED },
+            { label: 'تایید نهایی و ابلاغ‌شده (قطعی)', item: data.byWorkflow.APPROVED, excluded: false },
+            { label: 'در جریان بررسی و تایید بین کارفرما / مشاور', item: data.byWorkflow.IN_REVIEW, excluded: false },
+            { label: 'پیش‌نویس داخلی در دست تنظیم', item: data.byWorkflow.DRAFT, excluded: false },
+            { label: 'نیازمند اصلاح / عودت‌داده‌شده (خارج از جمع معتبر)', item: data.byWorkflow.REJECTED, excluded: true },
           ]
             .map((row) => {
               const share =
-                Math.abs(data.totalWithCoeff) > 0
+                !row.excluded && Math.abs(data.totalWithCoeff) > 0
                   ? (row.item.coeff / Math.abs(data.totalWithCoeff)) * 100
                   : 0;
               return `
-                <tr>
+                <tr${row.excluded ? ' style="color: #991b1b; background: #fef2f2;"' : ''}>
                   <td style="text-align: right; font-weight: 700;">${row.label}</td>
                   <td class="num-cell">${formatFaNumber(row.item.count)}</td>
                   <td class="num-cell strong">${formatFaCurrency(row.item.coeff)}</td>
-                  <td class="num-cell">${formatFaNumber(share, 1)}٪</td>
+                  <td class="num-cell">${row.excluded ? 'خارج از جمع' : `${formatFaNumber(share, 1)}٪`}</td>
                 </tr>
               `;
             })
@@ -1758,13 +2074,15 @@ export const buildOfficialMinutesSummaryReportParts = (
         </tbody>
         <tfoot class="subtotal-footer">
           <tr class="grand-row">
-            <td style="text-align: right;">جمع کل صورت‌جلسات گزارش</td>
-            <td class="num-cell">${formatFaNumber(data.totalCount)}</td>
+            <td style="text-align: right;">جمع کل معتبر صورت‌جلسات گزارش</td>
+            <td class="num-cell">${formatFaNumber(data.validCount)}</td>
             <td class="num-cell">${formatFaCurrency(data.totalWithCoeff)}</td>
             <td class="num-cell">۱۰۰٫۰٪</td>
           </tr>
         </tfoot>
       </table>
+      ${rejectedNoteHtml}
+      ${buildCostPlusTermsNoteHtml(project)}
     </section>
   `
     : `
@@ -1773,18 +2091,18 @@ export const buildOfficialMinutesSummaryReportParts = (
       <table class="formal-table summary-kpi-table">
         <thead>
           <tr>
-            <th>تعداد صورت‌جلسات</th>
+            <th>صورت‌جلسات معتبر</th>
             <th>تعداد کل ردیف ریزمتره</th>
-            <th>جمع پایه / خام (${escapeHtml(currency)})</th>
+            <th>جمع پایه / خام معتبر (${escapeHtml(currency)})</th>
             <th>ضریب موثر میانگین</th>
-            <th>جمع کل با ضرایب (${escapeHtml(currency)})</th>
+            <th>جمع کل با ضرایب معتبر (${escapeHtml(currency)})</th>
             <th>منظور در صورت‌وضعیت (${formatFaNumber(data.billedCount)} ص.ج)</th>
             <th>آماده صورت‌وضعیت (${formatFaNumber(data.unbilledCount)} ص.ج)</th>
           </tr>
         </thead>
         <tbody>
           <tr>
-            <td class="num-cell strong">${formatFaNumber(data.totalCount)}</td>
+            <td class="num-cell strong">${formatFaNumber(data.validCount)}</td>
             <td class="num-cell strong">${formatFaNumber(data.totalMetreRows)}</td>
             <td class="num-cell strong">${formatFaCurrency(data.totalRaw)}</td>
             <td class="num-cell">${formatFaNumber(data.avgMultiplier, 4)}</td>
@@ -1807,23 +2125,23 @@ export const buildOfficialMinutesSummaryReportParts = (
         </thead>
         <tbody>
           ${[
-            { label: 'تایید نهایی و ابلاغ‌شده (قطعی)', item: data.byWorkflow.APPROVED },
-            { label: 'در جریان بررسی و تایید بین کارفرما / مشاور', item: data.byWorkflow.IN_REVIEW },
-            { label: 'پیش‌نویس داخلی در دست تنظیم', item: data.byWorkflow.DRAFT },
-            { label: 'نیازمند اصلاح / عودت‌داده‌شده', item: data.byWorkflow.REJECTED },
+            { label: 'تایید نهایی و ابلاغ‌شده (قطعی)', item: data.byWorkflow.APPROVED, excluded: false },
+            { label: 'در جریان بررسی و تایید بین کارفرما / مشاور', item: data.byWorkflow.IN_REVIEW, excluded: false },
+            { label: 'پیش‌نویس داخلی در دست تنظیم', item: data.byWorkflow.DRAFT, excluded: false },
+            { label: 'نیازمند اصلاح / عودت‌داده‌شده (خارج از جمع معتبر)', item: data.byWorkflow.REJECTED, excluded: true },
           ]
             .map((row) => {
               const share =
-                Math.abs(data.totalWithCoeff) > 0
+                !row.excluded && Math.abs(data.totalWithCoeff) > 0
                   ? (row.item.coeff / Math.abs(data.totalWithCoeff)) * 100
                   : 0;
               return `
-                <tr>
+                <tr${row.excluded ? ' style="color: #991b1b; background: #fef2f2;"' : ''}>
                   <td style="text-align: right; font-weight: 700;">${row.label}</td>
                   <td class="num-cell">${formatFaNumber(row.item.count)}</td>
                   <td class="num-cell">${formatFaCurrency(row.item.raw)}</td>
                   <td class="num-cell strong">${formatFaCurrency(row.item.coeff)}</td>
-                  <td class="num-cell">${formatFaNumber(share, 1)}٪</td>
+                  <td class="num-cell">${row.excluded ? 'خارج' : `${formatFaNumber(share, 1)}٪`}</td>
                 </tr>
               `;
             })
@@ -1831,14 +2149,15 @@ export const buildOfficialMinutesSummaryReportParts = (
         </tbody>
         <tfoot class="subtotal-footer">
           <tr class="grand-row">
-            <td style="text-align: right;">جمع کل صورت‌جلسات گزارش</td>
-            <td class="num-cell">${formatFaNumber(data.totalCount)}</td>
+            <td style="text-align: right;">جمع کل معتبر صورت‌جلسات گزارش</td>
+            <td class="num-cell">${formatFaNumber(data.validCount)}</td>
             <td class="num-cell">${formatFaCurrency(data.totalRaw)}</td>
             <td class="num-cell">${formatFaCurrency(data.totalWithCoeff)}</td>
             <td class="num-cell">۱۰۰٫۰٪</td>
           </tr>
         </tfoot>
       </table>
+      ${rejectedNoteHtml}
     </section>
   `;
 
@@ -1976,8 +2295,10 @@ export const buildOfficialMinutesSummaryReportParts = (
                           `${isCbs ? 'سرفصل‌ها' : 'فصول'}: ${escapeHtml(r.chaptersText)}`,
                         );
                       }
+                      const isRowExcluded =
+                        r.workflowBucket === 'REJECTED' || Boolean((r.minute as any).isSuperseded);
                       return `
-                        <tr>
+                        <tr${isRowExcluded ? ' style="color: #991b1b; background: #fef2f2;"' : ''}>
                           <td class="num-cell">${formatFaNumber(idx + 1)}</td>
                           <td class="num-cell strong">${escapeHtml(r.minute.number)}</td>
                           <td class="num-cell">${escapeHtml(r.minute.date)}</td>
@@ -2019,7 +2340,7 @@ export const buildOfficialMinutesSummaryReportParts = (
                 </tbody>
                 <tfoot class="subtotal-footer">
                   <tr class="grand-row">
-                    <td colspan="5" style="text-align: left;">جمع کل صورت‌جلسات فهرست‌شده (${formatFaNumber(data.totalCount)} مورد):</td>
+                    <td colspan="5" style="text-align: left;">جمع کل معتبر صورت‌جلسات (${formatFaNumber(data.validCount)} مورد معتبر${data.excludedRejectedCount > 0 ? `؛ ${formatFaNumber(data.excludedRejectedCount)} عودت‌شده خارج از جمع` : ''}):</td>
                     <td class="num-cell">${formatFaNumber(data.totalMetreRows)}</td>
                     <td colspan="2" class="center-cell">---</td>
                     ${
@@ -2067,8 +2388,21 @@ export const buildOfficialMinutesSummaryReportParts = (
 };
 
 const escapeCsvCell = (val: unknown): string => {
-  const str = String(val ?? '');
-  if (str.includes(',') || str.includes('"') || str.includes('\n')) {
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? String(val) : '';
+  }
+  let str = String(val ?? '');
+  // Neutralize Excel/CSV formula injection (=, +, @, tab, CR, or leading '-' unless plain finite number)
+  const trimmedLeading = str.replace(/^[\s\u200c\u200f]+/, '');
+  const isPlainNegativeNumber = /^-\d+(\.\d+)?$/.test(trimmedLeading);
+  if (
+    /^[=+@\t\r]/.test(str) ||
+    (/^[=+@\t\r]/.test(trimmedLeading) && trimmedLeading.length > 0) ||
+    ((str.startsWith('-') || trimmedLeading.startsWith('-')) && !isPlainNegativeNumber)
+  ) {
+    str = `'${str}`;
+  }
+  if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
     return `"${str.replace(/"/g, '""')}"`;
   }
   return str;
@@ -2386,4 +2720,1730 @@ export const exportMinutesSummaryCsv = (
   );
 
   downloadCsv(`Minutes_Summary_${safeProj}.csv`, lines);
+};
+
+// ============================================================================
+// CUMULATIVE PROJECT RIZ METREH REPORT ENGINE (STANDARD OFFICIAL A4)
+// ============================================================================
+
+export interface CumulativeMetreReportConfig {
+  viewMode: CumulativeMetreViewMode;
+  orientation: OfficialPrintOrientation;
+  scopeMode: MinutesSummaryScope;
+  workflowFilter: MinutesWorkflowFilter;
+  priceListFilter: string;
+  includeEstimateComparison: boolean;
+  includeChapterSummary: boolean;
+  includeDimensions: boolean;
+  includeAuditColumns: boolean;
+  includeDigitalSignatures: boolean;
+  activeFiltersSummary?: string;
+}
+
+export type CumulativeMetreOriginTag =
+  | 'CONTRACT_ESTIMATE'
+  | 'BASE_PRICE_LIST'
+  | 'EXTRA_UNBUDGETED';
+
+export interface CumulativeMetreAggregatedItem {
+  key: string;
+  priceListId: string;
+  priceListTitle: string;
+  chapterCode: string;
+  chapterTitle: string;
+  code: string;
+  description: string;
+  unit: string;
+  resolvedType: ItemType;
+  resolvedTypeLabel: string;
+  rowCount: number;
+  deductionCount: number;
+  minuteNumbers: string[];
+  totalQty: number;
+  contractorQty: number;
+  auditDiffQty: number;
+  hasAudit: boolean;
+  estimateQty: number | null;
+  remainingQty: number | null;
+  consumptionPct: number | null;
+  isOverEstimate: boolean;
+  originTag: CumulativeMetreOriginTag;
+  originLabel: string;
+  unitPrice: number;
+  effectiveMultiplier: number;
+  rawAmount: number;
+  coeffAmount: number;
+  contractorCoeffAmount: number;
+  auditDiffAmount: number;
+  isPercentBasis?: boolean;
+  formattedTotalValue?: string;
+}
+
+export interface CumulativeMetreDetailedRow {
+  row: MetreRow;
+  minuteNumber: string;
+  minuteDate: string;
+  minuteWorkflowLabel: string;
+  minuteLocation: string;
+  priceListId: string;
+  priceListTitle: string;
+  chapterCode: string;
+  chapterTitle: string;
+  code: string;
+  description: string;
+  unit: string;
+  resolvedType: ItemType;
+  resolvedTypeLabel: string;
+  count: number;
+  length: number;
+  width: number;
+  height: number;
+  metreMultiplier: number;
+  finalQty: number;
+  contractorQty: number;
+  hasAudit: boolean;
+  isDeduction: boolean;
+  unitPrice: number;
+  effectiveMultiplier: number;
+  rawAmount: number;
+  coeffAmount: number;
+  contractorCoeffAmount: number;
+  auditDiffAmount: number;
+  originTag: CumulativeMetreOriginTag;
+  originLabel: string;
+  isPercentBasis?: boolean;
+  formattedFinalValue?: string;
+}
+
+export interface CumulativeMetreChapterGroup {
+  priceListId: string;
+  priceListTitle: string;
+  chapterCode: string;
+  chapterTitle: string;
+  chapterCoeff: number;
+  aggregatedItems: CumulativeMetreAggregatedItem[];
+  detailedRows: CumulativeMetreDetailedRow[];
+  uniqueItemCount: number;
+  rowCount: number;
+  rawTotal: number;
+  coeffTotal: number;
+  contractorCoeffTotal: number;
+  estimateCoeffTotal: number;
+  sharePercent: number;
+}
+
+export interface CumulativeMetrePriceListGroup {
+  priceListId: string;
+  priceListTitle: string;
+  chapters: CumulativeMetreChapterGroup[];
+  uniqueItemCount: number;
+  rowCount: number;
+  rawTotal: number;
+  coeffTotal: number;
+  contractorCoeffTotal: number;
+  estimateCoeffTotal: number;
+}
+
+export interface CumulativeMetreComputedData {
+  isCbs: boolean;
+  hasMultiplePriceLists: boolean;
+  availablePriceLists: { id: string; title: string; rowCount: number }[];
+  priceLists: CumulativeMetrePriceListGroup[];
+  chapterSummary: CumulativeMetreChapterGroup[];
+  allAggregatedItems: CumulativeMetreAggregatedItem[];
+  allDetailedRows: CumulativeMetreDetailedRow[];
+  includedMinutes: ProjectMinute[];
+  includedMinuteCount: number;
+  excludedRejectedMinuteCount: number;
+  uniqueItemCount: number;
+  totalRowCount: number;
+  deductionRowCount: number;
+  totalRaw: number;
+  totalWithCoeff: number;
+  payableRaw: number;
+  payableWithCoeff: number;
+  heldNewPriceCount: number;
+  heldNewPriceRaw: number;
+  heldNewPriceWithCoeff: number;
+  totalContractorWithCoeff: number;
+  totalAuditDiff: number;
+  hasAudit: boolean;
+  avgMultiplier: number;
+  totalContractEstimateCoeff: number;
+  overEstimateItemCount: number;
+  baseFallbackItemCount: number;
+  extraUnbudgetedItemCount: number;
+  signatories: OfficialSignatoryBox[];
+}
+
+export interface ComputeCumulativeMetreParams {
+  minutes: ProjectMinute[];
+  metres: MetreRow[];
+  statements: Statement[];
+  estimates?: EstimateItem[];
+  variations?: VariationOrder[];
+  project: Project | undefined;
+  selectedProjectId: string;
+  config: CumulativeMetreReportConfig;
+  cbsNodes?: any[];
+  checkItemVisibility: (
+    item: any,
+    type: 'minute' | 'statement' | 'metre' | 'estimate',
+  ) => boolean;
+  getRowEffectivePrice: (row: any) => number;
+  getMultipliers: MultiplierResolver;
+  extractChapterFromRowCode: (itemCode?: string) => string;
+  findPriceListItem?: (code: string, priceListId?: string) => any;
+  activeFilters?: {
+    minStatusFilter?: string;
+    minWorkflowFilter?: string;
+    minCategoryFilter?: string;
+    minDisciplineFilter?: string;
+    minChapterFilter?: string;
+    minLocationFilter?: string;
+    searchTerm?: string;
+  };
+}
+
+export const computeCumulativeMetreReportData = ({
+  minutes,
+  metres,
+  statements,
+  estimates = [],
+  variations = [],
+  project,
+  selectedProjectId,
+  config,
+  cbsNodes,
+  checkItemVisibility,
+  getRowEffectivePrice,
+  getMultipliers,
+  extractChapterFromRowCode,
+  findPriceListItem,
+  activeFilters,
+}: ComputeCumulativeMetreParams): CumulativeMetreComputedData => {
+  const isCbs = isBreakdownContractProject(project);
+  const cbsResolver = isCbs
+    ? buildBreakdownHierarchyResolver(project, selectedProjectId, cbsNodes)
+    : null;
+  const defaultPlId =
+    project?.priceLists && project.priceLists.length > 0
+      ? project.priceLists[0].id
+      : 'default';
+
+  const activeStatements = statements.filter(
+    (s) => s.projectId === selectedProjectId && !(s as any).isArchived,
+  );
+  const billedMinuteIds = new Set<string>();
+  activeStatements.forEach((stmt) => {
+    (stmt.selectedMinuteIds || []).forEach((mId) => billedMinuteIds.add(mId));
+  });
+
+  // Build estimate lookup (by composite priceListId::code AND fallback by code)
+  const estimateQtyByComposite = new Map<string, number>();
+  const estimateCoeffByComposite = new Map<string, number>();
+  const estimateQtyByCode = new Map<string, number>();
+  const estimateCoeffByCode = new Map<string, number>();
+  const estimatePriceListByCode = new Map<string, string>();
+  let totalContractEstimateCoeff = 0;
+
+  const visibleProjectEstimates = estimates.filter((est) => {
+    if (est.projectId !== selectedProjectId || (est as any).isArchived) return false;
+    if (!checkItemVisibility(est, 'estimate')) return false;
+    return Boolean(String(est.code || '').trim());
+  });
+
+  // For CBS / breakdown contracts, hamyar_estimates often stores BOTH parent summary headings (e.g. "01")
+  // and leaf work packages (e.g. "01.01"). Exclude parent headings from contract total summation so
+  // totalContractEstimateCoeff is never double-counted.
+  const cbsParentEstimateCodes = new Set<string>();
+  if (isCbs) {
+    const allEstCodes = visibleProjectEstimates
+      .map((e) => String(e.code || '').trim())
+      .filter(Boolean);
+    allEstCodes.forEach((pCode) => {
+      if (allEstCodes.some((cCode) => cCode !== pCode && cCode.startsWith(`${pCode}.`))) {
+        cbsParentEstimateCodes.add(pCode);
+      }
+    });
+    if (Array.isArray(cbsNodes) && cbsNodes.length > 0) {
+      const parentIds = new Set(
+        cbsNodes
+          .filter((n: any) => n && !n.isArchived && n.parentId)
+          .map((n: any) => String(n.parentId)),
+      );
+      cbsNodes.forEach((n: any) => {
+        if (n && !n.isArchived && parentIds.has(String(n.id))) {
+          const nc = String(n.code || '').trim();
+          if (nc) cbsParentEstimateCodes.add(nc);
+        }
+      });
+    }
+  }
+
+  visibleProjectEstimates.forEach((est) => {
+    const normCode = String(est.code || '').trim();
+    if (!normCode) return;
+    if (isCbs && cbsParentEstimateCodes.has(normCode)) return;
+    const estPl = String(est.priceListId || defaultPlId);
+    const estQty = Number(est.quantity) || 0;
+    const estPrice = Number(getRowEffectivePrice(est)) || 0;
+    const estMult = isCbs
+      ? 1
+      : getMultipliers(normCode, est.itemType, est.independentCoefficient).total;
+    const estCoeff = estQty * estPrice * estMult;
+    totalContractEstimateCoeff += estCoeff;
+
+    const compKey = `${estPl}::${normCode}`;
+    estimateQtyByComposite.set(
+      compKey,
+      (estimateQtyByComposite.get(compKey) || 0) + estQty,
+    );
+    estimateCoeffByComposite.set(
+      compKey,
+      (estimateCoeffByComposite.get(compKey) || 0) + estCoeff,
+    );
+    estimateQtyByCode.set(normCode, (estimateQtyByCode.get(normCode) || 0) + estQty);
+    estimateCoeffByCode.set(normCode, (estimateCoeffByCode.get(normCode) || 0) + estCoeff);
+    if (!estimatePriceListByCode.has(normCode)) {
+      estimatePriceListByCode.set(normCode, estPl);
+    }
+  });
+
+  // 1. Filter valid parent minutes (always exclude REJECTED from cumulative physical quantities)
+  let excludedRejectedMinuteCount = 0;
+  const minuteMap = new Map<string, ProjectMinute>();
+  const includedMinutes: ProjectMinute[] = [];
+
+  minutes.forEach((minRow) => {
+    if (minRow.projectId !== selectedProjectId) return;
+    if ((minRow as any).isArchived) return;
+    if (!checkItemVisibility(minRow, 'minute')) return;
+
+    const bucket = getMinuteWorkflowBucket(minRow);
+    if (bucket === 'REJECTED' || (minRow as any).isSuperseded) {
+      excludedRejectedMinuteCount += 1;
+      return;
+    }
+    if (config.workflowFilter === 'APPROVED_ONLY' && bucket !== 'APPROVED') return;
+    if (
+      config.workflowFilter === 'IN_REVIEW_AND_APPROVED' &&
+      bucket !== 'APPROVED' &&
+      bucket !== 'IN_REVIEW'
+    ) {
+      return;
+    }
+
+    const minMetres = metres.filter(
+      (m) =>
+        m.minuteId === minRow.id &&
+        m.projectId === selectedProjectId &&
+        !(m as any).isArchived,
+    );
+    const isBilled = billedMinuteIds.has(minRow.id);
+
+    if (config.scopeMode === 'ACTIVE_FILTERS' && activeFilters) {
+      if (activeFilters.minStatusFilter === 'BILLED' && !isBilled) return;
+      if (
+        activeFilters.minStatusFilter === 'UNBILLED' &&
+        (isBilled || minMetres.length === 0)
+      ) {
+        return;
+      }
+      if (activeFilters.minStatusFilter === 'EMPTY_METRE' && minMetres.length > 0) {
+        return;
+      }
+      if (
+        activeFilters.minWorkflowFilter &&
+        activeFilters.minWorkflowFilter !== 'ALL' &&
+        bucket !== activeFilters.minWorkflowFilter
+      ) {
+        return;
+      }
+      if (
+        activeFilters.minCategoryFilter &&
+        activeFilters.minCategoryFilter !== 'ALL' &&
+        (minRow.minuteCategory || 'WORK_VOLUME') !== activeFilters.minCategoryFilter
+      ) {
+        return;
+      }
+      if (
+        activeFilters.minDisciplineFilter &&
+        activeFilters.minDisciplineFilter !== 'ALL'
+      ) {
+        const hasPl = minMetres.some(
+          (m) =>
+            resolveMetrePriceListId(m, estimatePriceListByCode, defaultPlId) ===
+            activeFilters.minDisciplineFilter,
+        );
+        if (!hasPl) return;
+      }
+      if (activeFilters.minChapterFilter && activeFilters.minChapterFilter !== 'ALL') {
+        const hasCh = minMetres.some(
+          (m) =>
+            (extractChapterFromRowCode(m.itemCode) || '00') ===
+            activeFilters.minChapterFilter,
+        );
+        if (!hasCh) return;
+      }
+      if (activeFilters.minLocationFilter && activeFilters.minLocationFilter !== 'ALL') {
+        const loc = String(minRow.location || '').trim() || 'نامشخص';
+        if (loc !== activeFilters.minLocationFilter) return;
+      }
+      if (activeFilters.searchTerm && activeFilters.searchTerm.trim() !== '') {
+        const term = activeFilters.searchTerm.trim().toLowerCase();
+        const matchesHeader =
+          String(minRow.number || '').toLowerCase().includes(term) ||
+          String(minRow.description || '').toLowerCase().includes(term) ||
+          String(minRow.location || '').toLowerCase().includes(term) ||
+          String(minRow.date || '').toLowerCase().includes(term);
+        const matchesBoq = minMetres.some(
+          (m) =>
+            String(m.itemCode || '').toLowerCase().includes(term) ||
+            String(m.description || '').toLowerCase().includes(term) ||
+            String(m.locationNote || '').toLowerCase().includes(term),
+        );
+        if (!matchesHeader && !matchesBoq) return;
+      }
+    }
+
+    minuteMap.set(minRow.id, minRow);
+    includedMinutes.push(minRow);
+  });
+
+  // 2. Collect all eligible metre rows and build available price lists
+  const plAvailabilityMap = new Map<
+    string,
+    { id: string; title: string; rowCount: number }
+  >();
+  const eligibleMetres: MetreRow[] = [];
+
+  metres.forEach((m) => {
+    if (m.projectId !== selectedProjectId) return;
+    if ((m as any).isArchived) return;
+    if (!checkItemVisibility(m, 'metre')) return;
+    if (!m.minuteId || !minuteMap.has(m.minuteId)) return;
+
+    const code = String(m.itemCode || '---').trim();
+    const hInfo =
+      isCbs && cbsResolver
+        ? cbsResolver.resolveItem(code, m.description, m.wbsTitle, (m as any).cbsNodeId)
+        : undefined;
+    const effPlId =
+      isCbs && hInfo
+        ? hInfo.rootId
+        : resolveMetrePriceListId(m, estimatePriceListByCode, defaultPlId);
+    const effPlTitle =
+      isCbs && hInfo
+        ? hInfo.rootTitle.includes(hInfo.rootCode)
+          ? hInfo.rootTitle
+          : `${hInfo.rootCode} — ${hInfo.rootTitle}`
+        : getPriceListDisplayTitle(project, effPlId);
+
+    const existingPl = plAvailabilityMap.get(effPlId) || {
+      id: effPlId,
+      title: effPlTitle,
+      rowCount: 0,
+    };
+    existingPl.rowCount += 1;
+    plAvailabilityMap.set(effPlId, existingPl);
+
+    if (
+      config.priceListFilter &&
+      config.priceListFilter !== 'ALL' &&
+      effPlId !== config.priceListFilter
+    ) {
+      return;
+    }
+
+    eligibleMetres.push(m);
+  });
+
+  const availablePriceLists = Array.from(plAvailabilityMap.values()).sort((a, b) =>
+    a.title.localeCompare(b.title, 'fa'),
+  );
+  const hasMultiplePriceLists = !isCbs && availablePriceLists.length > 1;
+
+  // Sort eligible metres deterministically: PriceList -> Chapter -> Minute Number -> Code
+  const sortedMetres = [...eligibleMetres].sort((a, b) => {
+    const plA = resolveMetrePriceListId(a, estimatePriceListByCode, defaultPlId);
+    const plB = resolveMetrePriceListId(b, estimatePriceListByCode, defaultPlId);
+    if (plA !== plB) return plA.localeCompare(plB);
+    const chA = extractChapterFromRowCode(a.itemCode) || '00';
+    const chB = extractChapterFromRowCode(b.itemCode) || '00';
+    if (chA !== chB) return chA.localeCompare(chB, undefined, { numeric: true });
+    const minA = minuteMap.get(a.minuteId || '')?.number || '';
+    const minB = minuteMap.get(b.minuteId || '')?.number || '';
+    const minCmp = String(minA).localeCompare(String(minB), undefined, {
+      numeric: true,
+    });
+    if (minCmp !== 0) return minCmp;
+    return String(a.itemCode || '').localeCompare(String(b.itemCode || ''), undefined, {
+      numeric: true,
+    });
+  });
+
+  // 3. Build Detailed Rows AND Aggregated Items grouped by PriceList -> Chapter
+  const basePolicyAllowed = isUnbudgetedBasePriceListAllowed(project);
+  const allDetailedRows: CumulativeMetreDetailedRow[] = [];
+
+  interface TempChapterBucket {
+    priceListId: string;
+    priceListTitle: string;
+    chapterCode: string;
+    chapterTitle: string;
+    chapterCoeff: number;
+    aggMap: Map<
+      string,
+      CumulativeMetreAggregatedItem & { minuteSet: Set<string> }
+    >;
+    detailedRows: CumulativeMetreDetailedRow[];
+    rawTotal: number;
+    coeffTotal: number;
+    contractorCoeffTotal: number;
+    estimateCoeffTotal: number;
+  }
+
+  const plGroupMap = new Map<
+    string,
+    {
+      priceListId: string;
+      priceListTitle: string;
+      chaptersMap: Map<string, TempChapterBucket>;
+      rawTotal: number;
+      coeffTotal: number;
+      contractorCoeffTotal: number;
+      estimateCoeffTotal: number;
+    }
+  >();
+
+  let totalRaw = 0;
+  let totalWithCoeff = 0;
+  let payableRaw = 0;
+  let payableWithCoeff = 0;
+  let heldNewPriceCount = 0;
+  let heldNewPriceRaw = 0;
+  let heldNewPriceWithCoeff = 0;
+  let totalContractorWithCoeff = 0;
+  let deductionRowCount = 0;
+  let hasAudit = false;
+
+  const shouldHoldUnapproved =
+    !isCbs && isBlockUnapprovedNewPricesInStatementsEnabled(project);
+
+  sortedMetres.forEach((m) => {
+    const parentMinute = minuteMap.get(m.minuteId || '');
+    const code = String(m.itemCode || '---').trim();
+    const hInfo =
+      isCbs && cbsResolver
+        ? cbsResolver.resolveItem(code, m.description, m.wbsTitle, (m as any).cbsNodeId)
+        : undefined;
+    const isPercentBasis =
+      isCbs && cbsResolver ? cbsResolver.isRowPercentBasis(m, hInfo) : false;
+
+    const effPlId =
+      isCbs && hInfo
+        ? hInfo.rootId
+        : resolveMetrePriceListId(m, estimatePriceListByCode, defaultPlId);
+    const effPlTitle =
+      isCbs && hInfo
+        ? hInfo.rootTitle.includes(hInfo.rootCode)
+          ? hInfo.rootTitle
+          : `${hInfo.rootCode} — ${hInfo.rootTitle}`
+        : getPriceListDisplayTitle(project, effPlId);
+
+    const chapterCode =
+      isCbs && hInfo
+        ? hInfo.headingCode
+        : extractChapterFromRowCode(code) || '00';
+    const chapterTitle =
+      isCbs && hInfo
+        ? hInfo.headingTitle.includes(hInfo.headingCode)
+          ? hInfo.headingTitle
+          : `${hInfo.headingCode} — ${hInfo.headingTitle}`
+        : chapterCode === '00'
+          ? 'اقلام عمومی / بدون فصل'
+          : `فصل ${chapterCode}`;
+
+    const resolvedType = resolveEstimateItemType(
+      {
+        code,
+        itemCode: code,
+        itemType: m.itemType,
+        description: m.description,
+        independentCoefficient: m.independentCoefficient,
+        priceListId: effPlId,
+      },
+      findPriceListItem,
+    );
+
+    // Determine contractual origin tag BEFORE computing multipliers so custom unbudgeted base coeff applies accurately
+    const compKey = `${effPlId}::${code}`;
+    const hasEstimate =
+      estimateQtyByComposite.has(compKey) ||
+      estimateQtyByCode.has(code) ||
+      Boolean(isCbs && hInfo);
+    const rawEstimateQty = estimateQtyByComposite.has(compKey)
+      ? estimateQtyByComposite.get(compKey)!
+      : estimateQtyByCode.has(code)
+        ? estimateQtyByCode.get(code)!
+        : isCbs && hInfo && Number((hInfo as any).leafNode?.quantity || 0) > 0
+          ? Number((hInfo as any).leafNode.quantity)
+          : null;
+    // For CBS percent-basis rows (e.g. 40% out of 100%), compare against 100% rather than 1 package unit
+    const estimateQty = isCbs && isPercentBasis ? 100 : rawEstimateQty;
+
+    let originTag: CumulativeMetreOriginTag = 'CONTRACT_ESTIMATE';
+    let originLabel = 'برآورد پیمان';
+    if (!hasEstimate && !isCbs) {
+      const baseHit = findMatchingBasePriceListItem(project, code, effPlId);
+      if (baseHit && basePolicyAllowed) {
+        originTag = 'BASE_PRICE_LIST';
+        originLabel = 'فهرست‌بهای پایه (مجاز)';
+      } else {
+        originTag = 'EXTRA_UNBUDGETED';
+        originLabel = 'خارج از برآورد';
+      }
+    }
+
+    const multObj = getMultipliers(code, resolvedType, m.independentCoefficient, {
+      isUnbudgetedBasePriceListItem:
+        originTag === 'BASE_PRICE_LIST' && resolvedType === 'NORMAL',
+    });
+    const effectiveMultiplier = multObj.total;
+    const chapterCoeff = isCbs ? 1 : multObj.chapterCoeff || 1;
+    const unitPrice = Number(getRowEffectivePrice(m)) || 0;
+    const finalQty = Number(m.partialTotal) || 0;
+    const contractorQty =
+      m.contractorTotal !== undefined ? Number(m.contractorTotal) : finalQty;
+    const rowHasAudit =
+      m.consultantTotal !== undefined ||
+      m.employerTotal !== undefined ||
+      Math.abs(contractorQty - finalQty) > 0.0001;
+    if (rowHasAudit) hasAudit = true;
+
+    const isDeduction = finalQty < 0;
+    if (isDeduction) deductionRowCount += 1;
+
+    const rawAmount = finalQty * unitPrice;
+    const coeffAmount = rawAmount * effectiveMultiplier;
+    const contractorCoeffAmount = contractorQty * unitPrice * effectiveMultiplier;
+    const auditDiffAmount = coeffAmount - contractorCoeffAmount;
+
+    totalRaw += rawAmount;
+    totalWithCoeff += coeffAmount;
+    totalContractorWithCoeff += contractorCoeffAmount;
+
+    const isHeldForNewPrice =
+      shouldHoldUnapproved &&
+      isMetreRowUnapprovedNewPrice({
+        row: m,
+        estimates,
+        variations,
+        project,
+        projectId: selectedProjectId,
+      });
+
+    if (isHeldForNewPrice) {
+      heldNewPriceCount += 1;
+      heldNewPriceRaw += rawAmount;
+      heldNewPriceWithCoeff += coeffAmount;
+    } else {
+      payableRaw += rawAmount;
+      payableWithCoeff += coeffAmount;
+    }
+
+    const formattedFinalValue =
+      isCbs && cbsResolver
+        ? cbsResolver.formatValue(finalQty, isPercentBasis, m.unit, true)
+        : formatFaNumber(finalQty, 2);
+
+    const detailedRow: CumulativeMetreDetailedRow = {
+      row: m,
+      minuteNumber: parentMinute?.number || '---',
+      minuteDate: parentMinute?.date || '---',
+      minuteWorkflowLabel: parentMinute
+        ? WorkflowService.getStatusLabel(parentMinute as any) || 'ثبت‌شده'
+        : 'ثبت‌شده',
+      minuteLocation: parentMinute?.location || m.locationNote || '',
+      priceListId: effPlId,
+      priceListTitle: effPlTitle,
+      chapterCode,
+      chapterTitle,
+      code,
+      description: String(m.description || '---').trim(),
+      unit: String(m.unit || (isCbs && isPercentBasis ? 'درصد' : '---')).trim(),
+      resolvedType,
+      resolvedTypeLabel: getItemTypeFormalLabel(resolvedType),
+      count: Number(m.count) || 0,
+      length: Number(m.length) || 0,
+      width: Number(m.width) || 0,
+      height: Number(m.height) || 0,
+      metreMultiplier: Number(m.multiplier) || 1,
+      finalQty,
+      contractorQty,
+      hasAudit: rowHasAudit,
+      isDeduction,
+      unitPrice,
+      effectiveMultiplier,
+      rawAmount,
+      coeffAmount,
+      contractorCoeffAmount,
+      auditDiffAmount,
+      originTag,
+      originLabel,
+      isPercentBasis,
+      formattedFinalValue,
+    };
+    allDetailedRows.push(detailedRow);
+
+    // Put into PriceList -> Chapter group
+    let plGroup = plGroupMap.get(effPlId);
+    if (!plGroup) {
+      plGroup = {
+        priceListId: effPlId,
+        priceListTitle: effPlTitle,
+        chaptersMap: new Map(),
+        rawTotal: 0,
+        coeffTotal: 0,
+        contractorCoeffTotal: 0,
+        estimateCoeffTotal: 0,
+      };
+      plGroupMap.set(effPlId, plGroup);
+    }
+    plGroup.rawTotal += rawAmount;
+    plGroup.coeffTotal += coeffAmount;
+    plGroup.contractorCoeffTotal += contractorCoeffAmount;
+
+    let chGroup = plGroup.chaptersMap.get(chapterCode);
+    if (!chGroup) {
+      chGroup = {
+        priceListId: effPlId,
+        priceListTitle: effPlTitle,
+        chapterCode,
+        chapterTitle,
+        chapterCoeff,
+        aggMap: new Map(),
+        detailedRows: [],
+        rawTotal: 0,
+        coeffTotal: 0,
+        contractorCoeffTotal: 0,
+        estimateCoeffTotal: 0,
+      };
+      plGroup.chaptersMap.set(chapterCode, chGroup);
+    }
+    chGroup.detailedRows.push(detailedRow);
+    chGroup.rawTotal += rawAmount;
+    chGroup.coeffTotal += coeffAmount;
+    chGroup.contractorCoeffTotal += contractorCoeffAmount;
+
+    // Aggregate per (effPlId, code) — for STARRED/INVOICE without unique code, include description
+    const aggKey =
+      code && code !== '---'
+        ? `${effPlId}::${code}`
+        : `${effPlId}::${code}::${detailedRow.description}`;
+    let agg = chGroup.aggMap.get(aggKey);
+    if (!agg) {
+      const estCoeff =
+        estimateCoeffByComposite.get(compKey) ||
+        estimateCoeffByCode.get(code) ||
+        (isCbs && hInfo ? Number((hInfo as any).leafBudget || 0) : 0);
+      if (estCoeff > 0) {
+        chGroup.estimateCoeffTotal += estCoeff;
+        plGroup.estimateCoeffTotal += estCoeff;
+      }
+      agg = {
+        key: aggKey,
+        priceListId: effPlId,
+        priceListTitle: effPlTitle,
+        chapterCode,
+        chapterTitle,
+        code,
+        description: detailedRow.description,
+        unit: detailedRow.unit,
+        resolvedType,
+        resolvedTypeLabel: detailedRow.resolvedTypeLabel,
+        rowCount: 0,
+        deductionCount: 0,
+        minuteNumbers: [],
+        minuteSet: new Set<string>(),
+        totalQty: 0,
+        contractorQty: 0,
+        auditDiffQty: 0,
+        hasAudit: false,
+        estimateQty,
+        remainingQty: null,
+        consumptionPct: null,
+        isOverEstimate: false,
+        originTag,
+        originLabel,
+        unitPrice,
+        effectiveMultiplier,
+        rawAmount: 0,
+        coeffAmount: 0,
+        contractorCoeffAmount: 0,
+        auditDiffAmount: 0,
+        isPercentBasis,
+      };
+      chGroup.aggMap.set(aggKey, agg);
+    }
+
+    agg.rowCount += 1;
+    if (isDeduction) agg.deductionCount += 1;
+    if (parentMinute?.number) agg.minuteSet.add(String(parentMinute.number));
+    agg.totalQty += finalQty;
+    agg.contractorQty += contractorQty;
+    if (rowHasAudit) agg.hasAudit = true;
+    agg.rawAmount += rawAmount;
+    agg.coeffAmount += coeffAmount;
+    agg.contractorCoeffAmount += contractorCoeffAmount;
+    agg.auditDiffAmount += auditDiffAmount;
+  });
+
+  // 4. Finalize aggregated items, consumption %, and chapter/book summaries
+  const denomForShare = Math.abs(totalWithCoeff) > 0 ? Math.abs(totalWithCoeff) : 1;
+  const allAggregatedItems: CumulativeMetreAggregatedItem[] = [];
+  const chapterSummary: CumulativeMetreChapterGroup[] = [];
+  let overEstimateItemCount = 0;
+  let baseFallbackItemCount = 0;
+  let extraUnbudgetedItemCount = 0;
+
+  const priceLists: CumulativeMetrePriceListGroup[] = Array.from(plGroupMap.values())
+    .sort((a, b) => a.priceListTitle.localeCompare(b.priceListTitle, 'fa'))
+    .map((pl) => {
+      let plUniqueItems = 0;
+      let plRowCount = 0;
+
+      const chapters: CumulativeMetreChapterGroup[] = Array.from(
+        pl.chaptersMap.values(),
+      )
+        .sort((a, b) =>
+          a.chapterCode.localeCompare(b.chapterCode, undefined, { numeric: true }),
+        )
+        .map((ch) => {
+          const aggregatedItems: CumulativeMetreAggregatedItem[] = Array.from(
+            ch.aggMap.values(),
+          )
+            .sort((a, b) =>
+              a.code.localeCompare(b.code, undefined, { numeric: true }),
+            )
+            .map(({ minuteSet, ...item }) => {
+              const minuteNumbers = Array.from(minuteSet).sort((a, b) =>
+                a.localeCompare(b, undefined, { numeric: true }),
+              );
+              const auditDiffQty = item.totalQty - item.contractorQty;
+              const effectiveUnitPrice =
+                Math.abs(item.totalQty) > 0.00001
+                  ? item.rawAmount / item.totalQty
+                  : item.unitPrice;
+              const effectiveMult =
+                Math.abs(item.rawAmount) > 0.00001
+                  ? item.coeffAmount / item.rawAmount
+                  : item.effectiveMultiplier;
+
+              let remainingQty: number | null = null;
+              let consumptionPct: number | null = null;
+              let isOverEstimate = false;
+
+              if (item.estimateQty !== null && item.estimateQty > 0) {
+                remainingQty = item.estimateQty - item.totalQty;
+                consumptionPct = (item.totalQty / item.estimateQty) * 100;
+                isOverEstimate = item.totalQty > item.estimateQty + 0.0001;
+              }
+              if (isOverEstimate) overEstimateItemCount += 1;
+              if (item.originTag === 'BASE_PRICE_LIST') baseFallbackItemCount += 1;
+              if (item.originTag === 'EXTRA_UNBUDGETED') extraUnbudgetedItemCount += 1;
+
+              const formattedTotalValue =
+                isCbs && cbsResolver
+                  ? cbsResolver.formatValue(item.totalQty, Boolean(item.isPercentBasis), item.unit, true)
+                  : formatFaNumber(item.totalQty, 2);
+
+              const finalized: CumulativeMetreAggregatedItem = {
+                ...item,
+                minuteNumbers,
+                auditDiffQty,
+                unitPrice: effectiveUnitPrice,
+                effectiveMultiplier: effectiveMult,
+                remainingQty,
+                consumptionPct,
+                isOverEstimate,
+                formattedTotalValue,
+              };
+              allAggregatedItems.push(finalized);
+              return finalized;
+            });
+
+          plUniqueItems += aggregatedItems.length;
+          plRowCount += ch.detailedRows.length;
+
+          const finalizedCh: CumulativeMetreChapterGroup = {
+            priceListId: ch.priceListId,
+            priceListTitle: ch.priceListTitle,
+            chapterCode: ch.chapterCode,
+            chapterTitle: ch.chapterTitle,
+            chapterCoeff: ch.chapterCoeff,
+            aggregatedItems,
+            detailedRows: ch.detailedRows,
+            uniqueItemCount: aggregatedItems.length,
+            rowCount: ch.detailedRows.length,
+            rawTotal: ch.rawTotal,
+            coeffTotal: ch.coeffTotal,
+            contractorCoeffTotal: ch.contractorCoeffTotal,
+            estimateCoeffTotal: ch.estimateCoeffTotal,
+            sharePercent: (ch.coeffTotal / denomForShare) * 100,
+          };
+          chapterSummary.push(finalizedCh);
+          return finalizedCh;
+        });
+
+      return {
+        priceListId: pl.priceListId,
+        priceListTitle: pl.priceListTitle,
+        chapters,
+        uniqueItemCount: plUniqueItems,
+        rowCount: plRowCount,
+        rawTotal: pl.rawTotal,
+        coeffTotal: pl.coeffTotal,
+        contractorCoeffTotal: pl.contractorCoeffTotal,
+        estimateCoeffTotal: pl.estimateCoeffTotal,
+      };
+    });
+
+  const avgMultiplier = Math.abs(totalRaw) > 0 ? totalWithCoeff / totalRaw : 1;
+  const totalAuditDiff = totalWithCoeff - totalContractorWithCoeff;
+  const signatories = resolveAggregatedSignatories(
+    includedMinutes,
+    project,
+    config.includeDigitalSignatures,
+  );
+
+  return {
+    isCbs,
+    hasMultiplePriceLists,
+    availablePriceLists,
+    priceLists,
+    chapterSummary,
+    allAggregatedItems,
+    allDetailedRows,
+    includedMinutes,
+    includedMinuteCount: includedMinutes.length,
+    excludedRejectedMinuteCount,
+    uniqueItemCount: allAggregatedItems.length,
+    totalRowCount: allDetailedRows.length,
+    deductionRowCount,
+    totalRaw,
+    totalWithCoeff,
+    payableRaw,
+    payableWithCoeff,
+    heldNewPriceCount,
+    heldNewPriceRaw,
+    heldNewPriceWithCoeff,
+    totalContractorWithCoeff,
+    totalAuditDiff,
+    hasAudit,
+    avgMultiplier,
+    totalContractEstimateCoeff,
+    overEstimateItemCount,
+    baseFallbackItemCount,
+    extraUnbudgetedItemCount,
+    signatories,
+  };
+};
+
+export const buildOfficialCumulativeMetreReportParts = (
+  project: Project | undefined,
+  data: CumulativeMetreComputedData,
+  config: CumulativeMetreReportConfig,
+): OfficialEstimateReportParts => {
+  const isCbs = data.isCbs || isBreakdownContractProject(project);
+  const currency = project?.currency || 'ریال';
+  const contractNo = project?.contractNumber || '---';
+  const docCode = `PMIS-CUMMETRE-${(contractNo !== '---' ? contractNo : project?.id || '001').replace(/\s+/g, '-')}`;
+  const isAggregated = config.viewMode === 'AGGREGATED_ITEMS';
+
+  const reportTitle = isCbs
+    ? isAggregated
+      ? 'گزارش تجمعی کارکرد کل پروژه (تجمیع ردیف‌های ساختار شکست)'
+      : 'دفترچه ریز کارکرد کل صورت‌جلسات ساختار شکست پیمان'
+    : isAggregated
+      ? 'گزارش تجمعی ریزمتره کل پروژه (تجمیع به تفکیک دفترچه، فصل و کد آیتم)'
+      : 'دفترچه ریز کامل متره کل پروژه (به تفکیک دفترچه، فصل و صورت‌جلسه)';
+
+  const subTitle = isCbs
+    ? `گزارش رسمی دفتر فنی (${getBreakdownContractTypeLabel(project)}) — تجمیع مقادیر و مبالغ کارکرد تاییدشده صورت‌جلسات`
+    : 'گزارش رسمی دفتر فنی — تراز مقادیر اجرایی، مقایسه با برآورد پیمان و جمع ریالی به تفکیک دفترچه و فصل (بدون جمع جبری واحدهای ناهمگون)';
+
+  const scopeParts: string[] = [];
+  scopeParts.push(
+    config.scopeMode === 'ACTIVE_FILTERS' && config.activeFiltersSummary
+      ? config.activeFiltersSummary
+      : 'کل صورت‌جلسات مجاز پروژه',
+  );
+  if (config.workflowFilter === 'APPROVED_ONLY') scopeParts.push('فقط صورت‌جلسات تایید نهایی');
+  else if (config.workflowFilter === 'IN_REVIEW_AND_APPROVED')
+    scopeParts.push('صورت‌جلسات قطعی و در جریان');
+  else scopeParts.push('همه صورت‌جلسات معتبر (بدون مردود)');
+
+  if (config.priceListFilter && config.priceListFilter !== 'ALL') {
+    const chosenPl = data.availablePriceLists.find((p) => p.id === config.priceListFilter);
+    if (chosenPl) scopeParts.push(`دفترچه: ${chosenPl.title}`);
+  }
+
+  let sectionNum = 1;
+  const contractBudgetSafe =
+    data.totalContractEstimateCoeff > 0
+      ? data.totalContractEstimateCoeff
+      : Number(project?.initialBudget || 0);
+  const financialConsumptionPct =
+    contractBudgetSafe > 0 ? (data.totalWithCoeff / contractBudgetSafe) * 100 : 0;
+
+  const controlNotes: string[] = [];
+  if (data.excludedRejectedMinuteCount > 0) {
+    controlNotes.push(
+      `${formatFaNumber(data.excludedRejectedMinuteCount)} صورت‌جلسه عودت‌داده‌شده به‌صورت خودکار از محاسبات تجمعی حذف شده است.`,
+    );
+  }
+  if (data.overEstimateItemCount > 0 && !isCbs) {
+    controlNotes.push(
+      `${formatFaNumber(data.overEstimateItemCount)} آیتم دارای تجاوز از مقدار برآورد پیمان است.`,
+    );
+  }
+  if (data.baseFallbackItemCount > 0 && !isCbs) {
+    controlNotes.push(
+      `${formatFaNumber(data.baseFallbackItemCount)} آیتم از فهرست‌بهای پایه قرارداد (خارج از برآورد اولیه و مجاز قراردادی) اجرا شده است.`,
+    );
+  }
+
+  // 1. Executive KPI Summary
+  const kpiHtml = `
+    <section class="keep-together block-gap">
+      <div class="section-bar">${formatFaNumber(sectionNum++)}. تراز کل تجمعی ${isCbs ? 'کارکرد' : 'ریزمتره'} پروژه</div>
+      <table class="formal-table summary-kpi-table">
+        <thead>
+          <tr>
+            <th>صورت‌جلسات مبنا</th>
+            <th>تعداد آیتم یکتا</th>
+            <th>تعداد کل ردیف متره</th>
+            ${
+              isCbs
+                ? `
+                  <th>جمع کل کارکرد (${escapeHtml(currency)})</th>
+                  <th>درصد تحقق مالی از پیمان</th>
+                `
+                : `
+                  <th>جمع پایه / خام (${escapeHtml(currency)})</th>
+                  <th>ضریب موثر میانگین</th>
+                  <th>جمع کل با ضرایب (${escapeHtml(currency)})</th>
+                  <th>نسبت به برآورد پیمان</th>
+                `
+            }
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="num-cell strong">${formatFaNumber(data.includedMinuteCount)}</td>
+            <td class="num-cell strong">${formatFaNumber(data.uniqueItemCount)}</td>
+            <td class="num-cell strong">${formatFaNumber(data.totalRowCount)}${data.deductionRowCount > 0 ? ` (${formatFaNumber(data.deductionRowCount)} کسر)` : ''}</td>
+            ${
+              isCbs
+                ? `
+                  <td class="num-cell strong">${formatFaCurrency(data.totalWithCoeff)}</td>
+                  <td class="num-cell strong">${contractBudgetSafe > 0 ? `${formatFaNumber(financialConsumptionPct, 1)}٪` : '---'}</td>
+                `
+                : `
+                  <td class="num-cell strong">${formatFaCurrency(data.totalRaw)}</td>
+                  <td class="num-cell">${formatFaNumber(data.avgMultiplier, 4)}</td>
+                  <td class="num-cell strong">${formatFaCurrency(data.totalWithCoeff)}</td>
+                  <td class="num-cell strong">${contractBudgetSafe > 0 ? `${formatFaNumber(financialConsumptionPct, 1)}٪` : '---'}</td>
+                `
+            }
+          </tr>
+        </tbody>
+      </table>
+      ${
+        !isCbs && data.heldNewPriceCount > 0
+          ? `<div style="margin-top: 5px; font-size: 7.5pt; color: #9f1239; background: #fff1f2; border: 1px solid #fecdd3; border-radius: 4px; padding: 5px 8px;"><strong>تفکیک قراردادی پرداخت (معلق قیمت جدید):</strong> مبلغ قابل پرداخت فعلی در صورت‌وضعیت: <strong class="num-inline">${formatFaCurrency(data.payableWithCoeff)}</strong> ${escapeHtml(currency)} (خام: <span class="num-inline">${formatFaCurrency(data.payableRaw)}</span>) &nbsp;|&nbsp; مبلغ معلق تا تصویب قیمت جدید (${formatFaNumber(data.heldNewPriceCount)} ردیف): <strong class="num-inline">${formatFaCurrency(data.heldNewPriceWithCoeff)}</strong> ${escapeHtml(currency)} (خام: <span class="num-inline">${formatFaCurrency(data.heldNewPriceRaw)}</span>)</div>`
+          : ''
+      }
+      ${
+        controlNotes.length > 0
+          ? `<div style="margin-top: 5px; font-size: 7.4pt; color: #78350f; background: #fffbeb; border: 1px solid #fde68a; border-radius: 4px; padding: 4px 8px;">یادداشت کنترلی: ${controlNotes.map(escapeHtml).join(' | ')}</div>`
+          : ''
+      }
+      ${isCbs ? buildCostPlusTermsNoteHtml(project) : ''}
+    </section>
+  `;
+
+  // 2. Chapter Summary Table
+  const chapterSummaryHtml =
+    config.includeChapterSummary && data.chapterSummary.length > 0
+      ? `
+    <section class="keep-together block-gap">
+      <div class="section-bar">${formatFaNumber(sectionNum++)}. ${
+        isCbs
+          ? 'خلاصه تجمعی کارکرد به تفکیک سرفصل‌های ساختار شکست'
+          : 'خلاصه مالی تجمعی ریزمتره به تفکیک دفترچه و فصل فهرست‌بها'
+      }</div>
+      <table class="formal-table compact-table">
+        <thead>
+          <tr>
+            <th style="width: 5%;">ردیف</th>
+            ${data.hasMultiplePriceLists ? `<th style="width: 22%; text-align: right;">دفترچه / رشته</th>` : ''}
+            <th style="text-align: right;">${isCbs ? 'سرفصل ساختار شکست' : 'فصل فهرست‌بها'}</th>
+            <th style="width: 9%;">آیتم یکتا</th>
+            <th style="width: 9%;">ردیف متره</th>
+            ${
+              isCbs
+                ? `<th style="width: 22%;">جمع کل کارکرد (${escapeHtml(currency)})</th>`
+                : `
+                  <th style="width: 17%;">جمع پایه / خام (${escapeHtml(currency)})</th>
+                  <th style="width: 18%;">جمع با ضرایب (${escapeHtml(currency)})</th>
+                `
+            }
+            <th style="width: 9%;">سهم ریالی</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${data.chapterSummary
+            .map(
+              (ch, idx) => `
+            <tr>
+              <td class="num-cell">${formatFaNumber(idx + 1)}</td>
+              ${
+                data.hasMultiplePriceLists
+                  ? `<td style="text-align: right;">${escapeHtml(ch.priceListTitle)}</td>`
+                  : ''
+              }
+              <td style="text-align: right; font-weight: 700;">${escapeHtml(ch.chapterTitle)}</td>
+              <td class="num-cell">${formatFaNumber(ch.uniqueItemCount)}</td>
+              <td class="num-cell">${formatFaNumber(ch.rowCount)}</td>
+              ${
+                isCbs
+                  ? `<td class="num-cell strong">${formatFaCurrency(ch.coeffTotal)}</td>`
+                  : `
+                    <td class="num-cell">${formatFaCurrency(ch.rawTotal)}</td>
+                    <td class="num-cell strong">${formatFaCurrency(ch.coeffTotal)}</td>
+                  `
+              }
+              <td class="num-cell">${formatFaNumber(ch.sharePercent, 1)}٪</td>
+            </tr>
+          `,
+            )
+            .join('')}
+        </tbody>
+        <tfoot class="subtotal-footer">
+          <tr class="grand-row">
+            <td colspan="${data.hasMultiplePriceLists ? 3 : 2}" style="text-align: left;">جمع کل تجمعی پروژه:</td>
+            <td class="num-cell">${formatFaNumber(data.uniqueItemCount)}</td>
+            <td class="num-cell">${formatFaNumber(data.totalRowCount)}</td>
+            ${
+              isCbs
+                ? `<td class="num-cell">${formatFaCurrency(data.totalWithCoeff)}</td>`
+                : `
+                  <td class="num-cell">${formatFaCurrency(data.totalRaw)}</td>
+                  <td class="num-cell">${formatFaCurrency(data.totalWithCoeff)}</td>
+                `
+            }
+            <td class="num-cell">۱۰۰٫۰٪</td>
+          </tr>
+        </tfoot>
+      </table>
+    </section>
+  `
+      : '';
+
+  // 3. Detailed / Aggregated Tables grouped by PriceList -> Chapter
+  const showEstimateCols = config.includeEstimateComparison && !isCbs;
+  const showAuditCols = config.includeAuditColumns && data.hasAudit;
+  const showDimCols = config.includeDimensions && !isCbs && !isAggregated;
+
+  const tablesHtml =
+    data.priceLists.length === 0
+      ? `<div class="empty-box">هیچ ردیف ریزمتره‌ای با فیلترهای انتخاب‌شده یافت نشد.</div>`
+      : data.priceLists
+          .map((pl) => {
+            const plBanner = `
+              <div class="section-bar" style="margin-top: 10px;">
+                ${formatFaNumber(sectionNum++)}. ${escapeHtml(pl.priceListTitle)} — (${formatFaNumber(pl.uniqueItemCount)} آیتم یکتا / ${formatFaNumber(pl.rowCount)} ردیف متره)
+              </div>
+            `;
+
+            const chaptersHtml = pl.chapters
+              .map((ch) => {
+                if (isAggregated) {
+                  // Aggregated Item-by-Item View (NO heterogeneous unit summation in footer!)
+                  const colCountBeforeMoney =
+                    5 + (showEstimateCols ? 2 : 0) + (showAuditCols ? 1 : 0);
+
+                  return `
+                    <div class="block-gap" style="margin-top: 6px;">
+                      <div style="font-size: 8.2pt; font-weight: 800; color: #1e293b; background: #f1f5f9; border: 1px solid #cbd5e1; border-bottom: 0; padding: 4px 8px; display: flex; justify-content: space-between;">
+                        <span>${escapeHtml(ch.chapterTitle)}${!isCbs && Math.abs(ch.chapterCoeff - 1) > 0.0001 ? ` (ضریب فصل: ${formatFaNumber(ch.chapterCoeff, 3)})` : ''}</span>
+                        <span style="font-weight: 700; color: #475569;">${formatFaNumber(ch.uniqueItemCount)} آیتم | ${formatFaNumber(ch.rowCount)} ردیف</span>
+                      </div>
+                      <table class="formal-table detail-table">
+                        <thead>
+                          <tr>
+                            <th style="width: 3.5%;">ردیف</th>
+                            <th style="width: 8%;">کد آیتم</th>
+                            <th style="text-align: right;">شرح ردیف و صورت‌جلسات مرجع</th>
+                            <th style="width: 5.5%;">واحد</th>
+                            <th style="width: 8%;">مقدار تجمعی</th>
+                            ${
+                              showEstimateCols
+                                ? `
+                                  <th style="width: 7.5%;">مقدار برآورد</th>
+                                  <th style="width: 6.5%;">درصد جذب</th>
+                                `
+                                : ''
+                            }
+                            ${showAuditCols ? `<th style="width: 7.5%;">ادعای پیمانکار</th>` : ''}
+                            <th style="width: 9.5%;">بهای واحد (${escapeHtml(currency)})</th>
+                            ${
+                              isCbs
+                                ? `<th style="width: 11.5%;">جمع کارکرد (${escapeHtml(currency)})</th>`
+                                : `
+                                  <th style="width: 10.5%;">مبلغ پایه (${escapeHtml(currency)})</th>
+                                  <th style="width: 6%;">ضریب</th>
+                                  <th style="width: 11.5%;">مبلغ با ضرایب (${escapeHtml(currency)})</th>
+                                `
+                            }
+                          </tr>
+                        </thead>
+                        <tbody>
+                          ${ch.aggregatedItems
+                            .map((item, idx) => {
+                              const minsPreview =
+                                item.minuteNumbers.length > 6
+                                  ? `${item.minuteNumbers.slice(0, 6).join('، ')} و ${formatFaNumber(item.minuteNumbers.length - 6)} مورد دیگر`
+                                  : item.minuteNumbers.join('، ');
+                              const metaNotes: string[] = [];
+                              if (minsPreview) {
+                                metaNotes.push(
+                                  `ص.ج: ${escapeHtml(minsPreview)} (${formatFaNumber(item.rowCount)} ردیف)`,
+                                );
+                              }
+                              if (item.originTag !== 'CONTRACT_ESTIMATE') {
+                                metaNotes.push(escapeHtml(item.originLabel));
+                              }
+                              if (item.deductionCount > 0) {
+                                metaNotes.push(
+                                  `دارای ${formatFaNumber(item.deductionCount)} ردیف کاهشی/اصلاحی`,
+                                );
+                              }
+                              const pctText =
+                                item.consumptionPct !== null
+                                  ? `${formatFaNumber(item.consumptionPct, 1)}٪`
+                                  : '---';
+                              const rowBgStyle =
+                                item.totalQty < 0
+                                  ? ' style="color: #991b1b; background: #fef2f2;"'
+                                  : item.isOverEstimate
+                                    ? ' style="background: #fffbeb;"'
+                                    : '';
+
+                              return `
+                                <tr${rowBgStyle}>
+                                  <td class="num-cell">${formatFaNumber(idx + 1)}</td>
+                                  <td class="num-cell strong" dir="ltr">${escapeHtml(item.code)}</td>
+                                  <td class="desc-cell">
+                                    <div>${escapeHtml(item.description)}</div>
+                                    ${
+                                      metaNotes.length > 0
+                                        ? `<div class="row-subnote">${metaNotes.join(' | ')}</div>`
+                                        : ''
+                                    }
+                                  </td>
+                                  <td class="center-cell">${escapeHtml(item.unit)}</td>
+                                  <td class="num-cell strong" dir="ltr">${item.formattedTotalValue || formatFaNumber(item.totalQty, 2)}</td>
+                                  ${
+                                    showEstimateCols
+                                      ? `
+                                        <td class="num-cell" dir="ltr">${item.estimateQty !== null ? formatFaNumber(item.estimateQty, 2) : '---'}</td>
+                                        <td class="num-cell${item.isOverEstimate ? ' strong' : ''}" style="${item.isOverEstimate ? 'color:#b45309;' : ''}">${pctText}</td>
+                                      `
+                                      : ''
+                                  }
+                                  ${
+                                    showAuditCols
+                                      ? `<td class="num-cell" dir="ltr">${item.hasAudit ? formatFaNumber(item.contractorQty, 2) : '---'}</td>`
+                                      : ''
+                                  }
+                                  <td class="num-cell">${formatFaCurrency(item.unitPrice)}</td>
+                                  ${
+                                    isCbs
+                                      ? `<td class="num-cell strong">${formatFaCurrency(item.coeffAmount)}</td>`
+                                      : `
+                                        <td class="num-cell">${formatFaCurrency(item.rawAmount)}</td>
+                                        <td class="num-cell">${formatFaNumber(item.effectiveMultiplier, 3)}</td>
+                                        <td class="num-cell strong">${formatFaCurrency(item.coeffAmount)}</td>
+                                      `
+                                  }
+                                </tr>
+                              `;
+                            })
+                            .join('')}
+                        </tbody>
+                        <tfoot class="subtotal-footer">
+                          <tr class="subtotal-row">
+                            <td colspan="${colCountBeforeMoney}" style="text-align: left;">جمع ریالی ${escapeHtml(ch.chapterTitle)} (${formatFaNumber(ch.uniqueItemCount)} آیتم یکتا / ${formatFaNumber(ch.rowCount)} ردیف):</td>
+                            <td class="center-cell">---</td>
+                            ${
+                              isCbs
+                                ? `<td class="num-cell strong">${formatFaCurrency(ch.coeffTotal)}</td>`
+                                : `
+                                  <td class="num-cell">${formatFaCurrency(ch.rawTotal)}</td>
+                                  <td class="center-cell">---</td>
+                                  <td class="num-cell strong">${formatFaCurrency(ch.coeffTotal)}</td>
+                                `
+                            }
+                          </tr>
+                        </tfoot>
+                      </table>
+                    </div>
+                  `;
+                }
+
+                // Detailed Book View (grouped by PriceList -> Chapter -> individual Riz Metreh rows with minute number & dimensions)
+                const colCountBeforeUnitPrice =
+                  6 + (showDimCols ? 5 : 0);
+                return `
+                  <div class="block-gap" style="margin-top: 6px;">
+                    <div style="font-size: 8.2pt; font-weight: 800; color: #1e293b; background: #f1f5f9; border: 1px solid #cbd5e1; border-bottom: 0; padding: 4px 8px; display: flex; justify-content: space-between;">
+                      <span>${escapeHtml(ch.chapterTitle)}</span>
+                      <span style="font-weight: 700; color: #475569;">${formatFaNumber(ch.rowCount)} ردیف متره</span>
+                    </div>
+                    <table class="formal-table detail-table">
+                      <thead>
+                        <tr>
+                          <th style="width: 3.5%;">ردیف</th>
+                          <th style="width: 6.5%;">ش.ص.ج</th>
+                          <th style="width: 7.5%;">کد آیتم</th>
+                          <th style="text-align: right;">شرح عملیات و موقعیت</th>
+                          <th style="width: 5%;">واحد</th>
+                          ${
+                            showDimCols
+                              ? `
+                                <th style="width: 4.5%;">تعداد</th>
+                                <th style="width: 4.8%;">طول</th>
+                                <th style="width: 4.8%;">عرض</th>
+                                <th style="width: 4.8%;">ارتفاع</th>
+                                <th style="width: 4.5%;">ضریب</th>
+                              `
+                              : ''
+                          }
+                          <th style="width: 7%;">مقدار جزئی</th>
+                          <th style="width: 8.5%;">بهای واحد</th>
+                          ${
+                            isCbs
+                              ? `<th style="width: 11%;">مبلغ کارکرد (${escapeHtml(currency)})</th>`
+                              : `
+                                <th style="width: 9.5%;">مبلغ پایه</th>
+                                <th style="width: 10.5%;">مبلغ با ضرایب (${escapeHtml(currency)})</th>
+                              `
+                          }
+                        </tr>
+                      </thead>
+                      <tbody>
+                        ${ch.detailedRows
+                          .map((r, idx) => {
+                            const subParts: string[] = [];
+                            if (r.minuteLocation) subParts.push(`موقعیت: ${escapeHtml(r.minuteLocation)}`);
+                            if (r.minuteDate && r.minuteDate !== '---') subParts.push(`تاریخ: ${escapeHtml(r.minuteDate)}`);
+                            if (r.isDeduction) subParts.push('کسر متره');
+                            return `
+                              <tr${r.isDeduction ? ' style="color: #991b1b; background: #fef2f2;"' : ''}>
+                                <td class="num-cell">${formatFaNumber(idx + 1)}</td>
+                                <td class="num-cell strong">${escapeHtml(r.minuteNumber)}</td>
+                                <td class="num-cell strong" dir="ltr">${escapeHtml(r.code)}</td>
+                                <td class="desc-cell">
+                                  <div>${escapeHtml(r.description)}</div>
+                                  ${
+                                    subParts.length > 0
+                                      ? `<div class="row-subnote">${subParts.join(' | ')}</div>`
+                                      : ''
+                                  }
+                                </td>
+                                <td class="center-cell">${escapeHtml(r.unit)}</td>
+                                ${
+                                  showDimCols
+                                    ? `
+                                      <td class="num-cell">${r.count ? formatFaNumber(r.count, 2) : '---'}</td>
+                                      <td class="num-cell">${r.length ? formatFaNumber(r.length, 2) : '---'}</td>
+                                      <td class="num-cell">${r.width ? formatFaNumber(r.width, 2) : '---'}</td>
+                                      <td class="num-cell">${r.height ? formatFaNumber(r.height, 2) : '---'}</td>
+                                      <td class="num-cell">${Math.abs(r.metreMultiplier - 1) > 0.0001 ? formatFaNumber(r.metreMultiplier, 2) : '۱'}</td>
+                                    `
+                                    : ''
+                                }
+                                <td class="num-cell strong" dir="ltr">${r.formattedFinalValue || formatFaNumber(r.finalQty, 2)}</td>
+                                <td class="num-cell">${formatFaCurrency(r.unitPrice)}</td>
+                                ${
+                                  isCbs
+                                    ? `<td class="num-cell strong">${formatFaCurrency(r.coeffAmount)}</td>`
+                                    : `
+                                      <td class="num-cell">${formatFaCurrency(r.rawAmount)}</td>
+                                      <td class="num-cell strong">${formatFaCurrency(r.coeffAmount)}</td>
+                                    `
+                                }
+                              </tr>
+                            `;
+                          })
+                          .join('')}
+                      </tbody>
+                      <tfoot class="subtotal-footer">
+                        <tr class="subtotal-row">
+                          <td colspan="${colCountBeforeUnitPrice}" style="text-align: left;">جمع ریالی ${escapeHtml(ch.chapterTitle)} (${formatFaNumber(ch.rowCount)} ردیف):</td>
+                          <td class="center-cell">---</td>
+                          ${
+                            isCbs
+                              ? `<td class="num-cell strong">${formatFaCurrency(ch.coeffTotal)}</td>`
+                              : `
+                                <td class="num-cell">${formatFaCurrency(ch.rawTotal)}</td>
+                                <td class="num-cell strong">${formatFaCurrency(ch.coeffTotal)}</td>
+                              `
+                          }
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                `;
+              })
+              .join('');
+
+            const plFooter =
+              data.hasMultiplePriceLists
+                ? `
+                  <table class="formal-table compact-table" style="margin-top: 4px;">
+                    <tbody>
+                      <tr class="grand-row">
+                        <td style="text-align: right; font-weight: 800;">جمع کل ${escapeHtml(pl.priceListTitle)} (${formatFaNumber(pl.uniqueItemCount)} آیتم یکتا / ${formatFaNumber(pl.rowCount)} ردیف)</td>
+                        ${
+                          isCbs
+                            ? `<td class="num-cell strong" style="width: 24%;">${formatFaCurrency(pl.coeffTotal)} ${escapeHtml(currency)}</td>`
+                            : `
+                              <td class="num-cell" style="width: 22%;">پایه: ${formatFaCurrency(pl.rawTotal)}</td>
+                              <td class="num-cell strong" style="width: 26%;">با ضرایب: ${formatFaCurrency(pl.coeffTotal)} ${escapeHtml(currency)}</td>
+                            `
+                        }
+                      </tr>
+                    </tbody>
+                  </table>
+                `
+                : '';
+
+            return `<section class="block-gap">${plBanner}${chaptersHtml}${plFooter}</section>`;
+          })
+          .join('');
+
+  // 4. Grand Total Strip
+  const grandStripHtml =
+    data.totalRowCount > 0
+      ? `
+    <section class="keep-together block-gap" style="margin-top: 8px;">
+      <table class="formal-table compact-table">
+        <tbody>
+          <tr class="grand-row">
+            <td style="text-align: right; font-weight: 900;">جمع کل نهایی گزارش تجمعی ریزمتره پروژه (${formatFaNumber(data.includedMinuteCount)} صورت‌جلسه / ${formatFaNumber(data.uniqueItemCount)} آیتم یکتا / ${formatFaNumber(data.totalRowCount)} ردیف)</td>
+            ${
+              isCbs
+                ? `<td class="num-cell strong" style="width: 26%;">${formatFaCurrency(data.totalWithCoeff)} ${escapeHtml(currency)}</td>`
+                : `
+                  <td class="num-cell" style="width: 22%;">جمع خام: ${formatFaCurrency(data.totalRaw)}</td>
+                  <td class="num-cell strong" style="width: 26%;">جمع با ضرایب: ${formatFaCurrency(data.totalWithCoeff)} ${escapeHtml(currency)}</td>
+                `
+            }
+          </tr>
+        </tbody>
+      </table>
+    </section>
+  `
+      : '';
+
+  const innerSectionsHtml = `
+    ${kpiHtml}
+    ${chapterSummaryHtml}
+    ${tablesHtml}
+    ${grandStripHtml}
+  `;
+
+  return assembleOfficialReportParts({
+    project,
+    reportTitle,
+    subTitle,
+    docCode,
+    scopeText: scopeParts.join(' · '),
+    orientation: config.orientation,
+    innerSectionsHtml,
+    signatories: data.signatories,
+  });
+};
+
+export const exportCumulativeMetreCsv = (
+  project: Project | undefined,
+  data: CumulativeMetreComputedData,
+  config: CumulativeMetreReportConfig,
+): void => {
+  const safeProj = (project?.title || 'project').replace(/[^\w\u0600-\u06FF-]+/g, '_');
+  const isCbs = data.isCbs || isBreakdownContractProject(project);
+
+  if (config.viewMode === 'AGGREGATED_ITEMS') {
+    if (isCbs) {
+      const headers = [
+        'ردیف',
+        'بخش کلان ساختار شکست',
+        'سرفصل ساختار شکست',
+        'کد ساختار شکست',
+        'شرح بسته کاری',
+        'مبنا / واحد',
+        'تعداد ردیف کارکرد',
+        'صورت‌جلسات مرجع',
+        'مقدار / درصد تجمعی',
+        'ارزش واحد / درصد (ریال)',
+        'جمع کارکرد (ریال)',
+      ];
+      const lines = [headers.map(escapeCsvCell).join(',')];
+      data.allAggregatedItems.forEach((item, idx) => {
+        lines.push(
+          [
+            idx + 1,
+            item.priceListTitle,
+            item.chapterTitle,
+            item.code,
+            item.description,
+            item.isPercentBasis ? 'درصد وزنی' : item.unit,
+            item.rowCount,
+            item.minuteNumbers.join(' / '),
+            item.isPercentBasis ? `${Number(item.totalQty.toFixed(2))}%` : Number(item.totalQty.toFixed(3)),
+            Math.round(item.unitPrice),
+            Math.round(item.coeffAmount),
+          ]
+            .map(escapeCsvCell)
+            .join(','),
+        );
+      });
+      lines.push(
+        [
+          '',
+          'جمع کل تجمعی ساختار شکست',
+          '',
+          '',
+          `${data.uniqueItemCount} بسته یکتا`,
+          '',
+          data.totalRowCount,
+          `${data.includedMinuteCount} صورت‌جلسه`,
+          '',
+          '',
+          Math.round(data.totalWithCoeff),
+        ]
+          .map(escapeCsvCell)
+          .join(','),
+      );
+      downloadCsv(`Cumulative_CBS_Aggregated_${safeProj}.csv`, lines);
+      return;
+    }
+
+    const headers = [
+      'ردیف',
+      'دفترچه / رشته',
+      'فصل',
+      'کد آیتم',
+      'شرح آیتم',
+      'واحد',
+      'منشا قراردادی',
+      'تعداد ردیف متره',
+      'صورت‌جلسات مرجع',
+      'مقدار تجمعی',
+      'مقدار برآورد پیمان',
+      'درصد جذب برآورد',
+      'بهای واحد (ریال)',
+      'مبلغ پایه / خام (ریال)',
+      'ضریب موثر',
+      'مبلغ با ضرایب (ریال)',
+    ];
+    const lines = [headers.map(escapeCsvCell).join(',')];
+    data.allAggregatedItems.forEach((item, idx) => {
+      lines.push(
+        [
+          idx + 1,
+          item.priceListTitle,
+          item.chapterTitle,
+          item.code,
+          item.description,
+          item.unit,
+          item.originLabel,
+          item.rowCount,
+          item.minuteNumbers.join(' / '),
+          Number(item.totalQty.toFixed(3)),
+          item.estimateQty !== null ? Number(item.estimateQty.toFixed(3)) : '',
+          item.consumptionPct !== null ? `${item.consumptionPct.toFixed(1)}%` : '',
+          Math.round(item.unitPrice),
+          Math.round(item.rawAmount),
+          item.effectiveMultiplier.toFixed(4),
+          Math.round(item.coeffAmount),
+        ]
+          .map(escapeCsvCell)
+          .join(','),
+      );
+    });
+    lines.push(
+      [
+        '',
+        'جمع کل تجمعی ریزمتره',
+        '',
+        '',
+        `${data.uniqueItemCount} آیتم یکتا`,
+        '',
+        '',
+        data.totalRowCount,
+        `${data.includedMinuteCount} صورت‌جلسه`,
+        '',
+        '',
+        '',
+        '',
+        Math.round(data.totalRaw),
+        data.avgMultiplier.toFixed(4),
+        Math.round(data.totalWithCoeff),
+      ]
+        .map(escapeCsvCell)
+        .join(','),
+    );
+    downloadCsv(`Cumulative_RizMetreh_Aggregated_${safeProj}.csv`, lines);
+    return;
+  }
+
+  if (isCbs) {
+    const headers = [
+      'ردیف',
+      'بخش کلان ساختار شکست',
+      'سرفصل ساختار شکست',
+      'شماره صورت‌جلسه',
+      'تاریخ صورت‌جلسه',
+      'موقعیت',
+      'کد ساختار شکست',
+      'شرح ردیف کارکرد',
+      'مبنا / واحد',
+      'پیشرفت / مقدار کارکرد',
+      'ارزش واحد / درصد (ریال)',
+      'جمع کارکرد (ریال)',
+    ];
+    const lines = [headers.map(escapeCsvCell).join(',')];
+    data.allDetailedRows.forEach((r, idx) => {
+      lines.push(
+        [
+          idx + 1,
+          r.priceListTitle,
+          r.chapterTitle,
+          r.minuteNumber,
+          r.minuteDate,
+          r.minuteLocation,
+          r.code,
+          r.description,
+          r.isPercentBasis ? 'درصد وزنی' : r.unit,
+          r.isPercentBasis ? `${Number(r.finalQty.toFixed(2))}%` : Number(r.finalQty.toFixed(3)),
+          Math.round(r.unitPrice),
+          Math.round(r.coeffAmount),
+        ]
+          .map(escapeCsvCell)
+          .join(','),
+      );
+    });
+    lines.push(
+      [
+        '',
+        'جمع کل ردیف‌های کارکرد ساختار شکست',
+        '',
+        '',
+        '',
+        '',
+        '',
+        `${data.totalRowCount} ردیف`,
+        '',
+        '',
+        '',
+        Math.round(data.totalWithCoeff),
+      ]
+        .map(escapeCsvCell)
+        .join(','),
+    );
+    downloadCsv(`Cumulative_CBS_Detailed_${safeProj}.csv`, lines);
+    return;
+  }
+
+  const headers = [
+    'ردیف',
+    'دفترچه / رشته',
+    'فصل',
+    'شماره صورت‌جلسه',
+    'تاریخ صورت‌جلسه',
+    'موقعیت',
+    'کد آیتم',
+    'شرح ردیف',
+    'واحد',
+    'تعداد',
+    'طول',
+    'عرض',
+    'ارتفاع',
+    'ضریب متره',
+    'مقدار جزئی',
+    'بهای واحد (ریال)',
+    'مبلغ پایه / خام (ریال)',
+    'ضریب موثر',
+    'مبلغ با ضرایب (ریال)',
+  ];
+  const lines = [headers.map(escapeCsvCell).join(',')];
+  data.allDetailedRows.forEach((r, idx) => {
+    lines.push(
+      [
+        idx + 1,
+        r.priceListTitle,
+        r.chapterTitle,
+        r.minuteNumber,
+        r.minuteDate,
+        r.minuteLocation,
+        r.code,
+        r.description,
+        r.unit,
+        r.count,
+        r.length,
+        r.width,
+        r.height,
+        r.metreMultiplier,
+        Number(r.finalQty.toFixed(3)),
+        Math.round(r.unitPrice),
+        Math.round(r.rawAmount),
+        r.effectiveMultiplier.toFixed(4),
+        Math.round(r.coeffAmount),
+      ]
+        .map(escapeCsvCell)
+        .join(','),
+    );
+  });
+  lines.push(
+    [
+      '',
+      'جمع کل ریزمتره',
+      '',
+      '',
+      '',
+      '',
+      '',
+      `${data.totalRowCount} ردیف`,
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      Math.round(data.totalRaw),
+      data.avgMultiplier.toFixed(4),
+      Math.round(data.totalWithCoeff),
+    ]
+      .map(escapeCsvCell)
+      .join(','),
+  );
+  downloadCsv(`Cumulative_RizMetreh_Detailed_${safeProj}.csv`, lines);
 };

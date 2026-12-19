@@ -34,6 +34,13 @@ import {
   Stamp,
   Link2,
   ListChecks,
+  Check,
+  CheckCheck,
+  Clock,
+  Inbox,
+  RotateCcw,
+  BarChart3,
+  Copy,
 } from 'lucide-react';
 import {
   Project,
@@ -54,6 +61,11 @@ import { HRService } from '../services/hrService';
 import { HseService } from '../services/hseService';
 import { DccService } from '../services/dccService';
 import { DatabaseBackupService } from '../services/databaseBackupService';
+import {
+  buildBreakdownWorkPackages,
+  findMatchingBreakdownPackage,
+  isBreakdownProjectType,
+} from '../services/minutesMetreService';
 import { ShamsiDatePicker } from '../components/ShamsiDatePicker';
 import { formatUserDisplayFormal } from '../src/utils/userFormatter';
 import WorkPermitsOfficialPrintModal, {
@@ -68,6 +80,7 @@ import {
   WorkflowActionToolbar,
   WorkflowPipelineStepper,
 } from '../src/components/workflow/WorkflowCustodyBadge';
+import { appToast } from '../components/ui';
 
 export interface PermitCategoryConfig {
   id: WorkPermitCategory;
@@ -364,6 +377,43 @@ const normalizeShamsiDateNum = (dateStr?: string): number => {
   return parts[0] * 10000 + parts[1] * 100 + parts[2];
 };
 
+const gregorianToJalali = (gy: number, gm: number, gd: number): [number, number, number] => {
+  const gdm = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+  let jy = gy <= 1600 ? 0 : 979;
+  gy -= gy <= 1600 ? 621 : 1600;
+  const gy2 = gm > 2 ? gy + 1 : gy;
+  let days =
+    365 * gy +
+    Math.floor((gy2 + 3) / 4) -
+    Math.floor((gy2 + 99) / 100) +
+    Math.floor((gy2 + 399) / 400) -
+    80 +
+    gd +
+    gdm[gm - 1];
+  jy += 33 * Math.floor(days / 12053);
+  days %= 12053;
+  jy += 4 * Math.floor(days / 1461);
+  days %= 1461;
+  if (days > 365) {
+    jy += Math.floor((days - 1) / 365);
+    days = (days - 1) % 365;
+  }
+  const jm = days < 186 ? 1 + Math.floor(days / 31) : 7 + Math.floor((days - 186) / 30);
+  const jd = 1 + (days < 186 ? days % 31 : (days - 186) % 30);
+  return [jy, jm, jd];
+};
+
+const getTodayShamsi = (): string => {
+  const now = new Date();
+  const [jy, jm, jd] = gregorianToJalali(now.getFullYear(), now.getMonth() + 1, now.getDate());
+  return `${jy}/${String(jm).padStart(2, '0')}/${String(jd).padStart(2, '0')}`;
+};
+
+const getCurrentTimeHHMM = (): string => {
+  const now = new Date();
+  return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+};
+
 const parseTimeMinutes = (t?: string, fallbackMins = 1020): number => {
   const clean = toEngDigits(t).trim();
   const m = clean.match(/^(\d{1,2}):(\d{2})$/);
@@ -371,8 +421,34 @@ const parseTimeMinutes = (t?: string, fallbackMins = 1020): number => {
   return Number(m[1]) * 60 + Number(m[2]);
 };
 
+const shamsiToSerialDays = (dateStr?: string): number | null => {
+  const clean = toEngDigits(dateStr).replace(/[^\d/]/g, '').trim();
+  const parts = clean.split('/').map((p) => parseInt(p, 10) || 0);
+  if (parts.length !== 3 || parts[0] < 1300 || parts[1] < 1 || parts[1] > 12 || parts[2] < 1 || parts[2] > 31) {
+    return null;
+  }
+  const [jy, jm, jd] = parts;
+  const epbase = jy - (jy >= 0 ? 474 : 473);
+  const epyear = 474 + (epbase % 2820);
+  return (
+    jd +
+    (jm <= 7 ? (jm - 1) * 31 : (jm - 1) * 30 + 6) +
+    Math.floor((epyear * 682 - 110) / 2816) +
+    (epyear - 1) * 365 +
+    Math.floor(epbase / 2820) * 1029983
+  );
+};
+
+export const computeRemainingDaysToPermitEnd = (p: WorkPermit): number | null => {
+  const todaySerial = shamsiToSerialDays(getTodayShamsi());
+  const endSerial = shamsiToSerialDays(p.endDate || p.date);
+  if (todaySerial === null || endSerial === null) return null;
+  return endSerial - todaySerial;
+};
+
 export type EffectivePermitValidity =
   | 'VALID'
+  | 'NOT_STARTED'
   | 'EXPIRING_SOON'
   | 'EXTENDED'
   | 'EXPIRED'
@@ -381,29 +457,32 @@ export type EffectivePermitValidity =
 
 export const computeEffectivePermitValidity = (p: WorkPermit): EffectivePermitValidity => {
   if (p.closeOut?.isClosed || p.validityStatus === 'CLOSED') return 'CLOSED';
-  if (p.validityStatus === 'SUSPENDED' || p.suspensionReason) return 'SUSPENDED';
+  if (p.validityStatus === 'SUSPENDED') return 'SUSPENDED';
   if (p.validityStatus === 'EXPIRED') return 'EXPIRED';
 
-  const todayStr = new Date().toLocaleDateString('fa-IR');
-  const todayNum = normalizeShamsiDateNum(todayStr);
-  const permitEndNum = normalizeShamsiDateNum(p.endDate || p.date);
+  const todaySerial = shamsiToSerialDays(getTodayShamsi());
+  const startSerial = shamsiToSerialDays(p.date);
+  const daysRemaining = computeRemainingDaysToPermitEnd(p);
   const now = new Date();
   const nowMinutes = now.getHours() * 60 + now.getMinutes();
   const endMinutes = parseTimeMinutes(p.endTime, 17 * 60);
 
-  if (permitEndNum > 0 && todayNum > 0) {
-    if (permitEndNum < todayNum) return 'EXPIRED';
-    if (permitEndNum === todayNum) {
-      if (nowMinutes > endMinutes) return 'EXPIRED';
-      if (endMinutes - nowMinutes <= 60) return 'EXPIRING_SOON';
+  if (daysRemaining !== null) {
+    if (daysRemaining < 0) return 'EXPIRED';
+    if (todaySerial !== null && startSerial !== null && startSerial > todaySerial) {
+      return 'NOT_STARTED';
     }
+    if (daysRemaining === 0 && nowMinutes > endMinutes) return 'EXPIRED';
+    // When 2 days or less remain to the end of the permit's validity window, mark as EXPIRING_SOON
+    if (daysRemaining >= 0 && daysRemaining <= 2) return 'EXPIRING_SOON';
   }
   return p.validityStatus === 'EXTENDED' ? 'EXTENDED' : 'VALID';
 };
 
 const VALIDITY_META: Record<EffectivePermitValidity, { label: string; style: string }> = {
   VALID: { label: 'معتبر و مجاز به اجرا', style: 'text-emerald-800 bg-emerald-50 border-emerald-200' },
-  EXPIRING_SOON: { label: 'نزدیک به انقضا', style: 'text-amber-800 bg-amber-50 border-amber-300' },
+  NOT_STARTED: { label: 'در انتظار شروع اعتبار', style: 'text-indigo-800 bg-indigo-50 border-indigo-200' },
+  EXPIRING_SOON: { label: '۲ روز یا کمتر تا انقضا', style: 'text-amber-800 bg-amber-50 border-amber-300' },
   EXTENDED: { label: 'تمدید شده', style: 'text-sky-800 bg-sky-50 border-sky-200' },
   EXPIRED: { label: 'منقضی شده', style: 'text-rose-800 bg-rose-50 border-rose-200' },
   SUSPENDED: { label: 'متوقف (Hold)', style: 'text-rose-900 bg-rose-100 border-rose-300' },
@@ -469,25 +548,41 @@ export const detectUserExplicitDisciplines = (user: SystemUser): string[] => {
   return matched;
 };
 
-export const isUserSiteOrProjectManager = (user?: SystemUser | null): boolean => {
+export const isUserSiteManager = (user?: SystemUser | null): boolean => {
   if (!user) return false;
-  if (user.role === 'SYSTEM_ADMIN' || user.role === 'ORG_ADMIN' || user.role === 'ORG_MANAGER') {
-    return true;
-  }
   const hrProfile = HRService.getUserHRProfile(user);
   const combined = `${normPersian(hrProfile?.personnel?.jobTitle || user.jobTitle)} ${normPersian(
     hrProfile?.personnel?.jobLevel || user.jobLevel,
   )}`;
   return (
-    combined.includes('مدیر پروژه') ||
     combined.includes('سرپرست کارگاه') ||
     combined.includes('رئیس کارگاه') ||
     combined.includes('مدیر کارگاه') ||
     combined.includes('سرپرست نظارت') ||
     combined.includes('رئیس دستگاه نظارت') ||
     combined.includes('سرپرست دستگاه نظارت') ||
-    combined.includes('مدیر طرح')
+    combined.includes('ناظر مقیم')
   );
+};
+
+export const isUserProjectManager = (user?: SystemUser | null): boolean => {
+  if (!user) return false;
+  const hrProfile = HRService.getUserHRProfile(user);
+  const combined = `${normPersian(hrProfile?.personnel?.jobTitle || user.jobTitle)} ${normPersian(
+    hrProfile?.personnel?.jobLevel || user.jobLevel,
+  )}`;
+  return (
+    combined.includes('مدیر پروژه') ||
+    combined.includes('مدیر طرح') ||
+    user.role === 'ORG_ADMIN' ||
+    user.role === 'ORG_MANAGER'
+  );
+};
+
+export const isUserSiteOrProjectManager = (user?: SystemUser | null): boolean => {
+  if (!user) return false;
+  if (user.role === 'SYSTEM_ADMIN') return true;
+  return isUserSiteManager(user) || isUserProjectManager(user);
 };
 
 export interface WorkPermitsTabProps {
@@ -541,6 +636,8 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
   const persistConsultantChecklists = useCallback((next: ConsultantChecklistTemplate[]) => {
     setConsultantChecklists(next);
     localStorage.setItem('hamyar_permit_consultant_checklists', JSON.stringify(next));
+    window.dispatchEvent(new Event('permits-updated'));
+    void DatabaseBackupService.flushPendingSync(['hamyar_permit_consultant_checklists']);
   }, []);
 
   const [hseSafePermits, setHseSafePermits] = useState<HseSafePermit[]>(() =>
@@ -552,6 +649,12 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
   const [estimates, setEstimates] = useState<any[]>(() =>
     loadSafeJson<any[]>('hamyar_estimates', []),
   );
+  const [mivRecords, setMivRecords] = useState<any[]>(() =>
+    loadSafeJson<any[]>('hamyar_mivs', []),
+  );
+  const [dailyReports, setDailyReports] = useState<any[]>(() =>
+    loadSafeJson<any[]>('hamyar_daily_reports', []),
+  );
   const [allSystemUsers, setAllSystemUsers] = useState<SystemUser[]>(() =>
     SystemAdminService.getUsers(),
   );
@@ -561,9 +664,18 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
     setHseSafePermits(HseService.getWorkPermits(selectedProjectId));
     setDccDocs(DccService.getApprovedOrLatestDrawings(selectedProjectId));
     setEstimates(loadSafeJson<any[]>('hamyar_estimates', []));
+    setMivRecords(loadSafeJson<any[]>('hamyar_mivs', []));
+    setDailyReports(loadSafeJson<any[]>('hamyar_daily_reports', []));
     setInternalCbsNodes(loadSafeJson<any[]>('hamyar_cbs_nodes', []));
     setAllSystemUsers(SystemAdminService.getUsers());
     setAllOrgs(SystemAdminService.getOrganizations());
+    const storedChecklists = loadSafeJson<ConsultantChecklistTemplate[]>(
+      'hamyar_permit_consultant_checklists',
+      [],
+    );
+    if (storedChecklists.length > 0) {
+      setConsultantChecklists(storedChecklists);
+    }
   }, [selectedProjectId]);
 
   useEffect(() => {
@@ -575,6 +687,11 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
       'cbs-nodes-updated',
       'drawings-updated',
       'dcc-documents-updated',
+      'materials-updated',
+      'miv-updated',
+      'daily-reports-updated',
+      'minutes-updated',
+      'metres-updated',
     ];
     evs.forEach((ev) => window.addEventListener(ev, refreshCrossRefs));
     return () => {
@@ -694,8 +811,10 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
   const isContractorOrAdmin =
     !currentUser || currentUser.role === 'SYSTEM_ADMIN' || userOrgType === OrganizationType.CONTRACTOR;
   const isConsultantOrAdmin =
-    currentUser?.role === 'SYSTEM_ADMIN' || userOrgType === OrganizationType.CONSULTANT;
-  const canCreate = propCanCreate !== undefined ? propCanCreate : isContractorOrAdmin;
+    !currentUser || currentUser.role === 'SYSTEM_ADMIN' || userOrgType === OrganizationType.CONSULTANT;
+  const isEmployerOrgUser =
+    Boolean(currentUser && currentUser.role !== 'SYSTEM_ADMIN' && userOrgType === OrganizationType.EMPLOYER);
+  const canCreate = !isEmployerOrgUser && (propCanCreate !== undefined ? propCanCreate : isContractorOrAdmin);
   const isCurrentUserSiteOrPM = useMemo(() => isUserSiteOrProjectManager(currentUser), [currentUser]);
 
   const currentUserDetectedDisciplines = useMemo(
@@ -739,11 +858,10 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
   );
 
   /**
-   * Filter eligible users in a given organization (CONTRACTOR or CONSULTANT) for a specific discipline.
+   * Resolve active project-scoped users for a given organization type (CONTRACTOR / CONSULTANT / EMPLOYER).
    */
-  const getEligibleOrgUsersForDiscipline = useCallback(
-    (orgTypeTarget: OrganizationType, disciplineKey: string): SystemUser[] => {
-      // Strictly scope to the participating organization for the selected project (or current user's org when matching type)
+  const getOrgScopedProjectUsers = useCallback(
+    (orgTypeTarget: OrganizationType): SystemUser[] => {
       const participating = SystemAdminService.resolveProjectParticipatingOrgs(
         currentProject || { id: selectedProjectId },
       );
@@ -767,7 +885,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
         targetOrgIds = allOrgs.filter((o) => o.type === orgTypeTarget).map((o) => o.id);
       }
 
-      const orgScopedUsers = allSystemUsers.filter(
+      return allSystemUsers.filter(
         (u) =>
           u.isActive !== false &&
           targetOrgIds.includes(u.orgId) &&
@@ -775,44 +893,65 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
             u.projectIds.length === 0 ||
             u.projectIds.includes(String(selectedProjectId))),
       );
+    },
+    [allOrgs, allSystemUsers, selectedProjectId, currentProject, currentUser],
+  );
 
-      // Prioritize subordinate non-manager specialists first so auto-selection never picks the PM/Site Manager
-      // while keeping ALL org experts selectable in the dropdown.
+  /**
+   * Fallback manager for any discipline where no specialist is assigned:
+   * Priority 1: Site Manager (`سرپرست کارگاه` / `سرپرست نظارت`)
+   * Priority 2: Project Manager (`مدیر پروژه`)
+   */
+  const getFallbackManagerForOrg = useCallback(
+    (orgTypeTarget: OrganizationType): SystemUser | undefined => {
+      const orgScopedUsers = getOrgScopedProjectUsers(orgTypeTarget);
+      const siteMgr = orgScopedUsers.find((u) => isUserSiteManager(u));
+      if (siteMgr) return siteMgr;
+      const projMgr = orgScopedUsers.find((u) => isUserProjectManager(u));
+      if (projMgr) return projMgr;
+      return orgScopedUsers.find((u) => isUserSiteOrProjectManager(u));
+    },
+    [getOrgScopedProjectUsers],
+  );
+
+  /**
+   * Filter eligible users in a given organization (CONTRACTOR or CONSULTANT) for a specific discipline.
+   * Lists specialists holding that explicit discipline first, followed by Site Manager (Priority 1)
+   * and Project Manager (Priority 2) as default/fallback authorities.
+   */
+  const getEligibleOrgUsersForDiscipline = useCallback(
+    (orgTypeTarget: OrganizationType, disciplineKey: string): SystemUser[] => {
+      const orgScopedUsers = getOrgScopedProjectUsers(orgTypeTarget);
+
       const exactNonManagers: SystemUser[] = [];
-      const generalNonManagers: SystemUser[] = [];
-      const otherNonManagers: SystemUser[] = [];
       const managersMatching: SystemUser[] = [];
-      const otherManagers: SystemUser[] = [];
+      const fallbackSiteManagers: SystemUser[] = [];
+      const fallbackProjectManagers: SystemUser[] = [];
 
       orgScopedUsers.forEach((u) => {
         const isMgr = isUserSiteOrProjectManager(u);
         const explicitDiscs = detectUserExplicitDisciplines(u);
-        if (!isMgr) {
-          if (explicitDiscs.includes(disciplineKey)) {
+        if (explicitDiscs.includes(disciplineKey)) {
+          if (!isMgr) {
             exactNonManagers.push(u);
-          } else if (explicitDiscs.length === 0) {
-            generalNonManagers.push(u);
           } else {
-            otherNonManagers.push(u);
-          }
-        } else {
-          if (explicitDiscs.includes(disciplineKey)) {
             managersMatching.push(u);
-          } else {
-            otherManagers.push(u);
           }
+        } else if (isUserSiteManager(u)) {
+          fallbackSiteManagers.push(u);
+        } else if (isUserProjectManager(u)) {
+          fallbackProjectManagers.push(u);
         }
       });
 
       return [
         ...exactNonManagers,
-        ...generalNonManagers,
-        ...otherNonManagers,
         ...managersMatching,
-        ...otherManagers,
+        ...fallbackSiteManagers,
+        ...fallbackProjectManagers,
       ];
     },
-    [allOrgs, allSystemUsers, selectedProjectId, currentProject, currentUser],
+    [getOrgScopedProjectUsers],
   );
 
   /**
@@ -919,38 +1058,42 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
         };
       }
 
-      // 1. Explicit manager assignment takes priority over job-title keyword lockout
-      //    so an expert explicitly chosen by their manager ALWAYS receives approval authority.
-      if (detail?.assignedUserId) {
-        if (detail.assignedUserId === currentUser.id) {
-          return { allowed: true, reason: 'ارجاع شده به شما جهت تایید دیسیپلین' };
-        }
-        return {
-          allowed: false,
-          reason: `ارجاع شده به: ${detail.assignedUserName || 'کارشناس دیگر'}`,
-        };
-      }
-
-      // 2. If unassigned, enforce specialty keyword matching
+      // 1. Hard Specialty Gate: Every non-manager user MUST have an explicit discipline matching `disciplineKey`
+      //    in their jobTitle/department before they can approve, even if their ID was previously assigned on the row!
       const explicitDiscs = detectUserExplicitDisciplines(currentUser);
-      if (explicitDiscs.length > 0 && !explicitDiscs.includes(disciplineKey)) {
-        const discMeta = PERMIT_DISCIPLINES.find((d) => d.key === disciplineKey);
+      const discMeta = PERMIT_DISCIPLINES.find((d) => d.key === disciplineKey);
+      if (!explicitDiscs.includes(disciplineKey)) {
         return {
           allowed: false,
-          reason: `قفل تخصصی: تخصص شما (${currentUserDetectedDisciplineLabels || 'سایر'}) با دیسیپلین «${discMeta?.short || disciplineKey}» منطبق نیست`,
+          reason:
+            explicitDiscs.length > 0
+              ? `قفل تخصصی: تخصص شما (${currentUserDetectedDisciplineLabels}) با دیسیپلین «${discMeta?.short || disciplineKey}» منطبق نیست`
+              : `قفل تخصصی: عنوان شغلی شما فاقد تخصص «${discMeta?.short || disciplineKey}» است (فقط کارشناس هم‌رشته یا سرپرست کارگاه/مدیر پروژه مجاز به تایید است)`,
         };
       }
 
-      if (explicitDiscs.includes(disciplineKey)) {
-        return { allowed: true, reason: 'منطبق با تخصص دیسیپلین شما' };
+      // 2. If another specialist of this discipline is explicitly assigned, only that assigned specialist can approve
+      if (detail?.assignedUserId && detail.assignedUserId !== currentUser.id) {
+        const assignedUserObj = allSystemUsers.find((u) => u.id === detail.assignedUserId);
+        const assignedUserMatchesDisc =
+          assignedUserObj && detectUserExplicitDisciplines(assignedUserObj).includes(disciplineKey);
+        if (assignedUserMatchesDisc) {
+          return {
+            allowed: false,
+            reason: `ارجاع شده به: ${detail.assignedUserName || 'کارشناس دیگر همین رشته'}`,
+          };
+        }
       }
 
       return {
-        allowed: false,
-        reason: 'ابتدا باید کارشناس این دیسیپلین انتخاب شود یا توسط سرپرست کارگاه تایید گردد',
+        allowed: true,
+        reason:
+          detail?.assignedUserId === currentUser.id
+            ? 'ارجاع شده به شما (منطبق با تخصص دیسیپلین)'
+            : 'منطبق با تخصص دیسیپلین شما',
       };
     },
-    [currentUser, userOrgType, isCurrentUserSiteOrPM, currentUserDetectedDisciplineLabels],
+    [currentUser, userOrgType, isCurrentUserSiteOrPM, currentUserDetectedDisciplineLabels, allSystemUsers],
   );
 
   const projectPermits = useMemo(
@@ -1000,8 +1143,94 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
     [cbsNodes, selectedProjectId],
   );
   const projectEstimates = useMemo(
-    () => estimates.filter((e) => String(e.projectId || '1') === String(selectedProjectId)),
+    () =>
+      estimates.filter(
+        (e) =>
+          String(e.projectId || '1') === String(selectedProjectId) &&
+          !e.isSummary &&
+          (e.code || e.itemCode),
+      ),
     [estimates, selectedProjectId],
+  );
+  const projectMivs = useMemo(
+    () =>
+      mivRecords.filter(
+        (m) =>
+          String(m.projectId || '') === String(selectedProjectId) &&
+          !m.isArchived,
+      ),
+    [mivRecords, selectedProjectId],
+  );
+  const projectDailyReports = useMemo(
+    () =>
+      dailyReports.filter(
+        (r) => String(r.projectId || '') === String(selectedProjectId),
+      ),
+    [dailyReports, selectedProjectId],
+  );
+  const projectWbsOptions = useMemo(() => {
+    const map = new Map<string, { code: string; title: string; nodeId?: string }>();
+    projectWbsNodes.forEach((n) => {
+      const code = String(n.code || '').trim();
+      if (code && !map.has(code)) {
+        map.set(code, { code, title: String(n.title || code), nodeId: String(n.id || '') });
+      }
+    });
+    projectEstimates.forEach((e) => {
+      const code = String(e.wbsCode || '').trim();
+      if (code && !map.has(code)) {
+        map.set(code, { code, title: String(e.wbsTitle || code) });
+      }
+    });
+    return Array.from(map.values());
+  }, [projectWbsNodes, projectEstimates]);
+
+  const resolvePermitTraceability = useCallback(
+    (p: Partial<WorkPermit>) => {
+      const codeKey = String(p.estimateItemCode || '').trim();
+      const matchedEstimate = codeKey
+        ? projectEstimates.find(
+            (e) => String(e.code || e.itemCode || '').trim() === codeKey,
+          )
+        : undefined;
+
+      const permitNum = String(p.number || '').trim();
+      let reportedDailyQty = 0;
+      let dailyReportCount = 0;
+      if (permitNum) {
+        const matchedReportIds = new Set<string>();
+        projectDailyReports.forEach((rep) => {
+          const items = Array.isArray(rep.workItems) ? rep.workItems : [];
+          items.forEach((wi: any) => {
+            if (String(wi?.permitNumber || '').trim() === permitNum) {
+              reportedDailyQty += Number(wi?.quantity || 0);
+              if (rep.id) matchedReportIds.add(String(rep.id));
+            }
+          });
+        });
+        dailyReportCount = matchedReportIds.size;
+      }
+
+      const matRef = String(p.linkedMaterialRef || '').trim();
+      const matchedMiv = matRef
+        ? projectMivs.find(
+            (m) =>
+              String(m.serialNumber || m.mivNumber || m.number || m.id || '').trim() === matRef,
+          )
+        : permitNum
+          ? projectMivs.find(
+              (m) => String(m.linkedPermitNumber || '').trim() === permitNum,
+            )
+          : undefined;
+
+      return {
+        matchedEstimate,
+        reportedDailyQty: Number(reportedDailyQty.toFixed(3)),
+        dailyReportCount,
+        matchedMiv,
+      };
+    },
+    [projectEstimates, projectDailyReports, projectMivs],
   );
   const projectIfcDrawings = useMemo(
     () =>
@@ -1032,7 +1261,10 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
           reason: 'اولین مرحله عملیات (فاقد مجوز پیش‌نیاز)',
         };
       }
-      const prereq = projectPermits.find(
+      const allProjectPermits = workPermits.filter(
+        (x) => String(x.projectId) === String(selectedProjectId),
+      );
+      const prereq = allProjectPermits.find(
         (x) =>
           (p.prerequisitePermitId && x.id === p.prerequisitePermitId) ||
           (p.prerequisitePermitNumber && x.number === p.prerequisitePermitNumber),
@@ -1077,7 +1309,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
         reason: `مجوز مرحله قبلی «${prereq.number}» و تمامی چک‌لیست‌های آن تایید شده است ✓`,
       };
     },
-    [projectPermits],
+    [workPermits, selectedProjectId],
   );
 
   const resolveHseLinkInfo = useCallback(
@@ -1111,7 +1343,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
   );
 
   // View state & filters
-  const [viewMode, setViewMode] = useState<'TABLE' | 'LIVE_BOARD'>('TABLE');
+  const [viewMode, setViewMode] = useState<'TABLE' | 'LIVE_BOARD' | 'ANALYTICS'>('TABLE');
   const [searchTerm, setSearchTerm] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const [validityFilter, setValidityFilter] = useState<string>('ALL');
@@ -1120,15 +1352,15 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
 
   const [notice, setNotice] = useState<{ message: string; type: 'success' | 'warning' | 'error' } | null>(null);
   const showNotice = (message: string, type: 'success' | 'warning' | 'error' = 'success') => {
-    setNotice({ message, type });
-    setTimeout(() => {
-      setNotice((prev) => (prev?.message === message ? null : prev));
-    }, 5500);
+    if (type === 'success') appToast.success(message);
+    else if (type === 'error') appToast.error(message);
+    else appToast.warning(message);
+    setNotice(null);
   };
 
   // Enrich permits with 6/6 discipline progress, prerequisite status, and action flags
   const enrichedPermits = useMemo(() => {
-    const todayNum = normalizeShamsiDateNum(new Date().toLocaleDateString('fa-IR'));
+    const todayNum = normalizeShamsiDateNum(getTodayShamsi());
     const orgPrefix: 'contractor' | 'consultant' =
       userOrgType === OrganizationType.CONSULTANT ? 'consultant' : 'contractor';
 
@@ -1201,15 +1433,53 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
           pendingContractorManagerReturned ||
           WorkflowService.getAvailableActions(p, currentUser, userOrgType).length > 0);
 
-      const needsMyAction = isLockedForSender
+      const daysRemaining = computeRemainingDaysToPermitEnd(p);
+      // Alarm when 2 days or less remain before end of validity on an issued, non-closed permit
+      const isTwoDaysToExpiryAlarm =
+        isIssuedAndApproved &&
+        effectiveValidity !== 'CLOSED' &&
+        effectiveValidity !== 'SUSPENDED' &&
+        daysRemaining !== null &&
+        daysRemaining >= 0 &&
+        daysRemaining <= 2;
+
+      // Contractor can request extension ONLY when 2 days or less remain to expiry (or just expired) and no request is currently pending
+      const canContractorRequestExtensionNow =
+        isIssuedAndApproved &&
+        effectiveValidity !== 'CLOSED' &&
+        effectiveValidity !== 'SUSPENDED' &&
+        isContractorOrAdmin &&
+        !isEmployerOrgUser &&
+        daysRemaining !== null &&
+        daysRemaining <= 2 &&
+        p.extensionRequest?.status !== 'PENDING_CONSULTANT';
+
+      const hasPendingExtensionRequestForConsultant =
+        isIssuedAndApproved &&
+        effectiveValidity !== 'CLOSED' &&
+        p.extensionRequest?.status === 'PENDING_CONSULTANT';
+
+      const hasModifiedExtensionAlarmForContractor =
+        isIssuedAndApproved &&
+        p.extensionRequest?.status === 'MODIFIED_AND_APPROVED' &&
+        Boolean(p.extensionRequest?.isDateModifiedByConsultant) &&
+        !p.extensionRequest?.contractorNotifiedOfModification;
+
+      const pendingExtensionReviewForConsultant =
+        hasPendingExtensionRequestForConsultant && isConsultantOrAdmin && !isEmployerOrgUser;
+
+      const needsMyAction = isLockedForSender && !pendingExtensionReviewForConsultant && !canContractorRequestExtensionNow
         ? false
-        : myPendingDisciplines.length > 0 || pendingWorkflow;
+        : myPendingDisciplines.length > 0 || pendingWorkflow || pendingExtensionReviewForConsultant;
 
       const checklistItems = p.checklistResponses || [];
       const failedChecklistCount = checklistItems.filter((c) => c.status === 'NO').length;
       const passedChecklistCount = checklistItems.filter((c) => c.status === 'YES').length;
 
       const hasAttentionIssue =
+        isTwoDaysToExpiryAlarm ||
+        hasPendingExtensionRequestForConsultant ||
+        hasModifiedExtensionAlarmForContractor ||
         effectiveValidity === 'EXPIRED' ||
         effectiveValidity === 'EXPIRING_SOON' ||
         effectiveValidity === 'SUSPENDED' ||
@@ -1222,6 +1492,11 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
         operationLabel,
         operationShortLabel,
         effectiveValidity,
+        daysRemaining,
+        isTwoDaysToExpiryAlarm,
+        canContractorRequestExtensionNow,
+        hasPendingExtensionRequestForConsultant,
+        hasModifiedExtensionAlarmForContractor,
         isIssuedAndApproved,
         isActiveToday,
         hseLink,
@@ -1245,6 +1520,10 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
     projectPermits,
     userOrgType,
     currentUser,
+    isContractorOrAdmin,
+    isConsultantOrAdmin,
+    isEmployerOrgUser,
+    isCurrentUserSiteOrPM,
     resolveHseLinkInfo,
     evaluatePrerequisitePermit,
     canUserApproveDisciplineRow,
@@ -1258,6 +1537,149 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
     const attentionCount = enrichedPermits.filter((e) => e.hasAttentionIssue).length;
     return { total, finalized, activeToday, pendingMine, attentionCount };
   }, [enrichedPermits]);
+
+  const projectControlAnalytics = useMemo(() => {
+    const total = enrichedPermits.length;
+    let issuedCount = 0;
+    let returnedCount = 0;
+    let suspendedCount = 0;
+    let extendedCount = 0;
+    let closedCount = 0;
+    let linkedToBoqCount = 0;
+    let leadTimeSumHours = 0;
+    let leadTimeSamples = 0;
+
+    const validityBuckets: Record<EffectivePermitValidity, number> = {
+      VALID: 0,
+      NOT_STARTED: 0,
+      EXPIRING_SOON: 0,
+      EXTENDED: 0,
+      EXPIRED: 0,
+      SUSPENDED: 0,
+      CLOSED: 0,
+    };
+
+    const disciplineStats = PERMIT_DISCIPLINES.map((d) => ({
+      key: d.key,
+      label: d.label,
+      short: d.short,
+      contractorApproved: 0,
+      contractorPending: 0,
+      consultantApproved: 0,
+      consultantPending: 0,
+    }));
+
+    const boqExecutionRows: Array<{
+      permit: WorkPermit;
+      operationLabel: string;
+      boqCode: string;
+      boqDescription: string;
+      unit: string;
+      permittedVolume: number;
+      reportedDailyQty: number;
+      dailyReportCount: number;
+      realizationPct: number | null;
+      overrun: boolean;
+      effectiveValidity: EffectivePermitValidity;
+    }> = [];
+
+    enrichedPermits.forEach((e) => {
+      const p = e.permit;
+      const st = WorkflowService.getStatus(p);
+      if (e.isIssuedAndApproved) {
+        issuedCount += 1;
+        validityBuckets[e.effectiveValidity] = (validityBuckets[e.effectiveValidity] || 0) + 1;
+      }
+      if (
+        st === WorkflowStatus.REJECTED ||
+        (p.workflowHistory || []).some(
+          (h) => h.action === 'REJECT' || (h.action as string) === 'RETURN_TO_CONTRACTOR',
+        )
+      ) {
+        returnedCount += 1;
+      }
+      if (e.effectiveValidity === 'SUSPENDED' || p.lastSuspensionReason) {
+        suspendedCount += 1;
+      }
+      if (Array.isArray(p.extensionHistory) && p.extensionHistory.length > 0) {
+        extendedCount += 1;
+      }
+      if (e.effectiveValidity === 'CLOSED') {
+        closedCount += 1;
+      }
+
+      // Cycle-time calculation from CREATE/first event to APPROVED_BY_CONSULTANT
+      const hist = Array.isArray(p.workflowHistory) ? p.workflowHistory : [];
+      if (hist.length > 0) {
+        const firstTs = Number(hist[0]?.timestamp || 0);
+        const issuedEv = [...hist]
+          .reverse()
+          .find((h) => h.toStatus === WorkflowStatus.APPROVED_BY_CONSULTANT);
+        if (firstTs > 0 && issuedEv?.timestamp && issuedEv.timestamp >= firstTs) {
+          leadTimeSumHours += (issuedEv.timestamp - firstTs) / (1000 * 60 * 60);
+          leadTimeSamples += 1;
+        }
+      }
+
+      // 6-Discipline Bottleneck Matrix
+      const isInConsultantStage =
+        st === WorkflowStatus.SENT_TO_CONSULTANT ||
+        st === WorkflowStatus.IN_CONSULTANT_REVIEW ||
+        e.isIssuedAndApproved;
+
+      disciplineStats.forEach((ds) => {
+        const cont = p[`contractor${ds.key}` as keyof WorkPermit] as ApprovalDetail | undefined;
+        const cons = p[`consultant${ds.key}` as keyof WorkPermit] as ApprovalDetail | undefined;
+        if (cont?.isApproved) ds.contractorApproved += 1;
+        else if (!e.isIssuedAndApproved) ds.contractorPending += 1;
+
+        if (cons?.isApproved) ds.consultantApproved += 1;
+        else if (isInConsultantStage && !e.isIssuedAndApproved) ds.consultantPending += 1;
+      });
+
+      // Unit-Price BoQ Volume vs Daily Reported Execution
+      if (p.estimateItemCode) {
+        linkedToBoqCount += 1;
+        const tr = resolvePermitTraceability(p);
+        const permittedVol = Number(p.estimatedVolume || 0);
+        const realizationPct =
+          permittedVol > 0 ? Number(((tr.reportedDailyQty / permittedVol) * 100).toFixed(1)) : null;
+        boqExecutionRows.push({
+          permit: p,
+          operationLabel: e.operationLabel,
+          boqCode: String(p.estimateItemCode),
+          boqDescription: tr.matchedEstimate?.description || p.description,
+          unit: p.volumeUnit || tr.matchedEstimate?.unit || '',
+          permittedVolume: permittedVol,
+          reportedDailyQty: tr.reportedDailyQty,
+          dailyReportCount: tr.dailyReportCount,
+          realizationPct,
+          overrun: permittedVol > 0 && tr.reportedDailyQty > permittedVol * 1.0001,
+          effectiveValidity: e.effectiveValidity,
+        });
+      }
+    });
+
+    const avgLeadTimeHours =
+      leadTimeSamples > 0 ? Number((leadTimeSumHours / leadTimeSamples).toFixed(1)) : null;
+    const firstPassRate =
+      total > 0 ? Math.round(((total - returnedCount) / total) * 100) : 100;
+
+    return {
+      total,
+      issuedCount,
+      returnedCount,
+      suspendedCount,
+      extendedCount,
+      closedCount,
+      linkedToBoqCount,
+      avgLeadTimeHours,
+      firstPassRate,
+      validityBuckets,
+      disciplineStats,
+      boqExecutionRows,
+    };
+  }, [enrichedPermits, resolvePermitTraceability]);
 
   const filteredList = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -1284,7 +1706,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
       }
       if (onlyPendingMyAction && !e.needsMyAction) return false;
       if (q) {
-        const hay = `${p.number} ${e.operationLabel} ${p.location} ${p.axisRange || ''} ${p.description} ${p.wbsCode || ''} ${p.linkedDrawingNumber || ''} ${p.subcontractorName || ''}`.toLowerCase();
+        const hay = `${p.number} ${e.operationLabel} ${p.location} ${p.axisRange || ''} ${p.elevationLevel || ''} ${p.description} ${p.wbsCode || ''} ${p.estimateItemCode || ''} ${p.linkedMaterialRef || ''} ${p.linkedHsePermitNumber || ''} ${p.linkedMinuteNumber || ''} ${p.linkedDrawingNumber || ''} ${p.subcontractorName || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -1308,12 +1730,17 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
 
   // Operational Modals State
   const [extendTarget, setExtendTarget] = useState<WorkPermit | null>(null);
+  const [extendModalMode, setExtendModalMode] = useState<'CONTRACTOR_REQUEST' | 'CONSULTANT_REVIEW'>('CONTRACTOR_REQUEST');
   const [extendNewEndTime, setExtendNewEndTime] = useState('20:00');
   const [extendNewEndDate, setExtendNewEndDate] = useState('');
   const [extendReason, setExtendReason] = useState('');
+  const [consultantExtendComment, setConsultantExtendComment] = useState('');
 
   const [suspendTarget, setSuspendTarget] = useState<WorkPermit | null>(null);
   const [suspendReason, setSuspendReason] = useState('');
+
+  const [resumeTarget, setResumeTarget] = useState<WorkPermit | null>(null);
+  const [resumeReason, setResumeReason] = useState('');
 
   const [closeOutTarget, setCloseOutTarget] = useState<WorkPermit | null>(null);
   const [closeOutCreateMinute, setCloseOutCreateMinute] = useState<boolean>(true);
@@ -1403,8 +1830,10 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
     };
   }, [currentProject, enrichedPermits, filteredList, projectWbsNodes]);
 
-  const getNextPermitNumber = () => {
-    const nums = workPermits.map((p) => {
+  const getNextPermitNumber = (sourceList?: WorkPermit[]) => {
+    const freshList = sourceList || loadSafeJson<WorkPermit[]>('hamyar_permits', workPermits);
+    const listToCheck = freshList.length > 0 ? freshList : workPermits;
+    const nums = listToCheck.map((p) => {
       const m = toEngDigits(p.number).replace(/\D/g, '');
       return parseInt(m, 10) || 0;
     });
@@ -1412,37 +1841,50 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
     return `EWP-${next}`;
   };
 
+  const ensureUniquePermitNumber = (desiredNumber: string): string => {
+    const freshList = loadSafeJson<WorkPermit[]>('hamyar_permits', workPermits);
+    const normDesired = toEngDigits(desiredNumber).trim().toLowerCase();
+    const hasCollision = freshList.some(
+      (p) =>
+        String(p.projectId) === String(selectedProjectId) &&
+        toEngDigits(p.number).trim().toLowerCase() === normDesired,
+    );
+    if (!hasCollision && desiredNumber.trim()) return desiredNumber.trim();
+    return getNextPermitNumber(freshList);
+  };
+
   const buildChecklistFromStrings = useCallback(
     (items: string[], prefix = 'chk'): WorkPermitChecklistResponse[] =>
       items.map((q, idx) => ({
         id: `${prefix}-${idx}-${Date.now()}`,
         question: q,
-        status: 'YES',
+        status: 'NO',
         comment: '',
-        checkedBy: currentUser ? formatUserDisplayFormal(currentUser) : '',
-        checkedAt: new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' }),
+        checkedBy: '',
+        checkedAt: '',
         isMandatory: true,
       })),
-    [currentUser],
+    [],
   );
 
   /**
    * Build default 6-discipline ApprovalDetail objects, pre-selecting the specialist
-   * if there is a matching specialist in that organization.
+   * if there is a matching specialist in that organization; if none exists, default to
+   * Site Manager (Priority 1) or Project Manager (Priority 2).
    */
   const buildDefaultDisciplineMap = useCallback(
     (orgTypeTarget: OrganizationType, prefix: 'contractor' | 'consultant') => {
       const result: Record<string, ApprovalDetail> = {};
+      const fallbackMgr = getFallbackManagerForOrg(orgTypeTarget);
       PERMIT_DISCIPLINES.forEach((d) => {
         if (prefix === 'consultant') {
-          // Never pre-assign Consultant disciplines during Contractor creation;
-          // Consultant PM / Supervision Manager selects subordinate Consultant discipline experts upon receipt.
+          // Consultant disciplines are assigned when the permit reaches Consultant org
           result[`${prefix}${d.key}`] = emptyApproval();
           return;
         }
         const eligible = getEligibleOrgUsersForDiscipline(orgTypeTarget, d.key);
         const nonMgrEligible = eligible.filter((u) => !isUserSiteOrProjectManager(u));
-        const defaultUser = nonMgrEligible[0] || eligible[0];
+        const defaultUser = nonMgrEligible[0] || fallbackMgr || eligible[0];
         result[`${prefix}${d.key}`] = {
           isApproved: false,
           comment: '',
@@ -1454,7 +1896,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
       });
       return result;
     },
-    [getEligibleOrgUsersForDiscipline],
+    [getEligibleOrgUsersForDiscipline, getFallbackManagerForOrg],
   );
 
   const openCreateForm = () => {
@@ -1465,7 +1907,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
     setDisciplineOrgTab(userOrgType === OrganizationType.CONSULTANT ? 'consultant' : 'contractor');
     const cfg = ENHANCED_PERMIT_CATEGORIES[0]; // CONCRETING default template
     const matchedTpl = findMatchingConsultantChecklist(cfg.label, cfg.id);
-    const today = new Date().toLocaleDateString('fa-IR');
+    const today = getTodayShamsi();
     const contractorDefaults = buildDefaultDisciplineMap(OrganizationType.CONTRACTOR, 'contractor');
     const consultantDefaults = buildDefaultDisciplineMap(OrganizationType.CONSULTANT, 'consultant');
 
@@ -1516,6 +1958,92 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
     setIsFormOpen(true);
   };
 
+  /**
+   * 1-Click Clone / Next-Stage Permit Creator:
+   * Copies technical specification, location, BoQ/WBS, drawing, and fresh unchecked checklist
+   * from a source permit into a brand-new DRAFT permit with fresh permit number & today's date,
+   * optionally linking the source permit as prerequisite if it is already issued.
+   */
+  const openClonePermitForm = (source: WorkPermit) => {
+    if (!canCreate) return;
+    setFormError(null);
+    setEditingPermitId(null);
+    setForceReadOnlyMode(false);
+    setNewConsultantCheckItemText('');
+    setDisciplineOrgTab('contractor');
+    const today = getTodayShamsi();
+    const cfg = resolveCategoryConfig(source.category);
+    const matchedTpl = findMatchingConsultantChecklist(source.operationTypeCustom || cfg.label, cfg.id);
+    const baseQuestions =
+      (source.checklistResponses || []).length > 0
+        ? (source.checklistResponses || []).map((c) => c.question)
+        : matchedTpl
+          ? matchedTpl.items
+          : cfg.checklist;
+    const contractorDefaults = buildDefaultDisciplineMap(OrganizationType.CONTRACTOR, 'contractor');
+    const consultantDefaults = buildDefaultDisciplineMap(OrganizationType.CONSULTANT, 'consultant');
+    const st = WorkflowService.getStatus(source);
+    const isSourceIssued =
+      Boolean(source.isFinalFrozen) ||
+      st === WorkflowStatus.APPROVED_BY_CONSULTANT ||
+      st === WorkflowStatus.APPROVED_BY_EMPLOYER;
+
+    setPermitForm({
+      number: getNextPermitNumber(),
+      date: today,
+      endDate: today,
+      category: source.category || cfg.id,
+      operationTypeCustom: source.operationTypeCustom || cfg.label,
+      prerequisitePermitId: isSourceIssued ? source.id : '',
+      prerequisitePermitNumber: isSourceIssued ? source.number : '',
+      checklistDefinedByConsultant: baseQuestions.length > 0,
+      supervisorConditions: '',
+      disciplineRoutingStage: 'DRAFT',
+      riskLevel: source.riskLevel || cfg.defaultRisk,
+      startTime: source.startTime || '08:00',
+      endTime: source.endTime || '17:00',
+      validityStatus: 'VALID',
+      location: source.location || '',
+      axisRange: source.axisRange || '',
+      elevationLevel: source.elevationLevel || '',
+      description: source.description || '',
+      wbsCode: source.wbsCode || '',
+      wbsNodeId: source.wbsNodeId || '',
+      estimateItemCode: source.estimateItemCode || '',
+      estimatedVolume: source.estimatedVolume,
+      volumeUnit: source.volumeUnit || '',
+      linkedMaterialRef: source.linkedMaterialRef || '',
+      requiresHsePermit: source.requiresHsePermit,
+      linkedHsePermitId: source.linkedHsePermitId || '',
+      linkedHsePermitNumber: source.linkedHsePermitNumber || '',
+      linkedDrawingNumber: source.linkedDrawingNumber || '',
+      drawingRevision: source.drawingRevision || 'Rev.00 - IFC',
+      subcontractorName: source.subcontractorName || '',
+      permitReceiverName: currentUser ? formatUserDisplayFormal(currentUser) : '',
+      requiredDisciplines: PERMIT_DISCIPLINES.map((d) => d.key),
+      checklistResponses: buildChecklistFromStrings(baseQuestions, 'chk-clone'),
+      ...contractorDefaults,
+      ...consultantDefaults,
+      contractorExpertApproval: emptyApproval(),
+      contractorUnitHeadApproval: emptyApproval(),
+      contractorSiteManagerApproval: emptyApproval(),
+      consultantExpertApproval: emptyApproval(),
+      consultantUnitHeadApproval: emptyApproval(),
+      consultantSiteManagerApproval: emptyApproval(),
+      employerExpertApproval: emptyApproval(),
+      employerUnitHeadApproval: emptyApproval(),
+      employerSiteManagerApproval: emptyApproval(),
+      contractorManagerApproved: false,
+      supervisorManagerApproved: false,
+      status: WorkflowStatus.DRAFT,
+    });
+    setIsFormOpen(true);
+    showNotice(
+      `الگوی مجوز ${source.number} در یک پیش‌نویس جدید کپی شد${isSourceIssued ? ' و به عنوان پیش‌نیاز مرحله قبل متصل گردید' : ''}.`,
+      'success',
+    );
+  };
+
   const preparePermitFormFromRecord = (p: WorkPermit, readOnly: boolean) => {
     setFormError(null);
     setEditingPermitId(p.id);
@@ -1549,9 +2077,8 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
     clone.requiredDisciplines = PERMIT_DISCIPLINES.map((d) => d.key);
 
     const cloneStatus = WorkflowService.getStatus(clone as any);
-    const isConsultantInitialInbox =
-      cloneStatus === WorkflowStatus.SENT_TO_CONSULTANT &&
-      clone.disciplineRoutingStage !== 'CONSULTANT_DISCIPLINES';
+    const contractorFallbackMgr = getFallbackManagerForOrg(OrganizationType.CONTRACTOR);
+    const consultantFallbackMgr = getFallbackManagerForOrg(OrganizationType.CONSULTANT);
 
     PERMIT_DISCIPLINES.forEach((d) => {
       const cKey = `contractor${d.key}` as keyof WorkPermit;
@@ -1559,27 +2086,87 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
       if (!clone[cKey]) {
         const eligible = getEligibleOrgUsersForDiscipline(OrganizationType.CONTRACTOR, d.key);
         const nonMgr = eligible.filter((u) => !isUserSiteOrProjectManager(u));
-        const defU = nonMgr[0] || eligible[0];
+        const defU = nonMgr[0] || contractorFallbackMgr || eligible[0];
         (clone as any)[cKey] = {
           ...emptyApproval(),
           assignedUserId: defU?.id,
           assignedUserName: defU ? formatUserDisplayFormal(defU) : undefined,
           assignedUserDepartment: defU?.department || defU?.jobTitle,
         };
+      } else {
+        // Ensure unassigned or mismatched non-manager specialist falls back to specialist -> Site Manager -> Project Manager
+        const cDet = clone[cKey] as ApprovalDetail;
+        if (!cDet.isApproved && cDet.approvalStatus !== 'REJECTED') {
+          const prevAssigned = cDet.assignedUserId
+            ? allSystemUsers.find((u) => u.id === cDet.assignedUserId)
+            : undefined;
+          const isInvalidNonManager =
+            prevAssigned &&
+            !isUserSiteOrProjectManager(prevAssigned) &&
+            !detectUserExplicitDisciplines(prevAssigned).includes(d.key);
+          if (!cDet.assignedUserId || !prevAssigned || isInvalidNonManager) {
+            const eligible = getEligibleOrgUsersForDiscipline(OrganizationType.CONTRACTOR, d.key);
+            const nonMgr = eligible.filter((u) => !isUserSiteOrProjectManager(u));
+            const defU = nonMgr[0] || contractorFallbackMgr || eligible[0];
+            (clone as any)[cKey] = {
+              ...cDet,
+              assignedUserId: defU?.id,
+              assignedUserName: defU ? formatUserDisplayFormal(defU) : undefined,
+              assignedUserDepartment: defU?.department || defU?.jobTitle,
+            };
+          }
+        }
       }
       if (!clone[sKey]) {
-        (clone as any)[sKey] = emptyApproval();
-      } else if (isConsultantInitialInbox) {
-        // Clear any legacy auto-assigned manager ID on Consultant disciplines before Consultant Manager dispatches
+        if (
+          cloneStatus === WorkflowStatus.SENT_TO_CONSULTANT ||
+          cloneStatus === WorkflowStatus.IN_CONSULTANT_REVIEW
+        ) {
+          const eligible = getEligibleOrgUsersForDiscipline(OrganizationType.CONSULTANT, d.key);
+          const nonMgr = eligible.filter((u) => !isUserSiteOrProjectManager(u));
+          const defU = nonMgr[0] || consultantFallbackMgr || eligible[0];
+          (clone as any)[sKey] = {
+            ...emptyApproval(),
+            assignedUserId: defU?.id,
+            assignedUserName: defU ? formatUserDisplayFormal(defU) : undefined,
+            assignedUserDepartment: defU?.department || defU?.jobTitle,
+          };
+        } else {
+          (clone as any)[sKey] = emptyApproval();
+        }
+      } else {
         const sDet = clone[sKey] as ApprovalDetail;
-        if (!sDet.isApproved && sDet.assignedUserId) {
-          const prevAssigned = allSystemUsers.find((u) => u.id === sDet.assignedUserId);
-          if (!prevAssigned || isUserSiteOrProjectManager(prevAssigned)) {
+        if (!sDet.isApproved && sDet.approvalStatus !== 'REJECTED') {
+          const prevAssigned = sDet.assignedUserId
+            ? allSystemUsers.find((u) => u.id === sDet.assignedUserId)
+            : undefined;
+          const isMismatchedNonManager =
+            prevAssigned &&
+            !isUserSiteOrProjectManager(prevAssigned) &&
+            !detectUserExplicitDisciplines(prevAssigned).includes(d.key);
+          if (isMismatchedNonManager) {
+            const eligible = getEligibleOrgUsersForDiscipline(OrganizationType.CONSULTANT, d.key);
+            const nonMgr = eligible.filter((u) => !isUserSiteOrProjectManager(u));
+            const defU = nonMgr[0] || consultantFallbackMgr || eligible[0];
             (clone as any)[sKey] = {
               ...sDet,
-              assignedUserId: undefined,
-              assignedUserName: undefined,
-              assignedUserDepartment: undefined,
+              assignedUserId: defU?.id,
+              assignedUserName: defU ? formatUserDisplayFormal(defU) : undefined,
+              assignedUserDepartment: defU?.department || defU?.jobTitle,
+            };
+          } else if (
+            !sDet.assignedUserId &&
+            (cloneStatus === WorkflowStatus.SENT_TO_CONSULTANT ||
+              cloneStatus === WorkflowStatus.IN_CONSULTANT_REVIEW)
+          ) {
+            const eligible = getEligibleOrgUsersForDiscipline(OrganizationType.CONSULTANT, d.key);
+            const nonMgr = eligible.filter((u) => !isUserSiteOrProjectManager(u));
+            const defU = nonMgr[0] || consultantFallbackMgr || eligible[0];
+            (clone as any)[sKey] = {
+              ...sDet,
+              assignedUserId: defU?.id,
+              assignedUserName: defU ? formatUserDisplayFormal(defU) : undefined,
+              assignedUserDepartment: defU?.department || defU?.jobTitle,
             };
           }
         }
@@ -1643,13 +2230,99 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
   const canEditConsultantFields = editScope === 'CONSULTANT_REVIEW' || currentUser?.role === 'SYSTEM_ADMIN';
   const isReadOnlyDossier = editScope === 'READ_ONLY';
 
+  // All Employer organization users are strictly READ-ONLY in the Work Permits module.
+  const isReadOnlyEmployerUser = useMemo(() => {
+    if (!currentUser || currentUser.role === 'SYSTEM_ADMIN') return false;
+    return userOrgType === OrganizationType.EMPLOYER;
+  }, [currentUser, userOrgType]);
+
+  // Close-out button is ONLY active for Consultant organization users (or System Admin).
+  const canConsultantClosePermit = useMemo(() => {
+    if (isReadOnlyEmployerUser) return false;
+    if (!currentUser || currentUser.role === 'SYSTEM_ADMIN') return true;
+    return userOrgType === OrganizationType.CONSULTANT;
+  }, [currentUser, userOrgType, isReadOnlyEmployerUser]);
+
   const canIssueOrLiftHold = useMemo(() => {
-    if (!currentUser) return true;
-    if (currentUser.role === 'SYSTEM_ADMIN') return true;
-    if (userOrgType === OrganizationType.CONSULTANT || userOrgType === OrganizationType.EMPLOYER) return true;
+    if (isReadOnlyEmployerUser) return false;
+    if (!currentUser || currentUser.role === 'SYSTEM_ADMIN') return true;
+    if (userOrgType === OrganizationType.CONSULTANT) return true;
     const t = `${currentUser.jobTitle || ''} ${currentUser.department || ''}`.toLowerCase();
     return t.includes('hse') || t.includes('ایمنی');
-  }, [currentUser, userOrgType]);
+  }, [currentUser, userOrgType, isReadOnlyEmployerUser]);
+
+  // Auto-dispatch 2-day expiration alarm notifications to Contractor & Consultant users (once per permit + endDate across synced browsers)
+  useEffect(() => {
+    if (isReadOnlyEmployerUser) return;
+    const expiringTwoDays = enrichedPermits.filter((e) => e.isTwoDaysToExpiryAlarm);
+    if (expiringTwoDays.length === 0) return;
+
+    const existingNotifications = loadSafeJson<any[]>('hamyar_notifications', []);
+
+    expiringTwoDays.forEach((entry) => {
+      const p = entry.permit;
+      const endDt = p.endDate || p.date || '';
+      const alarmKey = `hamyar_permit_2day_alarm_${p.id}_${endDt}`;
+      try {
+        if (localStorage.getItem(alarmKey)) return;
+        localStorage.setItem(alarmKey, '1');
+      } catch {
+        return;
+      }
+
+      const daysTxt =
+        entry.daysRemaining === 0
+          ? 'امروز آخرین روز اعتبار مجوز کار است'
+          : `${(entry.daysRemaining ?? 2).toLocaleString('fa-IR')} روز مانده به خاتمه زمان اعتبار مجوز کار`;
+
+      const targetUsers = allSystemUsers.filter((u) => {
+        if (u.isActive === false) return false;
+        const org = allOrgs.find((o) => o.id === u.orgId);
+        if (org?.type !== OrganizationType.CONTRACTOR && org?.type !== OrganizationType.CONSULTANT) return false;
+        return !u.projectIds || u.projectIds.length === 0 || u.projectIds.includes(String(selectedProjectId));
+      });
+
+      const sysActor: SystemUser = currentUser || {
+        id: 'system-alarm',
+        username: 'system',
+        fullName: 'هشدار هوشمند مجوز کار',
+        orgId: p.currentOrgId || 'org-consultant',
+        isActive: true,
+        role: 'SYSTEM_ADMIN',
+      };
+
+      targetUsers.forEach((tu) => {
+        const alreadySentForUser = existingNotifications.some((n) => {
+          if (!n || typeof n !== 'object') return false;
+          const nTarget = String(n.targetUserId || n.recipientUserId || n.userId || '');
+          const nDocId = String(n.documentId || n.recordId || n.itemId || '');
+          const nMsg = String(n.message || '');
+          const nTitle = String(n.title || n.documentTitle || '');
+          return (
+            nTarget === String(tu.id) &&
+            (nDocId === String(p.id) || String(n.documentCode || '') === String(p.number)) &&
+            nTitle.includes('آلارم انقضای مجوز کار') &&
+            (!endDt || nMsg.includes(endDt))
+          );
+        });
+        if (alreadySentForUser) return;
+
+        NotificationService.sendDocumentNotification({
+          type: 'ALERT' as any,
+          action: 'SUBMIT' as any,
+          module: 'PERMITS',
+          item: p,
+          actor: sysActor,
+          targetUserId: tu.id,
+          targetOrgId: tu.orgId,
+          documentTitle: `آلارم انقضای مجوز کار ${p.number} (${daysTxt})`,
+          documentCode: p.number,
+          message: `${daysTxt} — مجوز کار شماره ${p.number} (${entry.operationLabel}) در موقعیت «${p.location}» در تاریخ ${endDt} منقضی می‌شود. دکمه درخواست تمدید برای پیمانکار فعال گردید.`,
+          priority: 'HIGH',
+        });
+      });
+    });
+  }, [enrichedPermits, allSystemUsers, allOrgs, selectedProjectId, currentUser, isReadOnlyEmployerUser]);
 
   /**
    * When Contractor types a free-text operation or clicks a quick tag, match against Consultant's Checklist Bank.
@@ -1686,10 +2359,10 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
     const newItem: WorkPermitChecklistResponse = {
       id: `chk-cons-${Date.now()}`,
       question: text,
-      status: 'YES',
+      status: 'NO',
       comment: '',
-      checkedBy: currentUser ? formatUserDisplayFormal(currentUser) : 'مهندس مشاور',
-      checkedAt: new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' }),
+      checkedBy: '',
+      checkedAt: '',
       isMandatory: true,
     };
 
@@ -2328,10 +3001,13 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
     const targetOrgType =
       orgTab === 'contractor' ? OrganizationType.CONTRACTOR : OrganizationType.CONSULTANT;
 
-    // Auto-fill any unassigned discipline with a matching subordinate specialist (NEVER auto-pick self/manager over experts)
+    // Auto-fill any unassigned discipline:
+    // If the user did not select a user for a discipline, default to Site Manager (Priority 1),
+    // and if no Site Manager exists, Project Manager (Priority 2), or matching specialist.
     const enrichedForm: Partial<WorkPermit> = { ...permitForm };
     const assignedUserIdSet = new Set<string>();
     const assignedUserNameSet = new Set<string>();
+    const fallbackManager = getFallbackManagerForOrg(targetOrgType);
 
     PERMIT_DISCIPLINES.forEach((d) => {
       const fieldKey = `${orgTab}${d.key}` as keyof WorkPermit;
@@ -2342,11 +3018,9 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
 
       if (!uid && !existingDetail.isApproved) {
         const eligible = getEligibleOrgUsersForDiscipline(targetOrgType, d.key);
-        const nonManagerExperts = eligible.filter(
-          (u) => u.id !== currentUser?.id && !isUserSiteOrProjectManager(u),
-        );
-        const nonSelfFallback = eligible.filter((u) => u.id !== currentUser?.id);
-        const autoPicked = nonManagerExperts[0] || nonSelfFallback[0];
+        const nonManagerExperts = eligible.filter((u) => !isUserSiteOrProjectManager(u));
+        // If no user was selected in the form (or no specialist exists), default to Site Manager (Priority 1) -> Project Manager (Priority 2)
+        const autoPicked = fallbackManager || nonManagerExperts[0] || eligible[0];
         if (autoPicked) {
           uid = autoPicked.id;
           uname = formatUserDisplayFormal(autoPicked);
@@ -2395,8 +3069,13 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
           ? 'کارشناسان دیسیپلین پیمانکار'
           : 'ناظران دیسیپلین مشاور';
 
+    const resolvedPermitNumber = editingPermitId
+      ? String(enrichedForm.number || '').trim()
+      : ensureUniquePermitNumber(String(enrichedForm.number || ''));
+
     const savedPermit: WorkPermit = {
       ...(enrichedForm as WorkPermit),
+      number: resolvedPermitNumber,
       id: permitId,
       projectId: selectedProjectId,
       module: 'PERMITS',
@@ -2546,7 +3225,23 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
       return;
     }
 
-    // 3. Verify 6/6 Consultant disciplines
+    // 3. Verify HSE Gate (if HSE safe work permit is mandatory or linked & blocked/SWO)
+    const hseCheck = resolveHseLinkInfo(targetPermit);
+    if (hseCheck.status === 'HSE_BLOCKED') {
+      const msg = `مانع ایمنی (HSE): مجوز ایمنی مرتبط (${hseCheck.hsePermit?.permitNumber || targetPermit.linkedHsePermitNumber || ''}) در وضعیت متوقف/منقضی/ردشده است. تا رفع مانع HSE امکان صدور نهایی وجود ندارد.`;
+      setFormError(msg);
+      showNotice(msg, 'error');
+      return;
+    }
+    if (targetPermit.requiresHsePermit && hseCheck.status === 'MISSING_LINK') {
+      const msg =
+        'برای این عملیات الزام مجوز ایمنی کار (HSE) فعال شده اما شماره مجوز HSE معتبر انتخاب نشده است. لطفاً پیش از صدور نهایی، مجوز ایمنی را متصل نمایید.';
+      setFormError(msg);
+      showNotice(msg, 'error');
+      return;
+    }
+
+    // 4. Verify 6/6 Consultant disciplines
     const allConsApproved = PERMIT_DISCIPLINES.every(
       (d) => !!(targetPermit[`consultant${d.key}` as keyof WorkPermit] as ApprovalDetail | undefined)?.isApproved,
     );
@@ -2560,15 +3255,13 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
     }
 
     const actorName = currentUser ? formatUserDisplayFormal(currentUser) : 'سرپرست دستگاه نظارت';
-    const stampTime = `${new Date().toLocaleDateString('fa-IR')} ${new Date().toLocaleTimeString('fa-IR', {
-      hour: '2-digit',
-      minute: '2-digit',
-    })}`;
+    const stampTime = `${getTodayShamsi()} ${getCurrentTimeHHMM()}`;
 
     const issuedPermit: WorkPermit = {
       ...targetPermit,
       status: WorkflowStatus.APPROVED_BY_CONSULTANT,
       workflowStatus: WorkflowStatus.APPROVED_BY_CONSULTANT,
+      isFinalFrozen: true,
       assigneeId: '',
       assigneeName: '',
       disciplineRoutingStage: 'ISSUED',
@@ -2632,6 +3325,28 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
 
   // Create a linked Draft ProjectMinute in Technical Office (Minutes & Metres) from an approved/closed Work Permit
   const handleCreateMinuteFromPermit = (targetPermit: WorkPermit) => {
+    if (isReadOnlyEmployerUser) {
+      showNotice('کاربران عادی سازمان کارفرما در بخش مجوز کار صرفاً دسترسی مشاهده (Read-Only) دارند.', 'error');
+      return;
+    }
+    const permitWorkflowStatus = String(
+      WorkflowService.getStatus(targetPermit as any) || targetPermit.status || '',
+    ).toUpperCase();
+    const isPermitClosedOrApproved =
+      Boolean(targetPermit.isFinalFrozen) ||
+      Boolean((targetPermit as any).closureDate) ||
+      (targetPermit as any).lifecycleState === 'CLOSED' ||
+      permitWorkflowStatus === WorkflowStatus.APPROVED_BY_EMPLOYER ||
+      permitWorkflowStatus === WorkflowStatus.APPROVED_BY_CONSULTANT ||
+      permitWorkflowStatus === WorkflowStatus.APPROVED_FINAL ||
+      permitWorkflowStatus === 'APPROVED';
+    if (!isPermitClosedOrApproved) {
+      showNotice(
+        'صدور صورت‌جلسه از مجوز کار صرفاً پس از تایید ناظر/کارفرما یا اختتام مجوز مجاز است.',
+        'error',
+      );
+      return;
+    }
     const minutesList = loadSafeJson<any[]>('hamyar_minutes', []);
     const existingLinked = minutesList.find(
       (m) => m.linkedPermitId === targetPermit.id || (targetPermit.linkedMinuteId && m.id === targetPermit.linkedMinuteId),
@@ -2640,15 +3355,87 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
       showNotice(`صورت‌جلسه شماره ${existingLinked.number} قبلاً از روی این مجوز کار ایجاد شده است.`, 'warning');
       return existingLinked;
     }
-    const nextIdx = minutesList.length + 101;
-    const minNumber = `MIN-${nextIdx}`;
-    const today = new Date().toLocaleDateString('fa-IR');
+    const targetProjectId = String(targetPermit.projectId || selectedProjectId || '');
+    const normNumStr = (v: unknown) =>
+      String(v ?? '')
+        .trim()
+        .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+        .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+    const projMinutes = minutesList.filter(
+      (m) => String(m?.projectId || '') === targetProjectId && !m?.isArchived,
+    );
+    const existingNumKeys = new Set(projMinutes.map((m) => normNumStr(m?.number)));
+    let maxNumeric = 100;
+    for (const pm of projMinutes) {
+      const mMatch = normNumStr(pm?.number).match(/(\d+)$/);
+      if (mMatch) {
+        const parsed = parseInt(mMatch[1], 10);
+        if (Number.isFinite(parsed) && parsed > maxNumeric) maxNumeric = parsed;
+      }
+    }
+    let nextNum = maxNumeric + 1;
+    let minNumber = `MIN-${nextNum}`;
+    while (existingNumKeys.has(normNumStr(minNumber))) {
+      nextNum += 1;
+      minNumber = `MIN-${nextNum}`;
+    }
+    const today = getTodayShamsi();
     const actorName = currentUser ? formatUserDisplayFormal(currentUser) : 'کارشناس دفتر فنی';
     const catCfg = resolveCategoryConfig(targetPermit.category);
     const opTitle = targetPermit.operationTypeCustom?.trim() || catCfg.shortLabel;
+    const traceInfo = resolvePermitTraceability(targetPermit);
+    const matchedEst = traceInfo.matchedEstimate;
+    const minuteDiscipline =
+      matchedEst?.discipline ||
+      (targetPermit.category === 'ELECTRICAL'
+        ? 'ELECTRICAL'
+        : targetPermit.category === 'PIPING_MECHANICAL'
+          ? 'MECHANICAL'
+          : 'CIVIL');
+    const targetProjObj =
+      currentProject && String(currentProject.id) === targetProjectId
+        ? currentProject
+        : loadSafeJson<Project[]>('hamyar_projects', []).find(
+            (p) => String(p.id) === targetProjectId,
+          );
+    const isBreakdown = isBreakdownProjectType(targetProjObj);
+    const breakdownPackages = isBreakdown
+      ? buildBreakdownWorkPackages({
+          project: targetProjObj,
+          projectId: targetProjectId,
+          cbsNodes,
+          estimates,
+        })
+      : [];
+    const boqCode = String(
+      targetPermit.estimateItemCode || matchedEst?.code || matchedEst?.itemCode || '',
+    ).trim();
+    const matchedPkg = isBreakdown
+      ? findMatchingBreakdownPackage(
+          breakdownPackages,
+          boqCode || String(targetPermit.wbsCode || '').trim(),
+          (targetPermit as any).cbsNodeId,
+        )
+      : undefined;
+    const rawUnitStr = String(targetPermit.volumeUnit || '').trim();
+    const isExplicitPctUnit =
+      rawUnitStr === 'درصد' ||
+      rawUnitStr === '%' ||
+      rawUnitStr === '٪' ||
+      rawUnitStr === 'درصد پیشرفت';
+    const cbsEntryBasis: 'PERCENT' | 'QUANTITY' | undefined = isBreakdown
+      ? isExplicitPctUnit
+        ? 'PERCENT'
+        : rawUnitStr && rawUnitStr !== '---'
+          ? 'QUANTITY'
+          : matchedPkg?.isPercentBased
+            ? 'PERCENT'
+            : 'QUANTITY'
+      : undefined;
+
     const newMinute = {
       id: `min-ewp-${Date.now()}`,
-      projectId: targetPermit.projectId || selectedProjectId,
+      projectId: targetProjectId,
       number: minNumber,
       date: today,
       location: targetPermit.location,
@@ -2661,14 +3448,14 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
         targetPermit.category === 'REBAR_FORMWORK' || targetPermit.category === 'EXCAVATION'
           ? 'HIDDEN_WORK'
           : 'WORK_VOLUME',
-      discipline:
-        targetPermit.category === 'ELECTRICAL'
-          ? 'ELECTRICAL'
-          : targetPermit.category === 'PIPING_MECHANICAL'
-            ? 'MECHANICAL'
-            : 'CIVIL',
-      disciplineTitle: opTitle,
-      description: `صورت‌جلسه احجام و تایید اجرای «${opTitle}» مطابق مجوز کار مهندسی ${targetPermit.number} — ${targetPermit.description}`,
+      discipline: minuteDiscipline,
+      disciplineTitle: matchedEst?.disciplineTitle || opTitle,
+      cbsBasisMode: isBreakdown ? cbsEntryBasis : undefined,
+      description: `صورت‌جلسه احجام و تایید اجرای «${opTitle}» مطابق مجوز کار مهندسی ${targetPermit.number}${
+        matchedPkg?.code || targetPermit.estimateItemCode
+          ? ` | ${isBreakdown ? 'کد ساختار شکست' : 'ردیف فهرست بها'}: ${matchedPkg?.code || targetPermit.estimateItemCode}`
+          : ''
+      }${targetPermit.linkedMaterialRef ? ` | حواله مصالح: ${targetPermit.linkedMaterialRef}` : ''} — ${targetPermit.description}`,
       status: WorkflowStatus.DRAFT,
       createdById: currentUser?.id || 'admin',
       ownerOrgId: currentUser?.orgId || 'org-contractor',
@@ -2689,14 +3476,79 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
     localStorage.setItem('hamyar_minutes', JSON.stringify(nextMinutes));
     window.dispatchEvent(new Event('minutes-updated'));
 
+    // Auto-create linked draft MetreRow when the permit references a Contract BoQ or CBS item
+    const keysToFlush = ['hamyar_minutes'];
+    let createdMetreRow = false;
+    const effectiveItemCode = matchedPkg?.code || boqCode;
+    if (effectiveItemCode) {
+      const metresList = loadSafeJson<any[]>('hamyar_metres', []);
+      const defaultQty =
+        traceInfo.reportedDailyQty > 0
+          ? traceInfo.reportedDailyQty
+          : Number(targetPermit.estimatedVolume || 0);
+      const safeQty = Number.isFinite(defaultQty) && defaultQty > 0 ? defaultQty : 0;
+      const draftMetreRow = {
+        id: `mtr-ewp-${Date.now()}`,
+        projectId: targetProjectId,
+        minuteId: newMinute.id,
+        discipline: minuteDiscipline,
+        disciplineTitle: matchedEst?.disciplineTitle || opTitle,
+        wbsCode: targetPermit.wbsCode || matchedEst?.wbsCode || undefined,
+        wbsTitle: matchedEst?.wbsTitle || undefined,
+        cbsNodeId: matchedPkg?.id || (targetPermit as any).cbsNodeId || undefined,
+        cbsEntryBasis,
+        itemCode: effectiveItemCode,
+        description: matchedPkg?.description || matchedEst?.description || `${opTitle} — ${targetPermit.description}`,
+        unit: isBreakdown
+          ? cbsEntryBasis === 'PERCENT'
+            ? 'درصد'
+            : matchedPkg?.rawUnit || targetPermit.volumeUnit || 'واحد'
+          : targetPermit.volumeUnit || matchedEst?.unit || '',
+        unitPrice:
+          isBreakdown && matchedPkg
+            ? cbsEntryBasis === 'PERCENT'
+              ? matchedPkg.pctUnitPrice
+              : matchedPkg.qtyUnitPrice
+            : matchedEst?.unitPrice !== undefined
+              ? Number(matchedEst.unitPrice)
+              : undefined,
+        priceListId: matchedEst?.priceListId || undefined,
+        itemType: matchedEst?.itemType || 'NORMAL',
+        count: isBreakdown ? safeQty : 1,
+        length: isBreakdown ? 1 : safeQty,
+        width: 1,
+        height: 1,
+        multiplier: 1,
+        partialTotal: safeQty,
+        contractorTotal: safeQty,
+        isManualPartialTotal: isBreakdown ? true : undefined,
+        locationNote: [
+          `مجوز کار: ${targetPermit.number}`,
+          targetPermit.location,
+          targetPermit.axisRange ? `آکس: ${targetPermit.axisRange}` : '',
+          targetPermit.elevationLevel ? `تراز: ${targetPermit.elevationLevel}` : '',
+          targetPermit.linkedMaterialRef ? `حواله MIV: ${targetPermit.linkedMaterialRef}` : '',
+        ]
+          .filter(Boolean)
+          .join(' | '),
+      };
+      localStorage.setItem('hamyar_metres', JSON.stringify([draftMetreRow, ...metresList]));
+      window.dispatchEvent(new Event('metres-updated'));
+      keysToFlush.push('hamyar_metres');
+      createdMetreRow = true;
+    }
+
     const updatedPermit: WorkPermit = {
       ...targetPermit,
       linkedMinuteId: newMinute.id,
       linkedMinuteNumber: minNumber,
     };
     persistPermits((prev) => prev.map((x) => (x.id === targetPermit.id ? updatedPermit : x)), updatedPermit);
+    void DatabaseBackupService.flushPendingSync(keysToFlush);
     showNotice(
-      `پیش‌نویس صورت‌جلسه کارگاهی (${minNumber}) در بخش صورت‌جلسات و ریزمتره ایجاد و به مجوز ${targetPermit.number} متصل شد.`,
+      createdMetreRow
+        ? `پیش‌نویس صورت‌جلسه (${minNumber}) به همراه ردیف ریزمتره فهرست بها (${boqCode}) ایجاد و به مجوز ${targetPermit.number} متصل شد.`
+        : `پیش‌نویس صورت‌جلسه کارگاهی (${minNumber}) در بخش صورت‌جلسات و ریزمتره ایجاد و به مجوز ${targetPermit.number} متصل شد.`,
       'success',
     );
     return newMinute;
@@ -2803,8 +3655,10 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
       persistPermits((prev) => prev.map((x) => (x.id === editingPermitId ? updatedRec : x)), updatedRec);
       showNotice(`مجوز کار مهندسی ${updatedRec.number} با موفقیت ذخیره شد.`, 'success');
     } else {
+      const uniquePermitNumber = ensureUniquePermitNumber(String(permitForm.number || ''));
       const newRec: WorkPermit = {
         ...(permitForm as WorkPermit),
+        number: uniquePermitNumber,
         id: `ewp-${Date.now()}`,
         projectId: selectedProjectId,
         module: 'PERMITS',
@@ -2836,24 +3690,198 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
   };
 
   // --- Operational Handlers ---
+  const openContractorExtensionRequestModal = (p: WorkPermit) => {
+    if (isReadOnlyEmployerUser || (!isContractorOrAdmin && currentUser?.role !== 'SYSTEM_ADMIN')) {
+      showNotice('ثبت درخواست تمدید مجوز کار مخصوص سازمان پیمانکار است.', 'error');
+      return;
+    }
+    const remDays = computeRemainingDaysToPermitEnd(p);
+    if (remDays !== null && remDays > 2) {
+      showNotice('دکمه درخواست تمدید صرفاً زمانی که ۲ روز یا کمتر به خاتمه زمان مجوز مانده باشد فعال می‌گردد.', 'warning');
+      return;
+    }
+    setExtendModalMode('CONTRACTOR_REQUEST');
+    setExtendTarget(p);
+    setExtendNewEndDate(p.endDate || p.date);
+    setExtendNewEndTime(p.endTime || '20:00');
+    setExtendReason('');
+    setConsultantExtendComment('');
+  };
+
+  const openConsultantExtensionReviewModal = (p: WorkPermit) => {
+    if (isReadOnlyEmployerUser || (!isConsultantOrAdmin && currentUser?.role !== 'SYSTEM_ADMIN')) {
+      showNotice('بررسی، تایید یا اصلاح تاریخ تمدید مجوز کار منحصراً در اختیار مهندس مشاور است.', 'error');
+      return;
+    }
+    const req = p.extensionRequest;
+    setExtendModalMode('CONSULTANT_REVIEW');
+    setExtendTarget(p);
+    setExtendNewEndDate(req?.requestedEndDate || p.endDate || p.date);
+    setExtendNewEndTime(req?.requestedEndTime || p.endTime || '20:00');
+    setExtendReason(req?.reason || '');
+    setConsultantExtendComment('');
+  };
+
+  const handleAcknowledgeExtensionModificationAlarm = (p: WorkPermit) => {
+    if (!p.extensionRequest) return;
+    const updated: WorkPermit = {
+      ...p,
+      extensionRequest: {
+        ...p.extensionRequest,
+        contractorNotifiedOfModification: true,
+      },
+    };
+    persistPermits((prev) => prev.map((x) => (x.id === p.id ? updated : x)), updated);
+    showNotice(`آلارم اصلاح تاریخ تمدید مجوز ${p.number} رویت شد.`, 'success');
+  };
+
   const handleConfirmExtend = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!extendTarget || !extendReason.trim()) return;
-    const actor = currentUser ? formatUserDisplayFormal(currentUser) : 'ناظر مقیم';
+    if (!extendTarget) return;
+
+    const nowLabel = `${getTodayShamsi()} ${getCurrentTimeHHMM()}`;
+    const actor = currentUser ? formatUserDisplayFormal(currentUser) : 'کاربر سیستم';
+
+    if (extendModalMode === 'CONTRACTOR_REQUEST') {
+      if (!extendReason.trim()) return;
+      if (isReadOnlyEmployerUser || (!isContractorOrAdmin && currentUser?.role !== 'SYSTEM_ADMIN')) {
+        showNotice('ثبت درخواست تمدید مجوز کار مخصوص سازمان پیمانکار است.', 'error');
+        return;
+      }
+
+      const requestedDate = extendNewEndDate || extendTarget.endDate || extendTarget.date;
+      const requestedTime = extendNewEndTime || extendTarget.endTime || '17:00';
+
+      const extRequest = {
+        id: `ext-req-${Date.now()}`,
+        status: 'PENDING_CONSULTANT' as const,
+        requestedAt: nowLabel,
+        requestedByUserId: currentUser?.id,
+        requestedByName: actor,
+        previousEndDate: extendTarget.endDate || extendTarget.date,
+        previousEndTime: extendTarget.endTime || '17:00',
+        requestedEndDate: requestedDate,
+        requestedEndTime: requestedTime,
+        reason: extendReason.trim(),
+        contractorNotifiedOfModification: false,
+      };
+
+      const updated: WorkPermit = {
+        ...extendTarget,
+        extensionRequest: extRequest,
+        workflowHistory: [
+          ...(extendTarget.workflowHistory || []),
+          {
+            id: Math.random().toString(36).slice(2, 11),
+            timestamp: Date.now(),
+            action: 'REQUEST_EXTEND_PERMIT' as any,
+            toStatus: WorkflowService.getStatus(extendTarget),
+            actorUserId: currentUser?.id || 'admin',
+            actorName: actor,
+            comment: `ارسال درخواست تمدید مجوز کار توسط پیمانکار به مهندس مشاور — تاریخ درخواستی: ${requestedDate} ساعت ${requestedTime} (${extendReason.trim()})`,
+          },
+        ],
+      };
+
+      persistPermits((prev) => prev.map((x) => (x.id === extendTarget.id ? updated : x)), updated);
+
+      // Notify Consultant users in the project
+      const consultantUsers = allSystemUsers.filter((u) => {
+        if (u.isActive === false) return false;
+        const org = allOrgs.find((o) => o.id === u.orgId);
+        return (
+          org?.type === OrganizationType.CONSULTANT &&
+          (!u.projectIds || u.projectIds.length === 0 || u.projectIds.includes(String(selectedProjectId)))
+        );
+      });
+      const fallbackActor: SystemUser = currentUser || {
+        id: 'contractor',
+        username: 'contractor',
+        fullName: actor,
+        orgId: extendTarget.ownerOrgId || 'org-contractor',
+        isActive: true,
+        role: 'SYSTEM_ADMIN',
+      };
+      consultantUsers.forEach((cu) => {
+        NotificationService.sendDocumentNotification({
+          type: 'WORKFLOW',
+          action: 'SUBMIT',
+          module: 'PERMITS',
+          item: updated,
+          actor: fallbackActor,
+          targetUserId: cu.id,
+          targetOrgId: cu.orgId,
+          documentTitle: `درخواست تمدید مجوز کار ${updated.number} از طرف پیمانکار`,
+          documentCode: updated.number,
+          message: `پیمانکار درخواست تمدید مجوز کار ${updated.number} (${updated.location}) را تا تاریخ ${requestedDate} ساعت ${requestedTime} ارسال نمود. لطفاً بررسی، تایید یا تاریخ را اصلاح فرمایید.`,
+          priority: 'HIGH',
+        });
+      });
+
+      showNotice(
+        `درخواست تمدید مجوز کار ${updated.number} تا تاریخ ${requestedDate} ثبت و به کارتابل مهندس مشاور ارسال گردید.`,
+        'success',
+      );
+      setExtendTarget(null);
+      return;
+    }
+
+    // CONSULTANT_REVIEW mode: Consultant approves as-is OR modifies date/time and approves
+    if (isReadOnlyEmployerUser || (!isConsultantOrAdmin && currentUser?.role !== 'SYSTEM_ADMIN')) {
+      showNotice('تایید یا اصلاح تاریخ تمدید مجوز کار منحصراً در اختیار مهندس مشاور است.', 'error');
+      return;
+    }
+
+    const req = extendTarget.extensionRequest;
+    const requestedDate = req?.requestedEndDate || extendTarget.endDate || extendTarget.date;
+    const requestedTime = req?.requestedEndTime || extendTarget.endTime || '17:00';
+    const approvedDate = extendNewEndDate || requestedDate;
+    const approvedTime = extendNewEndTime || requestedTime;
+    const isDateModified =
+      normPersian(toEngDigits(approvedDate)) !== normPersian(toEngDigits(requestedDate)) ||
+      normPersian(toEngDigits(approvedTime)) !== normPersian(toEngDigits(requestedTime));
+
     const record = {
       id: `ext-${Date.now()}`,
-      extendedAt: `${new Date().toLocaleDateString('fa-IR')} ${new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' })}`,
-      previousEndTime: extendTarget.endTime || '17:00',
-      newEndTime: extendNewEndTime,
-      newDate: extendNewEndDate || extendTarget.endDate || extendTarget.date,
-      reason: extendReason.trim(),
+      extendedAt: nowLabel,
+      previousEndDate: req?.previousEndDate || extendTarget.endDate || extendTarget.date,
+      previousEndTime: req?.previousEndTime || extendTarget.endTime || '17:00',
+      requestedEndDate: requestedDate,
+      requestedEndTime: requestedTime,
+      newDate: approvedDate,
+      newEndTime: approvedTime,
+      isDateModifiedByConsultant: isDateModified,
+      reason: req?.reason || extendReason.trim() || 'تمدید مجوز با تایید دستگاه نظارت',
+      consultantComment: consultantExtendComment.trim() || undefined,
+      requestedBy: req?.requestedByName,
       extendedBy: actor,
     };
+
     const updated: WorkPermit = {
       ...extendTarget,
-      endTime: extendNewEndTime,
-      endDate: extendNewEndDate || extendTarget.endDate || extendTarget.date,
+      endDate: approvedDate,
+      endTime: approvedTime,
       validityStatus: 'EXTENDED',
+      extensionRequest: {
+        id: req?.id || `ext-req-${Date.now()}`,
+        status: isDateModified ? 'MODIFIED_AND_APPROVED' : 'APPROVED',
+        requestedAt: req?.requestedAt || nowLabel,
+        requestedByUserId: req?.requestedByUserId,
+        requestedByName: req?.requestedByName || 'پیمانکار',
+        previousEndDate: req?.previousEndDate || extendTarget.endDate || extendTarget.date,
+        previousEndTime: req?.previousEndTime || extendTarget.endTime || '17:00',
+        requestedEndDate: requestedDate,
+        requestedEndTime: requestedTime,
+        reason: req?.reason || extendReason.trim(),
+        decidedAt: nowLabel,
+        decidedByUserId: currentUser?.id,
+        decidedByName: actor,
+        approvedEndDate: approvedDate,
+        approvedEndTime: approvedTime,
+        isDateModifiedByConsultant: isDateModified,
+        consultantComment: consultantExtendComment.trim() || undefined,
+        contractorNotifiedOfModification: !isDateModified,
+      },
       extensionHistory: [...(extendTarget.extensionHistory || []), record],
       workflowHistory: [
         ...(extendTarget.workflowHistory || []),
@@ -2864,12 +3892,58 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
           toStatus: WorkflowService.getStatus(extendTarget),
           actorUserId: currentUser?.id || 'admin',
           actorName: actor,
-          comment: `تمدید اعتبار مجوز تا تاریخ ${record.newDate} ساعت ${extendNewEndTime} — ${extendReason.trim()}`,
+          comment: isDateModified
+            ? `اصلاح زمان تمدید توسط مهندس مشاور و تایید نهایی: تاریخ درخواستی پیمانکار (${requestedDate} ساعت ${requestedTime}) به «${approvedDate} ساعت ${approvedTime}» اصلاح گردید${consultantExtendComment.trim() ? ` — ${consultantExtendComment.trim()}` : ''}`
+            : `تایید درخواست تمدید پیمانکار توسط مهندس مشاور تا تاریخ ${approvedDate} ساعت ${approvedTime}${consultantExtendComment.trim() ? ` — ${consultantExtendComment.trim()}` : ''}`,
         },
       ],
     };
+
     persistPermits((prev) => prev.map((x) => (x.id === extendTarget.id ? updated : x)), updated);
-    showNotice(`بازه اجرایی مجوز ${updated.number} تا ساعت ${extendNewEndTime} تمدید شد.`, 'success');
+
+    // Send alarm notification to Contractor users
+    const contractorUsers = allSystemUsers.filter((u) => {
+      if (u.isActive === false) return false;
+      const org = allOrgs.find((o) => o.id === u.orgId);
+      return (
+        org?.type === OrganizationType.CONTRACTOR &&
+        (!u.projectIds || u.projectIds.length === 0 || u.projectIds.includes(String(selectedProjectId)))
+      );
+    });
+    const fallbackActor: SystemUser = currentUser || {
+      id: 'consultant',
+      username: 'consultant',
+      fullName: actor,
+      orgId: extendTarget.currentOrgId || 'org-consultant',
+      isActive: true,
+      role: 'SYSTEM_ADMIN',
+    };
+    contractorUsers.forEach((ctu) => {
+      NotificationService.sendDocumentNotification({
+        type: 'WORKFLOW',
+        action: 'APPROVE',
+        module: 'PERMITS',
+        item: updated,
+        actor: fallbackActor,
+        targetUserId: ctu.id,
+        targetOrgId: ctu.orgId,
+        documentTitle: isDateModified
+          ? `آلارم: زمان تمدید مجوز کار ${updated.number} توسط مشاور اصلاح شد`
+          : `تایید درخواست تمدید مجوز کار ${updated.number} توسط مشاور`,
+        documentCode: updated.number,
+        message: isDateModified
+          ? `توجه: زمان تمدید درخواستی شما (${requestedDate} ساعت ${requestedTime}) برای مجوز کار ${updated.number} توسط مهندس مشاور (${actor}) به تاریخ «${approvedDate} ساعت ${approvedTime}» اصلاح و تایید شد.`
+          : `درخواست تمدید مجوز کار ${updated.number} تا تاریخ ${approvedDate} ساعت ${approvedTime} توسط مهندس مشاور (${actor}) تایید گردید.`,
+        priority: 'HIGH',
+      });
+    });
+
+    showNotice(
+      isDateModified
+        ? `تاریخ تمدید مجوز ${updated.number} به «${approvedDate} ساعت ${approvedTime}» اصلاح و تایید شد و آلارم اصلاح زمان تمدید برای پیمانکار ارسال گردید.`
+        : `درخواست تمدید مجوز ${updated.number} تا تاریخ ${approvedDate} ساعت ${approvedTime} تایید شد.`,
+      'success',
+    );
     setExtendTarget(null);
   };
 
@@ -2877,11 +3951,11 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
     e.preventDefault();
     if (!suspendTarget || !suspendReason.trim()) return;
     if (!canIssueOrLiftHold) {
-      showNotice('صدور دستور توقف فنی (Hold) صرفاً در اختیار مهندسین مشاور، کارفرما یا مسئول HSE است.', 'error');
+      showNotice('صدور دستور توقف فنی (Hold) صرفاً در اختیار مهندسین مشاور یا مسئول HSE است (برای کارفرما فقط‌خواندنی است).', 'error');
       return;
     }
     const actor = currentUser ? formatUserDisplayFormal(currentUser) : 'دستگاه نظارت';
-    const nowLabel = `${new Date().toLocaleDateString('fa-IR')} ${new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' })}`;
+    const nowLabel = `${getTodayShamsi()} ${getCurrentTimeHHMM()}`;
     const updated: WorkPermit = {
       ...suspendTarget,
       validityStatus: 'SUSPENDED',
@@ -2906,45 +3980,84 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
     setSuspendTarget(null);
   };
 
-  const handleResumePermit = (p: WorkPermit) => {
+  const handleConfirmResume = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resumeTarget || !resumeReason.trim()) return;
     if (!canIssueOrLiftHold) {
-      showNotice('رفع توقف فنی صرفاً توسط دستگاه نظارت (مشاور)، کارفرما یا واحد HSE مجاز است.', 'error');
+      showNotice('رفع توقف فنی صرفاً توسط دستگاه نظارت (مشاور) یا واحد HSE مجاز است.', 'error');
       return;
     }
     const actor = currentUser ? formatUserDisplayFormal(currentUser) : 'سرپرست نظارت';
+    const nowLabel = `${getTodayShamsi()} ${getCurrentTimeHHMM()}`;
+    const trimmedReason = resumeReason.trim();
+    const priorSuspendReason = resumeTarget.suspensionReason || resumeTarget.lastSuspensionReason || '';
+    const restoredValidity: WorkPermit['validityStatus'] =
+      Array.isArray(resumeTarget.extensionHistory) && resumeTarget.extensionHistory.length > 0
+        ? 'EXTENDED'
+        : 'VALID';
+
     const updated: WorkPermit = {
-      ...p,
-      validityStatus: 'VALID',
-      suspensionReason: undefined,
+      ...resumeTarget,
+      validityStatus: restoredValidity,
+      lastSuspensionReason: priorSuspendReason,
+      // Use empty string '' instead of undefined so JSON.stringify preserves the key
+      // and overwrites any stale suspensionReason during localStorage object spread merges
+      suspensionReason: '',
+      resumeReason: trimmedReason,
+      resumedBy: actor,
+      resumedAt: nowLabel,
       workflowHistory: [
-        ...(p.workflowHistory || []),
+        ...(resumeTarget.workflowHistory || []),
         {
           id: Math.random().toString(36).slice(2, 11),
           timestamp: Date.now(),
           action: 'RESUME_PERMIT' as any,
-          toStatus: WorkflowService.getStatus(p),
+          toStatus: WorkflowService.getStatus(resumeTarget),
           actorUserId: currentUser?.id || 'admin',
           actorName: actor,
-          comment: 'رفع توقف فنی و بازگشت مجوز به وضعیت مجاز اجرایی',
+          comment: `رفع توقف فنی و بازگشت مجوز به وضعیت مجاز اجرایی: ${trimmedReason}`,
         },
       ],
     };
-    persistPermits((prev) => prev.map((x) => (x.id === p.id ? updated : x)), updated);
-    showNotice(`توقف مجوز ${p.number} رفع گردید.`, 'success');
+    persistPermits((prev) => prev.map((x) => (x.id === resumeTarget.id ? updated : x)), updated);
+    showNotice(`توقف مجوز ${resumeTarget.number} رفع گردید و مجوز مجدداً فعال شد.`, 'success');
+    setResumeTarget(null);
+    setResumeReason('');
   };
 
   const handleConfirmCloseOut = (e: React.FormEvent) => {
     e.preventDefault();
     if (!closeOutTarget) return;
-    const actor = currentUser ? formatUserDisplayFormal(currentUser) : 'سرپرست کارگاه';
-    const nowLabel = `${new Date().toLocaleDateString('fa-IR')} ${new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' })}`;
+    if (!canConsultantClosePermit) {
+      showNotice('دکمه اختتام مجوز کار انحصاراً برای مهندس مشاور فعال است.', 'error');
+      return;
+    }
+    if (closeOutTarget.validityStatus === 'SUSPENDED') {
+      showNotice('این مجوز در وضعیت توقف (Hold/SWO) است. پیش از اختتام مجوز باید ابتدا توقف فنی رفع گردد.', 'error');
+      return;
+    }
+    const actor = currentUser ? formatUserDisplayFormal(currentUser) : 'دستگاه نظارت (مهندس مشاور)';
+    const closedDateShamsi = getTodayShamsi();
+    const closedTimeStr = getCurrentTimeHHMM();
+    const nowLabel = `${closedDateShamsi} ${closedTimeStr}`;
+    const prevEndDate = closeOutTarget.endDate || closeOutTarget.date;
+    const prevEndTime = closeOutTarget.endTime || '17:00';
+
+    // When closed (even before expiration), record the exact closing date as the permit's end/closed date
     const updated: WorkPermit = {
       ...closeOutTarget,
+      originalEndDate: closeOutTarget.originalEndDate || prevEndDate,
+      endDate: closedDateShamsi,
+      endTime: closedTimeStr,
       validityStatus: 'CLOSED',
       closeOut: {
         isClosed: true,
+        closedDate: closedDateShamsi,
+        closedTime: closedTimeStr,
         closedAt: nowLabel,
         closedBy: actor,
+        originalEndDate: closeOutTarget.originalEndDate || prevEndDate,
+        originalEndTime: prevEndTime,
         ...closeOutDraft,
       },
       workflowHistory: [
@@ -2956,7 +4069,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
           toStatus: WorkflowService.getStatus(closeOutTarget),
           actorUserId: currentUser?.id || 'admin',
           actorName: actor,
-          comment: `اختتام و تحویل عملیات مجوز کار${closeOutDraft.remarks ? ` — ${closeOutDraft.remarks}` : ''}`,
+          comment: `اختتام مجوز کار توسط مهندس مشاور و ثبت تاریخ بسته شدن مجوز (${closedDateShamsi} ساعت ${closedTimeStr})${closeOutDraft.remarks ? ` — ${closeOutDraft.remarks}` : ''}`,
         },
       ],
     };
@@ -2964,7 +4077,10 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
     if (closeOutCreateMinute && closeOutDraft.readyForMetre) {
       handleCreateMinuteFromPermit(updated);
     } else {
-      showNotice(`مجوز کار مهندسی ${updated.number} اختتام یافت.`, 'success');
+      showNotice(
+        `مجوز کار مهندسی ${updated.number} توسط مهندس مشاور اختتام یافت و تاریخ بسته شدن مجوز (${closedDateShamsi}) ثبت گردید.`,
+        'success',
+      );
     }
     setCloseOutTarget(null);
   };
@@ -3092,6 +4208,16 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
             >
               <LayoutGrid size={14} />
               <span>کارت‌های جبهه کار</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('ANALYTICS')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-black flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                viewMode === 'ANALYTICS' ? 'bg-stone-900 text-[#ffc745]' : 'text-stone-600 hover:text-stone-900'
+              }`}
+            >
+              <BarChart3 size={14} />
+              <span>تحلیل و کنترل پروژه</span>
             </button>
           </div>
 
@@ -3244,6 +4370,214 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
         </button>
       </div>
 
+      {/* Read-Only Notice for Employer Organization Users */}
+      {isReadOnlyEmployerUser && (
+        <div className="px-4 py-3 rounded-2xl bg-stone-100 border border-stone-300 text-stone-800 text-xs font-black flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Lock size={16} className="text-stone-600 shrink-0" />
+            <span>
+              حالت فقط‌خواندنی (Read-Only) ویژه سازمان کارفرما: آخرین ایستگاه گردش سند مجوز کار «تایید نهایی مهندس مشاور» است و کلیه مجوزها برای سازمان کارفرما صرفاً جهت مشاهده و چاپ در دسترس می‌باشد.
+            </span>
+          </div>
+          <span className="px-2.5 py-1 rounded-lg bg-white border border-stone-300 text-[10px] font-black text-stone-700 shrink-0">
+            فقط مشاهده (Read-Only)
+          </span>
+        </div>
+      )}
+
+      {/* === WORK PERMIT ALARMS PANEL (2-Day Expiration Alarm, Consultant Extension Review, Contractor Modified Date Alarm) === */}
+      {!isReadOnlyEmployerUser &&
+        (() => {
+          const twoDayAlarmEntries = enrichedPermits.filter((e) => e.isTwoDaysToExpiryAlarm);
+          const pendingConsultantExtEntries = isConsultantOrAdmin
+            ? enrichedPermits.filter((e) => e.hasPendingExtensionRequestForConsultant)
+            : [];
+          const modifiedContractorAlarmEntries = isContractorOrAdmin
+            ? enrichedPermits.filter((e) => e.hasModifiedExtensionAlarmForContractor)
+            : [];
+
+          if (
+            twoDayAlarmEntries.length === 0 &&
+            pendingConsultantExtEntries.length === 0 &&
+            modifiedContractorAlarmEntries.length === 0
+          ) {
+            return null;
+          }
+
+          return (
+            <div className="space-y-3">
+              {/* 1. Alarm for Contractor when Consultant modifies the requested extension date/time */}
+              {modifiedContractorAlarmEntries.map((entry) => {
+                const p = entry.permit;
+                const req = p.extensionRequest!;
+                return (
+                  <div
+                    key={`mod-alarm-${p.id}`}
+                    className="p-4 rounded-2xl bg-sky-50 border-2 border-sky-400 text-sky-950 flex flex-col md:flex-row items-start md:items-center justify-between gap-3 shadow-xs"
+                  >
+                    <div className="flex items-start gap-3">
+                      <div className="w-9 h-9 rounded-xl bg-sky-600 text-white flex items-center justify-center shrink-0 mt-0.5">
+                        <CalendarClock size={18} />
+                      </div>
+                      <div className="space-y-1">
+                        <div className="text-xs font-black flex flex-wrap items-center gap-2">
+                          <span className="px-2 py-0.5 rounded bg-sky-700 text-white text-[10px]">
+                            آلارم اصلاح زمان تمدید
+                          </span>
+                          <span>
+                            زمان تمدید مجوز کار <span className="font-mono">{p.number}</span> ({entry.operationLabel} —{' '}
+                            {p.location}) توسط مهندس مشاور اصلاح شد!
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-bold text-sky-900">
+                          تاریخ درخواستی پیمانکار:{' '}
+                          <span className="font-mono line-through text-rose-700">
+                            {req.requestedEndDate} ساعت {req.requestedEndTime}
+                          </span>{' '}
+                          ← تاریخ اصلاح و تایید شده توسط مهندس مشاور:{' '}
+                          <span className="font-mono font-black text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded">
+                            {req.approvedEndDate || p.endDate} ساعت {req.approvedEndTime || p.endTime}
+                          </span>
+                          {req.consultantComment ? ` | توضیح مشاور: ${req.consultantComment}` : ''}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleAcknowledgeExtensionModificationAlarm(p)}
+                      className="px-3.5 py-2 rounded-xl bg-sky-700 hover:bg-sky-800 text-white text-xs font-black flex items-center gap-1.5 shrink-0"
+                    >
+                      <Check size={14} />
+                      <span>متوجه شدم (ثبت رویت)</span>
+                    </button>
+                  </div>
+                );
+              })}
+
+              {/* 2. Alarm for Consultant when Contractor submits an extension request */}
+              {pendingConsultantExtEntries.map((entry) => {
+                const p = entry.permit;
+                const req = p.extensionRequest!;
+                return (
+                  <div
+                    key={`cons-ext-req-${p.id}`}
+                    className="p-4 rounded-2xl bg-indigo-50 border-2 border-indigo-400 text-indigo-950 flex flex-col md:flex-row items-start md:items-center justify-between gap-3 shadow-xs"
+                  >
+                    <div className="flex items-start gap-3">
+                      <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0 mt-0.5">
+                        <CalendarClock size={18} />
+                      </div>
+                      <div className="space-y-1">
+                        <div className="text-xs font-black flex flex-wrap items-center gap-2">
+                          <span className="px-2 py-0.5 rounded bg-indigo-700 text-white text-[10px]">
+                            درخواست تمدید پیمانکار
+                          </span>
+                          <span>
+                            پیمانکار برای مجوز کار <span className="font-mono">{p.number}</span> ({entry.operationLabel}{' '}
+                            — {p.location}) درخواست تمدید ارسال کرده است.
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-bold text-indigo-900">
+                          پایان فعلی: <span className="font-mono">{req.previousEndDate}</span> · تاریخ درخواستی پیمانکار:{' '}
+                          <span className="font-mono font-black bg-white px-2 py-0.5 rounded border border-indigo-200">
+                            {req.requestedEndDate} ساعت {req.requestedEndTime}
+                          </span>{' '}
+                          | علت: {req.reason}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openConsultantExtensionReviewModal(p)}
+                      className="px-4 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-black flex items-center gap-1.5 shrink-0"
+                    >
+                      <CalendarClock size={14} />
+                      <span>بررسی و تایید / اصلاح تاریخ تمدید</span>
+                    </button>
+                  </div>
+                );
+              })}
+
+              {/* 3. 2-Day Expiration Alarm for both Contractor & Consultant */}
+              {twoDayAlarmEntries.length > 0 && (
+                <div className="p-4 rounded-2xl bg-amber-50 border-2 border-amber-400 text-amber-950 space-y-2.5 shadow-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-black text-amber-950">
+                      <AlertTriangle size={18} className="text-amber-600 shrink-0" />
+                      <span>
+                        آلارم انقضای مجوز کار (۲ روز یا کمتر مانده به خاتمه زمان اعتبار —{' '}
+                        {twoDayAlarmEntries.length.toLocaleString('fa-IR')} مجوز)
+                      </span>
+                    </div>
+                    <span className="text-[10px] font-black text-amber-800 bg-amber-100 px-2.5 py-1 rounded-lg border border-amber-300">
+                      {isContractorOrAdmin ? 'دکمه درخواست تمدید برای پیمانکار فعال شد' : 'هشدار نزدیک شدن به پایان اعتبار مجوز'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                    {twoDayAlarmEntries.map((entry) => {
+                      const p = entry.permit;
+                      const remTxt =
+                        entry.daysRemaining === 0
+                          ? 'امروز آخرین روز اعتبار است'
+                          : `${(entry.daysRemaining ?? 2).toLocaleString('fa-IR')} روز مانده به خاتمه زمان`;
+                      const isPendingConsultant = p.extensionRequest?.status === 'PENDING_CONSULTANT';
+                      return (
+                        <div
+                          key={`exp-alarm-${p.id}`}
+                          className="p-2.5 rounded-xl bg-white border border-amber-300 flex items-center justify-between gap-2"
+                        >
+                          <div className="space-y-0.5">
+                            <div className="text-xs font-black text-stone-900 flex items-center gap-1.5">
+                              <span className="font-mono">{p.number}</span>
+                              <span>·</span>
+                              <span>{entry.operationLabel}</span>
+                              <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-black">
+                                {remTxt}
+                              </span>
+                            </div>
+                            <div className="text-[10px] font-bold text-stone-600">
+                              موقعیت: {p.location} | تاریخ خاتمه: <span className="font-mono">{p.endDate || p.date}</span> ساعت{' '}
+                              <span className="font-mono">{p.endTime || '17:00'}</span>
+                            </div>
+                          </div>
+
+                          <div className="shrink-0">
+                            {isPendingConsultant ? (
+                              isConsultantOrAdmin ? (
+                                <button
+                                  type="button"
+                                  onClick={() => openConsultantExtensionReviewModal(p)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black flex items-center gap-1"
+                                >
+                                  <CalendarClock size={12} />
+                                  <span>تایید / اصلاح تمدید</span>
+                                </button>
+                              ) : (
+                                <span className="px-2 py-1 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-800 text-[10px] font-black">
+                                  در انتظار تایید مشاور
+                                </span>
+                              )
+                            ) : entry.canContractorRequestExtensionNow ? (
+                              <button
+                                type="button"
+                                onClick={() => openContractorExtensionRequestModal(p)}
+                                className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-stone-950 text-[10px] font-black flex items-center gap-1"
+                              >
+                                <CalendarClock size={12} />
+                                <span>درخواست تمدید</span>
+                              </button>
+                            ) : null}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
       {/* Filter & Search Bar */}
       <div className="bg-white rounded-2xl border border-[#e5ded0] p-4">
         <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
@@ -3266,6 +4600,8 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
             >
               <option value="ALL">همه وضعیت‌های اجرایی</option>
               <option value="VALID">معتبر و مجاز به اجرا</option>
+              <option value="NOT_STARTED">در انتظار شروع اعتبار</option>
+              <option value="EXPIRING_SOON">۲ روز یا کمتر تا انقضا (آلارم تمدید)</option>
               <option value="EXTENDED">تمدید شده</option>
               <option value="EXPIRED">منقضی شده</option>
               <option value="SUSPENDED">متوقف (Hold)</option>
@@ -3282,15 +4618,271 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
               <option value={WorkflowStatus.IN_REVIEW}>در جریان تایید ۶ دیسیپلین پیمانکار</option>
               <option value={WorkflowStatus.APPROVED_INTERNAL}>تایید ۶ دیسیپلین پیمانکار (منتظر سرپرست کارگاه)</option>
               <option value={WorkflowStatus.SENT_TO_CONSULTANT}>در کارتابل مهندس مشاور (۶ دیسیپلین نظارت)</option>
-              <option value={WorkflowStatus.APPROVED_BY_CONSULTANT}>صادر شده توسط دستگاه نظارت (نهایی)</option>
+              <option value={WorkflowStatus.APPROVED_BY_CONSULTANT}>تایید نهایی مشاور (پایان گردش سند)</option>
               <option value={WorkflowStatus.REJECTED}>رد / برگشت خورده</option>
             </select>
           </div>
         </div>
       </div>
 
-      {/* Main Content: Table OR Live Board */}
-      {filteredList.length === 0 ? (
+      {/* Main Content: Analytics OR Table OR Live Board */}
+      {viewMode === 'ANALYTICS' ? (
+        <div className="space-y-5">
+          {/* Row 1: SLA, Cycle Time, Return Rate & BoQ Coverage Cards */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+            <div className="bg-white rounded-2xl border border-[#e5ded0] p-4 space-y-1">
+              <div className="text-[11px] font-bold text-stone-500 flex items-center justify-between">
+                <span>متوسط زمان صدور مجوز (Cycle Time)</span>
+                <Clock size={15} className="text-sky-700" />
+              </div>
+              <div className="text-2xl font-black text-stone-900 tabular-nums">
+                {projectControlAnalytics.avgLeadTimeHours !== null
+                  ? projectControlAnalytics.avgLeadTimeHours >= 24
+                    ? `${(projectControlAnalytics.avgLeadTimeHours / 24).toFixed(1)} روز`
+                    : `${projectControlAnalytics.avgLeadTimeHours.toLocaleString('fa-IR')} ساعت`
+                  : '—'}
+              </div>
+              <div className="text-[10px] font-bold text-stone-500">
+                از لحظه ثبت درخواست تا صدور نهایی مشاور
+              </div>
+            </div>
+
+            <div className="bg-white rounded-2xl border border-[#e5ded0] p-4 space-y-1">
+              <div className="text-[11px] font-bold text-stone-500 flex items-center justify-between">
+                <span>نرخ تایید در دور اول (First-Pass)</span>
+                <CheckCircle2 size={15} className="text-emerald-700" />
+              </div>
+              <div className="text-2xl font-black text-emerald-700 tabular-nums">
+                {projectControlAnalytics.firstPassRate.toLocaleString('fa-IR')}٪
+              </div>
+              <div className="text-[10px] font-bold text-stone-500">
+                تعداد عودت/رد شده: {projectControlAnalytics.returnedCount.toLocaleString('fa-IR')} مورد
+              </div>
+            </div>
+
+            <div className="bg-white rounded-2xl border border-[#e5ded0] p-4 space-y-1">
+              <div className="text-[11px] font-bold text-stone-500 flex items-center justify-between">
+                <span>توقف‌ها (Hold/SWO) و تمدیدها</span>
+                <AlertTriangle size={15} className="text-amber-700" />
+              </div>
+              <div className="text-2xl font-black text-amber-800 tabular-nums">
+                {projectControlAnalytics.suspendedCount.toLocaleString('fa-IR')} /{' '}
+                {projectControlAnalytics.extendedCount.toLocaleString('fa-IR')}
+              </div>
+              <div className="text-[10px] font-bold text-stone-500">
+                مختومه‌شده (آماده صورت‌جلسه): {projectControlAnalytics.closedCount.toLocaleString('fa-IR')} مجوز
+              </div>
+            </div>
+
+            <div className="bg-white rounded-2xl border border-[#e5ded0] p-4 space-y-1">
+              <div className="text-[11px] font-bold text-stone-500 flex items-center justify-between">
+                <span>پوشش اتصال به برآورد فهرست بها</span>
+                <Link2 size={15} className="text-indigo-700" />
+              </div>
+              <div className="text-2xl font-black text-indigo-800 tabular-nums">
+                {projectControlAnalytics.linkedToBoqCount.toLocaleString('fa-IR')} از{' '}
+                {projectControlAnalytics.total.toLocaleString('fa-IR')}
+              </div>
+              <div className="text-[10px] font-bold text-stone-500">
+                مجوزهای دارای ردیف فهرست بها و کنترل حجم
+              </div>
+            </div>
+          </div>
+
+          {/* Row 2: 6-Discipline Bottleneck Matrix + Validity Distribution */}
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            <div className="lg:col-span-2 bg-white rounded-2xl border border-[#e5ded0] p-5 space-y-4">
+              <div className="flex items-center justify-between border-b border-[#ece5d8] pb-3">
+                <div>
+                  <h3 className="text-sm font-black text-stone-900">
+                    ماتریس گلوگاه‌های تایید ۶ دیسیپلین تخصصی (پیمانکار و مشاور)
+                  </h3>
+                  <p className="text-[11px] font-bold text-stone-500 mt-0.5">
+                    تعداد مجوزهای در انتظار تایید به تفکیک هر دیسیپلین جهت پیگیری سریع دفتر فنی و سرپرست کارگاه
+                  </p>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {projectControlAnalytics.disciplineStats.map((ds) => {
+                  const totalPending = ds.contractorPending + ds.consultantPending;
+                  const totalTracked = Math.max(
+                    1,
+                    ds.contractorApproved + ds.contractorPending + ds.consultantApproved + ds.consultantPending,
+                  );
+                  const donePct = Math.round(
+                    ((ds.contractorApproved + ds.consultantApproved) / totalTracked) * 100,
+                  );
+                  return (
+                    <div
+                      key={ds.key}
+                      className="p-3.5 rounded-xl bg-[#faf8f4] border border-[#e5ded0] space-y-2"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-black text-stone-900">{ds.label}</span>
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-black border ${
+                            totalPending > 0
+                              ? 'bg-amber-50 text-amber-900 border-amber-300'
+                              : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          }`}
+                        >
+                          {totalPending > 0
+                            ? `${totalPending.toLocaleString('fa-IR')} منتظر تایید`
+                            : 'بدون گلوگاه ✓'}
+                        </span>
+                      </div>
+                      <div className="w-full h-2 bg-stone-200 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-stone-900 transition-all"
+                          style={{ width: `${donePct}%` }}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between text-[10px] font-bold text-stone-600">
+                        <span>
+                          پیمانکار: {ds.contractorApproved.toLocaleString('fa-IR')} تایید /{' '}
+                          <span className={ds.contractorPending > 0 ? 'text-amber-800 font-black' : ''}>
+                            {ds.contractorPending.toLocaleString('fa-IR')} منتظر
+                          </span>
+                        </span>
+                        <span>
+                          مشاور: {ds.consultantApproved.toLocaleString('fa-IR')} تایید /{' '}
+                          <span className={ds.consultantPending > 0 ? 'text-rose-700 font-black' : ''}>
+                            {ds.consultantPending.toLocaleString('fa-IR')} منتظر
+                          </span>
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="bg-white rounded-2xl border border-[#e5ded0] p-5 space-y-3">
+              <div className="border-b border-[#ece5d8] pb-3">
+                <h3 className="text-sm font-black text-stone-900">توزیع وضعیت مجوزهای صادرشده</h3>
+                <p className="text-[11px] font-bold text-stone-500 mt-0.5">
+                  کلیک روی هر وضعیت جهت فیلتر مستقیم جدول مجوزها
+                </p>
+              </div>
+              <div className="space-y-2">
+                {(Object.keys(VALIDITY_META) as EffectivePermitValidity[]).map((vk) => {
+                  const count = projectControlAnalytics.validityBuckets[vk] || 0;
+                  const meta = VALIDITY_META[vk];
+                  return (
+                    <button
+                      key={vk}
+                      type="button"
+                      onClick={() => {
+                        setValidityFilter(vk);
+                        setViewMode('TABLE');
+                      }}
+                      className="w-full px-3 py-2.5 rounded-xl bg-[#faf8f4] hover:bg-stone-100 border border-[#e5ded0] flex items-center justify-between text-xs font-bold transition-colors"
+                    >
+                      <span className={`px-2 py-0.5 rounded border text-[10px] font-black ${meta.style}`}>
+                        {meta.label}
+                      </span>
+                      <span className="font-mono font-black text-stone-900 tabular-nums">
+                        {count.toLocaleString('fa-IR')} مجوز
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* Row 3: Unit-Price BoQ Volume vs Daily Execution Realization Table */}
+          <div className="bg-white rounded-2xl border border-[#e5ded0] overflow-hidden">
+            <div className="px-5 py-4 bg-[#faf8f4] border-b border-[#e5ded0] flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-black text-stone-900">
+                  کنترل انحراف کارکرد اجرایی (گزارش روزانه) در برابر حجم مجاز مجوز کار (قرارداد فهرست بهایی)
+                </h3>
+                <p className="text-[11px] font-bold text-stone-500 mt-0.5">
+                  مقایسه خودکار مقدار مجوز داده‌شده با مجموع کارکردهای روزانه ثبت‌شده برای ردیف فهرست بهای متصل
+                </p>
+              </div>
+              <span className="text-[11px] font-black text-indigo-800 bg-indigo-50 px-3 py-1 rounded-lg border border-indigo-200">
+                {projectControlAnalytics.boqExecutionRows.length.toLocaleString('fa-IR')} مجوز متصل به فهرست بها
+              </span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-right text-xs border-collapse">
+                <thead className="bg-stone-50 border-b border-[#e5ded0] text-[10px] font-black text-stone-600">
+                  <tr>
+                    <th className="p-3">شماره مجوز</th>
+                    <th className="p-3">ردیف فهرست بها</th>
+                    <th className="p-3">عملیات و موقعیت</th>
+                    <th className="p-3 text-center">حجم مجوز</th>
+                    <th className="p-3 text-center">کارکرد روزانه ثبت‌شده</th>
+                    <th className="p-3 text-center">درصد تحقق</th>
+                    <th className="p-3 text-center">صورت‌جلسه متصل</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#ece5d8]">
+                  {projectControlAnalytics.boqExecutionRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="p-8 text-center text-xs font-bold text-stone-500">
+                        هنوز هیچ مجوز کاری به ردیف برآورد فهرست بها متصل نشده است. در فرم ثبت/ویرایش مجوز کار می‌توانید ردیف فهرست بها و حجم برآوردی را انتخاب نمایید.
+                      </td>
+                    </tr>
+                  ) : (
+                    projectControlAnalytics.boqExecutionRows.map((row) => (
+                      <tr
+                        key={row.permit.id}
+                        className={row.overrun ? 'bg-rose-50/50 hover:bg-rose-50' : 'hover:bg-[#faf8f4]'}
+                      >
+                        <td className="p-3 font-mono font-black text-stone-900">{row.permit.number}</td>
+                        <td className="p-3">
+                          <div className="font-mono font-black text-indigo-900">{row.boqCode}</div>
+                          <div className="text-[10px] font-bold text-stone-500 max-w-xs truncate">
+                            {row.boqDescription}
+                          </div>
+                        </td>
+                        <td className="p-3">
+                          <div className="font-black text-stone-900">{row.operationLabel}</div>
+                          <div className="text-[10px] font-bold text-stone-500">{row.permit.location}</div>
+                        </td>
+                        <td className="p-3 text-center font-mono font-black text-stone-900">
+                          {row.permittedVolume > 0
+                            ? `${row.permittedVolume.toLocaleString('fa-IR')} ${row.unit}`
+                            : 'ثبت نشده'}
+                        </td>
+                        <td className="p-3 text-center font-mono font-black text-stone-800">
+                          {row.reportedDailyQty.toLocaleString('fa-IR')} {row.unit}
+                          <div className="text-[9px] font-bold text-stone-500">
+                            ({row.dailyReportCount.toLocaleString('fa-IR')} گزارش روزانه)
+                          </div>
+                        </td>
+                        <td className="p-3 text-center">
+                          {row.realizationPct !== null ? (
+                            <span
+                              className={`inline-flex px-2 py-0.5 rounded border text-[10px] font-black ${
+                                row.overrun
+                                  ? 'bg-rose-100 text-rose-900 border-rose-300'
+                                  : row.realizationPct >= 90
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                    : 'bg-sky-50 text-sky-800 border-sky-200'
+                              }`}
+                            >
+                              {row.realizationPct.toLocaleString('fa-IR')}٪{row.overrun ? ' (مازاد مجوز!)' : ''}
+                            </span>
+                          ) : (
+                            <span className="text-[10px] text-stone-400">—</span>
+                          )}
+                        </td>
+                        <td className="p-3 text-center font-mono font-black text-emerald-800">
+                          {row.permit.linkedMinuteNumber || '—'}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      ) : filteredList.length === 0 ? (
         <div className="bg-white rounded-3xl border border-[#e5ded0] p-16 text-center space-y-3">
           <div className="w-14 h-14 mx-auto rounded-2xl bg-[#faf8f4] border border-[#e5ded0] text-stone-400 flex items-center justify-center">
             <FileSignature size={28} />
@@ -3324,6 +4916,10 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
               allContractorDiscApproved,
               allConsultantDiscApproved,
               myPendingDisciplines,
+              isTwoDaysToExpiryAlarm,
+              canContractorRequestExtensionNow,
+              hasPendingExtensionRequestForConsultant,
+              hasModifiedExtensionAlarmForContractor,
             } = entry;
             const riskMeta = RISK_LEVEL_META[p.riskLevel || catCfg.defaultRisk];
             const valMeta = VALIDITY_META[effectiveValidity];
@@ -3335,15 +4931,18 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
               !!currentUser && WorkflowService.isWorkPermitLockedForSender(p, currentUser);
             const isContractorManagerOnReturnedOrDraft =
               !isIssuedAndApproved &&
+              !isReadOnlyEmployerUser &&
               (userOrgType === OrganizationType.CONTRACTOR || currentUser?.role === 'SYSTEM_ADMIN') &&
               isCurrentUserSiteOrPM &&
               (st === WorkflowStatus.REJECTED || st === WorkflowStatus.DRAFT || st === WorkflowStatus.IN_REVIEW);
             const canEditPermit =
+              !isReadOnlyEmployerUser &&
               !isSenderLocked &&
               !p.isFinalFrozen &&
               !isIssuedAndApproved &&
               (!currentUser || isContractorManagerOnReturnedOrDraft || WorkflowService.canEdit(p, currentUser));
             const canDeletePermit =
+              !isReadOnlyEmployerUser &&
               !isSenderLocked &&
               !p.isFinalFrozen &&
               !isIssuedAndApproved &&
@@ -3357,6 +4956,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
 
             const canConsultantIssueNow =
               !isIssuedAndApproved &&
+              !isReadOnlyEmployerUser &&
               (st === WorkflowStatus.SENT_TO_CONSULTANT || st === WorkflowStatus.IN_CONSULTANT_REVIEW) &&
               allConsultantDiscApproved &&
               (userOrgType === OrganizationType.CONSULTANT || currentUser?.role === 'SYSTEM_ADMIN') &&
@@ -3396,8 +4996,87 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                       {p.linkedDrawingNumber && (
                         <span className="font-mono text-sky-800">IFC: {p.linkedDrawingNumber}</span>
                       )}
+                      {p.estimateItemCode && (
+                        <span className="font-mono text-indigo-800 bg-indigo-50 px-1.5 py-0.5 rounded border border-indigo-200 text-[10px]">
+                          ردیف: {p.estimateItemCode}
+                          {p.estimatedVolume ? ` (${Number(p.estimatedVolume).toLocaleString('fa-IR')} ${p.volumeUnit || ''})` : ''}
+                        </span>
+                      )}
+                      {p.linkedMaterialRef && (
+                        <span className="font-mono text-amber-900 bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200 text-[10px]">
+                          MIV: {p.linkedMaterialRef}
+                        </span>
+                      )}
+                      {entry.hseLink.status !== 'NOT_REQUIRED' && (
+                        <span className={`px-1.5 py-0.5 rounded border text-[10px] font-black ${HSE_GATE_META[entry.hseLink.status].style}`}>
+                          {entry.hseLink.hsePermit?.permitNumber || p.linkedHsePermitNumber
+                            ? `HSE: ${entry.hseLink.hsePermit?.permitNumber || p.linkedHsePermitNumber}`
+                            : HSE_GATE_META[entry.hseLink.status].label}
+                        </span>
+                      )}
                     </div>
                   </div>
+
+                  {/* Inline Alarms / Closed Date Info on Card */}
+                  {isTwoDaysToExpiryAlarm && !isReadOnlyEmployerUser && (
+                    <div className="px-2.5 py-1.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-[10px] font-black flex items-center justify-between gap-1.5">
+                      <span className="inline-flex items-center gap-1">
+                        <AlertTriangle size={12} className="text-amber-600 shrink-0" />
+                        <span>
+                          آلارم: {entry.daysRemaining === 0 ? 'امروز آخرین روز اعتبار مجوز است' : `${(entry.daysRemaining ?? 2).toLocaleString('fa-IR')} روز مانده به خاتمه زمان`}
+                        </span>
+                      </span>
+                      {p.extensionRequest?.status === 'PENDING_CONSULTANT' && (
+                        <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-900 text-[9px]">
+                          منتظر تایید تمدید مشاور
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {hasModifiedExtensionAlarmForContractor && !isReadOnlyEmployerUser && isContractorOrAdmin && (
+                    <div className="px-2.5 py-1.5 rounded-xl bg-sky-50 border border-sky-300 text-sky-950 text-[10px] font-black flex items-center justify-between gap-2">
+                      <span>
+                        آلارم: زمان تمدید توسط مشاور به «{p.extensionRequest?.approvedEndDate || p.endDate}» اصلاح شد
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleAcknowledgeExtensionModificationAlarm(p)}
+                        className="px-2 py-0.5 rounded bg-sky-700 text-white text-[9px] shrink-0"
+                      >
+                        متوجه شدم
+                      </button>
+                    </div>
+                  )}
+
+                  {effectiveValidity === 'CLOSED' && (
+                    <div className="px-2.5 py-1.5 rounded-xl bg-stone-100 border border-stone-300 text-stone-800 text-[10px] font-black flex items-center justify-between">
+                      <span>تاریخ اختتام (بسته شدن مجوز):</span>
+                      <span className="font-mono">{p.closeOut?.closedDate || p.endDate}</span>
+                    </div>
+                  )}
+
+                  {effectiveValidity === 'SUSPENDED' && p.suspensionReason && (
+                    <div className="px-2.5 py-1.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-[10px] font-black space-y-0.5">
+                      <div>علت توقف (Hold): {p.suspensionReason}</div>
+                      {(p.suspendedBy || p.suspendedAt) && (
+                        <div className="text-[9px] font-bold text-rose-600">
+                          {[p.suspendedBy, p.suspendedAt].filter(Boolean).join(' · ')}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {effectiveValidity !== 'SUSPENDED' && p.resumeReason && (
+                    <div className="px-2.5 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-black space-y-0.5">
+                      {p.lastSuspensionReason && (
+                        <div className="text-[9px] font-bold text-stone-600">
+                          توقف قبلی: {p.lastSuspensionReason}
+                        </div>
+                      )}
+                      <div>علت رفع توقف: {p.resumeReason}</div>
+                    </div>
+                  )}
 
                   {prereqGate.hasPrerequisite && (
                     <div
@@ -3441,7 +5120,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                         return (
                           <span
                             key={d.key}
-                            className={`px-2 py-1 rounded-md border text-[10px] font-black text-center truncate ${
+                            className={`inline-flex items-center justify-center gap-1 px-2 py-1 rounded-md border text-[10px] font-black text-center truncate ${
                               isRejected
                                 ? 'bg-rose-50 text-rose-800 border-rose-300'
                                 : consOk
@@ -3451,7 +5130,16 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                                     : 'bg-white text-stone-500 border-[#e5ded0]'
                             }`}
                           >
-                            {d.short} {isRejected ? '✗' : consOk ? '✓✓' : contOk ? '✓' : '⏳'}
+                            <span>{d.short}</span>
+                            {isRejected ? (
+                              <X size={10} className="shrink-0" />
+                            ) : consOk ? (
+                              <CheckCheck size={11} className="shrink-0" />
+                            ) : contOk ? (
+                              <Check size={10} className="shrink-0" />
+                            ) : (
+                              <Clock size={10} className="shrink-0" />
+                            )}
                           </span>
                         );
                       })}
@@ -3459,7 +5147,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                   </div>
 
                   {/* Direct Discipline Quick-Approve / Reject Buttons if current user is the assigned specialist */}
-                  {myPendingDisciplines.length > 0 && (
+                  {!isReadOnlyEmployerUser && myPendingDisciplines.length > 0 && (
                     <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-300 space-y-1.5">
                       {myPendingDisciplines.map((d) => {
                         const curDet = p[`${orgPrefix}${d.key}` as keyof WorkPermit] as ApprovalDetail | undefined;
@@ -3475,31 +5163,34 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                                 onClick={() =>
                                   handleDisciplineDecision(p, orgPrefix, d.key, 'APPROVED_TECH', undefined, true)
                                 }
-                                className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-black"
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-black cursor-pointer"
                               >
-                                تایید فنی ✓
+                                <Check size={11} />
+                                <span>تایید فنی</span>
                               </button>
                               <button
                                 type="button"
                                 onClick={() =>
                                   handleDisciplineDecision(p, orgPrefix, d.key, 'APPROVED_NO_CLASH', undefined, true)
                                 }
-                                className="px-2 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-[10px] font-black"
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-[10px] font-black cursor-pointer"
                               >
-                                عدم تداخل ✓
+                                <Check size={11} />
+                                <span>عدم تداخل</span>
                               </button>
                               <button
                                 type="button"
                                 onClick={() =>
                                   handleDisciplineDecision(p, orgPrefix, d.key, 'REJECTED', undefined, true)
                                 }
-                                className={`px-2 py-1 rounded-lg text-[10px] font-black border ${
+                                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-black border cursor-pointer ${
                                   isRej
                                     ? 'bg-rose-600 text-white border-rose-700'
                                     : 'bg-rose-50 hover:bg-rose-100 text-rose-800 border-rose-300'
                                 }`}
                               >
-                                رد ✗
+                                <X size={11} />
+                                <span>رد</span>
                               </button>
                             </div>
                           </div>
@@ -3510,19 +5201,26 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
 
                   <div className="pt-2 border-t border-[#ece5d8] flex flex-wrap items-center justify-between gap-2">
                     <WorkflowPipelineStepper item={p as any} mode="mini" />
-                    <WorkflowCustodyBadge
-                      item={p as any}
-                      currentUser={currentUser}
-                      userOrgType={userOrgType}
-                      showOnlyWhenLockedOrAssigned
-                      compact
-                    />
+                    {isIssuedAndApproved ? (
+                      <span className="px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-black">
+                        تایید نهایی مشاور (پایان گردش سند)
+                      </span>
+                    ) : (
+                      <WorkflowCustodyBadge
+                        item={p as any}
+                        currentUser={currentUser}
+                        userOrgType={userOrgType}
+                        showOnlyWhenLockedOrAssigned
+                        compact
+                      />
+                    )}
                   </div>
                 </div>
 
                 {/* Card Actions */}
                 <div className="pt-3 border-t border-[#ece5d8] flex flex-col gap-2">
                   {!isIssuedAndApproved &&
+                    !isReadOnlyEmployerUser &&
                     (st === WorkflowStatus.SENT_TO_CONSULTANT || st === WorkflowStatus.IN_CONSULTANT_REVIEW) &&
                     !allConsultantDiscApproved &&
                     (userOrgType === OrganizationType.CONSULTANT || currentUser?.role === 'SYSTEM_ADMIN') &&
@@ -3548,11 +5246,11 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                       className="w-full px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center justify-center gap-1.5 shadow-xs"
                     >
                       <Stamp size={14} />
-                      <span>صدور نهایی مجوز</span>
+                      <span>تایید نهایی مشاور و صدور مجوز</span>
                     </button>
                   )}
 
-                  {!isSenderLocked && openWorkflowModal && (
+                  {!isSenderLocked && !isReadOnlyEmployerUser && openWorkflowModal && (
                     <div className="flex justify-end">
                       <WorkflowActionToolbar
                         item={p as any}
@@ -3578,45 +5276,65 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
 
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
                     <div className="flex flex-wrap items-center gap-1">
-                      {isIssuedAndApproved && effectiveValidity !== 'CLOSED' && effectiveValidity !== 'SUSPENDED' && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setExtendTarget(p);
-                              setExtendNewEndTime(p.endTime || '20:00');
-                              setExtendNewEndDate(p.endDate || p.date);
-                              setExtendReason('');
-                            }}
-                            className="px-2.5 py-1.5 rounded-lg bg-sky-50 hover:bg-sky-100 text-sky-800 border border-sky-200 text-[10px] font-black flex items-center gap-1"
-                          >
-                            <CalendarClock size={12} /> تمدید
-                          </button>
-                          {canIssueOrLiftHold && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setSuspendTarget(p);
-                                setSuspendReason('');
-                              }}
-                              className="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 text-[10px] font-black flex items-center gap-1"
-                            >
-                              <PauseCircle size={12} /> توقف
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => setCloseOutTarget(p)}
-                            className="px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-black flex items-center gap-1"
-                          >
-                            <CheckCircle2 size={12} /> اختتام
-                          </button>
-                        </>
-                      )}
+                      {isIssuedAndApproved &&
+                        !isReadOnlyEmployerUser &&
+                        effectiveValidity !== 'CLOSED' &&
+                        effectiveValidity !== 'SUSPENDED' && (
+                          <>
+                            {/* Contractor: Request Extension ONLY when 2 days or less remain */}
+                            {canContractorRequestExtensionNow && (
+                              <button
+                                type="button"
+                                onClick={() => openContractorExtensionRequestModal(p)}
+                                className="px-2.5 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-950 border border-amber-400 text-[10px] font-black flex items-center gap-1"
+                              >
+                                <CalendarClock size={12} /> درخواست تمدید
+                              </button>
+                            )}
+
+                            {/* Consultant: Review/Approve/Modify Contractor's pending extension request */}
+                            {hasPendingExtensionRequestForConsultant && isConsultantOrAdmin && (
+                              <button
+                                type="button"
+                                onClick={() => openConsultantExtensionReviewModal(p)}
+                                className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black flex items-center gap-1"
+                              >
+                                <CalendarClock size={12} /> بررسی درخواست تمدید
+                              </button>
+                            )}
+
+                            {canIssueOrLiftHold && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSuspendTarget(p);
+                                  setSuspendReason('');
+                                }}
+                                className="px-2.5 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 text-[10px] font-black flex items-center gap-1"
+                              >
+                                <PauseCircle size={12} /> توقف
+                              </button>
+                            )}
+
+                            {/* Close-Out strictly ONLY for Consultant */}
+                            {canConsultantClosePermit && (
+                              <button
+                                type="button"
+                                onClick={() => setCloseOutTarget(p)}
+                                className="px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-black flex items-center gap-1"
+                              >
+                                <CheckCircle2 size={12} /> اختتام
+                              </button>
+                            )}
+                          </>
+                        )}
                       {isIssuedAndApproved && effectiveValidity === 'SUSPENDED' && canIssueOrLiftHold && (
                         <button
                           type="button"
-                          onClick={() => handleResumePermit(p)}
+                          onClick={() => {
+                            setResumeTarget(p);
+                            setResumeReason('');
+                          }}
                           className="px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-black flex items-center gap-1"
                         >
                           <PlayCircle size={12} /> رفع توقف
@@ -3705,6 +5423,10 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                     myPendingDisciplines,
                     passedChecklistCount,
                     checklistTotal,
+                    isTwoDaysToExpiryAlarm,
+                    canContractorRequestExtensionNow,
+                    hasPendingExtensionRequestForConsultant,
+                    hasModifiedExtensionAlarmForContractor,
                   } = entry;
                   const valMeta = VALIDITY_META[effectiveValidity];
                   const riskMeta = RISK_LEVEL_META[p.riskLevel || catCfg.defaultRisk];
@@ -3788,6 +5510,29 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                               نقشه IFC: {p.linkedDrawingNumber}
                             </span>
                           )}
+                          {p.estimateItemCode && (
+                            <span className="font-mono text-indigo-800 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200">
+                              فهرست بها: {p.estimateItemCode}
+                              {p.estimatedVolume ? ` (${Number(p.estimatedVolume).toLocaleString('fa-IR')} ${p.volumeUnit || ''})` : ''}
+                            </span>
+                          )}
+                          {p.wbsCode && (
+                            <span className="font-mono text-stone-700 bg-stone-100 px-2 py-0.5 rounded border border-stone-200">
+                              WBS: {p.wbsCode}
+                            </span>
+                          )}
+                          {p.linkedMaterialRef && (
+                            <span className="font-mono text-amber-900 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
+                              حواله MIV: {p.linkedMaterialRef}
+                            </span>
+                          )}
+                          {entry.hseLink.status !== 'NOT_REQUIRED' && (
+                            <span className={`px-2 py-0.5 rounded border text-[9px] font-black ${HSE_GATE_META[entry.hseLink.status].style}`}>
+                              {entry.hseLink.hsePermit?.permitNumber || p.linkedHsePermitNumber
+                                ? `HSE: ${entry.hseLink.hsePermit?.permitNumber || p.linkedHsePermitNumber}`
+                                : HSE_GATE_META[entry.hseLink.status].label}
+                            </span>
+                          )}
                           {p.linkedMinuteNumber && (
                             <span className="font-mono text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
                               صورت‌جلسه: {p.linkedMinuteNumber}
@@ -3809,6 +5554,32 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                           <span className={`inline-block px-2 py-0.5 rounded-md border text-[10px] font-black ${valMeta.style}`}>
                             {isIssuedAndApproved ? valMeta.label : 'در انتظار تکمیل تاییدات'}
                           </span>
+                          {effectiveValidity === 'CLOSED' && (
+                            <span className="inline-block px-2 py-0.5 rounded-md bg-stone-100 border border-stone-300 text-stone-800 text-[9px] font-black">
+                              تاریخ بسته شدن: {p.closeOut?.closedDate || p.endDate}
+                            </span>
+                          )}
+                          {isTwoDaysToExpiryAlarm && !isReadOnlyEmployerUser && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 border border-amber-400 text-amber-950 text-[9px] font-black">
+                              <AlertTriangle size={10} className="text-amber-700 shrink-0" />
+                              <span>
+                                آلارم:{' '}
+                                {entry.daysRemaining === 0
+                                  ? 'آخرین روز اعتبار'
+                                  : `${(entry.daysRemaining ?? 2).toLocaleString('fa-IR')} روز مانده به خاتمه`}
+                              </span>
+                            </span>
+                          )}
+                          {p.extensionRequest?.status === 'PENDING_CONSULTANT' && (
+                            <span className="inline-block px-2 py-0.5 rounded-md bg-indigo-50 border border-indigo-300 text-indigo-900 text-[9px] font-black">
+                              درخواست تمدید تا {p.extensionRequest.requestedEndDate} (منتظر مشاور)
+                            </span>
+                          )}
+                          {hasModifiedExtensionAlarmForContractor && !isReadOnlyEmployerUser && isContractorOrAdmin && (
+                            <span className="inline-block px-2 py-0.5 rounded-md bg-sky-100 border border-sky-400 text-sky-950 text-[9px] font-black">
+                              آلارم: زمان تمدید توسط مشاور به {p.extensionRequest?.approvedEndDate || p.endDate} اصلاح شد
+                            </span>
+                          )}
                           <span
                             className={`inline-block px-2 py-0.5 rounded-md border text-[9px] font-black ${
                               checklistTotal === 0
@@ -3823,8 +5594,20 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                               : `چک‌لیست مشاور: ${passedChecklistCount.toLocaleString('fa-IR')}/${checklistTotal.toLocaleString('fa-IR')} تایید`}
                           </span>
                         </div>
-                        {p.suspensionReason && (
+                        {effectiveValidity === 'SUSPENDED' && p.suspensionReason && (
                           <div className="text-[10px] font-black text-rose-700">توقف: {p.suspensionReason}</div>
+                        )}
+                        {effectiveValidity !== 'SUSPENDED' && p.resumeReason && (
+                          <div className="space-y-0.5">
+                            {p.lastSuspensionReason && (
+                              <div className="text-[9px] font-bold text-stone-500">
+                                توقف قبلی: {p.lastSuspensionReason}
+                              </div>
+                            )}
+                            <div className="text-[10px] font-black text-emerald-700">
+                              رفع توقف: {p.resumeReason}
+                            </div>
+                          </div>
                         )}
                       </td>
 
@@ -3875,63 +5658,70 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                                           : 'bg-white text-stone-600 border-stone-300'
                                   }`}
                                 >
-                                  {d.short} {isRej ? '✗' : ''}
+                                  <span className="inline-flex items-center gap-0.5">
+                                    <span>{d.short}</span>
+                                    {isRej && <X size={10} />}
+                                  </span>
                                 </span>
                               );
                             })}
                           </div>
 
                           {/* Quick discipline approve / reject buttons right inside the row if assigned to currentUser */}
-                          {myPendingDisciplines.map((d) => {
-                            const curDet = p[`${orgPrefix}${d.key}` as keyof WorkPermit] as ApprovalDetail | undefined;
-                            const isRej = curDet?.approvalStatus === 'REJECTED';
-                            return (
-                              <div
-                                key={d.key}
-                                className="mt-1 px-2 py-1 rounded-lg bg-amber-50 border border-amber-300 flex flex-wrap items-center justify-center gap-1"
-                              >
-                                <span className="text-[9px] font-black text-amber-950">{d.short}:</span>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleDisciplineDecision(p, orgPrefix, d.key, 'APPROVED_TECH', undefined, true)
-                                  }
-                                  className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[9px] font-black"
-                                  title="تایید فنی دیسیپلین شما"
+                          {!isReadOnlyEmployerUser &&
+                            myPendingDisciplines.map((d) => {
+                              const curDet = p[`${orgPrefix}${d.key}` as keyof WorkPermit] as ApprovalDetail | undefined;
+                              const isRej = curDet?.approvalStatus === 'REJECTED';
+                              return (
+                                <div
+                                  key={d.key}
+                                  className="mt-1 px-2 py-1 rounded-lg bg-amber-50 border border-amber-300 flex flex-wrap items-center justify-center gap-1"
                                 >
-                                  تایید فنی ✓
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleDisciplineDecision(p, orgPrefix, d.key, 'APPROVED_NO_CLASH', undefined, true)
-                                  }
-                                  className="px-1.5 py-0.5 rounded bg-sky-600 hover:bg-sky-700 text-white text-[9px] font-black"
-                                  title="تایید عدم تداخل (No-Clash)"
-                                >
-                                  عدم تداخل ✓
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleDisciplineDecision(p, orgPrefix, d.key, 'REJECTED', undefined, true)
-                                  }
-                                  className={`px-1.5 py-0.5 rounded text-[9px] font-black border ${
-                                    isRej
-                                      ? 'bg-rose-600 text-white border-rose-700'
-                                      : 'bg-rose-50 hover:bg-rose-100 text-rose-800 border-rose-300'
-                                  }`}
-                                  title="رد / اعلام نقص فنی در دیسیپلین شما"
-                                >
-                                  رد ✗
-                                </button>
-                              </div>
-                            );
-                          })}
+                                  <span className="text-[9px] font-black text-amber-950">{d.short}:</span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleDisciplineDecision(p, orgPrefix, d.key, 'APPROVED_TECH', undefined, true)
+                                    }
+                                    className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[9px] font-black inline-flex items-center gap-0.5"
+                                    title="تایید فنی دیسیپلین شما"
+                                  >
+                                    <span>تایید فنی</span>
+                                    <Check size={10} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleDisciplineDecision(p, orgPrefix, d.key, 'APPROVED_NO_CLASH', undefined, true)
+                                    }
+                                    className="px-1.5 py-0.5 rounded bg-sky-600 hover:bg-sky-700 text-white text-[9px] font-black inline-flex items-center gap-0.5"
+                                    title="تایید عدم تداخل (No-Clash)"
+                                  >
+                                    <span>عدم تداخل</span>
+                                    <Check size={10} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleDisciplineDecision(p, orgPrefix, d.key, 'REJECTED', undefined, true)
+                                    }
+                                    className={`px-1.5 py-0.5 rounded text-[9px] font-black border inline-flex items-center gap-0.5 ${
+                                      isRej
+                                        ? 'bg-rose-600 text-white border-rose-700'
+                                        : 'bg-rose-50 hover:bg-rose-100 text-rose-800 border-rose-300'
+                                    }`}
+                                    title="رد / اعلام نقص فنی در دیسیپلین شما"
+                                  >
+                                    <span>رد</span>
+                                    <X size={10} />
+                                  </button>
+                                </div>
+                              );
+                            })}
                         </div>
                       </td>
 
-                      {/* Workflow & Gatekeeper Status */}
+                      {/* Workflow & Gatekeeper Status (Terminates at Consultant Final Approval) */}
                       <td className="p-3.5 align-middle text-center">
                         <div className="flex flex-col items-center gap-1.5">
                           <WorkflowPipelineStepper item={p as any} mode="mini" />
@@ -3942,24 +5732,61 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                             showOnlyWhenLockedOrAssigned
                             compact
                           />
-                          {!isIssuedAndApproved && (
-                            <span className="text-[9px] font-black text-stone-500">
-                              {st === WorkflowStatus.SENT_TO_CONSULTANT || st === WorkflowStatus.IN_CONSULTANT_REVIEW
-                                ? allConsultantDiscApproved
-                                  ? prereqGate.isCleared
-                                    ? '✅ ۶/۶ دیسیپلین مشاور تایید — آماده صدور توسط سرپرست نظارت'
-                                    : '🔒 ۶/۶ دیسیپلین تایید — قفل صدور تا تکمیل مجوز پیش‌نیاز'
-                                  : st === WorkflowStatus.SENT_TO_CONSULTANT &&
-                                      p.disciplineRoutingStage !== 'CONSULTANT_DISCIPLINES'
-                                    ? '📥 در کارتابل سرپرست نظارت / مدیر پروژه مشاور جهت ارجاع به ۶ دیسیپلین'
-                                    : `⏳ در انتظار تکمیل ۶ دیسیپلین مشاور (${consultantApprovedCount}/۶)`
-                                : st === WorkflowStatus.REJECTED
-                                  ? '↩ عودت شده از مشاور — در کارتابل سرپرست کارگاه / مدیر پروژه پیمانکار جهت اصلاح، حذف یا ارسال مجدد'
-                                  : allContractorDiscApproved
-                                    ? prereqGate.isCleared
-                                      ? '✅ ۶/۶ دیسیپلین پیمانکار تایید — آماده ارسال به مشاور'
-                                      : '🔒 ۶/۶ دیسیپلین تایید — قفل ارسال به مشاور تا تایید پیش‌نیاز'
-                                    : `⏳ در انتظار تکمیل ۶ دیسیپلین پیمانکار (${contractorApprovedCount}/۶)`}
+                          {isIssuedAndApproved ? (
+                            <span className="px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-[9px] font-black inline-flex items-center gap-1">
+                              <CheckCircle2 size={11} className="text-emerald-600 shrink-0" />
+                              <span>تایید نهایی مشاور (پایان گردش سند)</span>
+                            </span>
+                          ) : (
+                            <span className="text-[9px] font-black text-stone-500 inline-flex items-center justify-center gap-1">
+                              {st === WorkflowStatus.SENT_TO_CONSULTANT || st === WorkflowStatus.IN_CONSULTANT_REVIEW ? (
+                                allConsultantDiscApproved ? (
+                                  prereqGate.isCleared ? (
+                                    <>
+                                      <CheckCircle2 size={11} className="text-emerald-600 shrink-0" />
+                                      <span>۶/۶ دیسیپلین مشاور تایید — آماده تایید نهایی و صدور توسط مشاور</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Lock size={11} className="text-amber-600 shrink-0" />
+                                      <span>۶/۶ دیسیپلین تایید — قفل صدور تا تکمیل مجوز پیش‌نیاز</span>
+                                    </>
+                                  )
+                                ) : st === WorkflowStatus.SENT_TO_CONSULTANT &&
+                                  p.disciplineRoutingStage !== 'CONSULTANT_DISCIPLINES' ? (
+                                  <>
+                                    <Inbox size={11} className="text-sky-600 shrink-0" />
+                                    <span>در کارتابل سرپرست نظارت / مدیر پروژه مشاور جهت ارجاع به ۶ دیسیپلین</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Clock size={11} className="text-amber-600 shrink-0" />
+                                    <span>{`در انتظار تکمیل ۶ دیسیپلین مشاور (${consultantApprovedCount}/۶)`}</span>
+                                  </>
+                                )
+                              ) : st === WorkflowStatus.REJECTED ? (
+                                <>
+                                  <RotateCcw size={11} className="text-rose-600 shrink-0" />
+                                  <span>عودت شده از مشاور — در کارتابل سرپرست کارگاه / مدیر پروژه پیمانکار جهت اصلاح، حذف یا ارسال مجدد</span>
+                                </>
+                              ) : allContractorDiscApproved ? (
+                                prereqGate.isCleared ? (
+                                  <>
+                                    <CheckCircle2 size={11} className="text-emerald-600 shrink-0" />
+                                    <span>۶/۶ دیسیپلین پیمانکار تایید — آماده ارسال به مشاور</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Lock size={11} className="text-amber-600 shrink-0" />
+                                    <span>۶/۶ دیسیپلین تایید — قفل ارسال به مشاور تا تایید پیش‌نیاز</span>
+                                  </>
+                                )
+                              ) : (
+                                <>
+                                  <Clock size={11} className="text-amber-600 shrink-0" />
+                                  <span>{`در انتظار تکمیل ۶ دیسیپلین پیمانکار (${contractorApprovedCount}/۶)`}</span>
+                                </>
+                              )}
                             </span>
                           )}
                         </div>
@@ -3972,15 +5799,18 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                             !!currentUser && WorkflowService.isWorkPermitLockedForSender(p, currentUser);
                           const isContractorManagerOnReturnedOrDraft =
                             !isIssuedAndApproved &&
+                            !isReadOnlyEmployerUser &&
                             (userOrgType === OrganizationType.CONTRACTOR || currentUser?.role === 'SYSTEM_ADMIN') &&
                             isCurrentUserSiteOrPM &&
                             (st === WorkflowStatus.REJECTED || st === WorkflowStatus.DRAFT || st === WorkflowStatus.IN_REVIEW);
                           const canEditPermit =
+                            !isReadOnlyEmployerUser &&
                             !isSenderLocked &&
                             !p.isFinalFrozen &&
                             !isIssuedAndApproved &&
                             (!currentUser || isContractorManagerOnReturnedOrDraft || WorkflowService.canEdit(p, currentUser));
                           const canDeletePermit =
+                            !isReadOnlyEmployerUser &&
                             !isSenderLocked &&
                             !p.isFinalFrozen &&
                             !isIssuedAndApproved &&
@@ -3994,6 +5824,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
 
                           const canConsultantIssueNow =
                             !isIssuedAndApproved &&
+                            !isReadOnlyEmployerUser &&
                             (st === WorkflowStatus.SENT_TO_CONSULTANT || st === WorkflowStatus.IN_CONSULTANT_REVIEW) &&
                             allConsultantDiscApproved &&
                             (userOrgType === OrganizationType.CONSULTANT || currentUser?.role === 'SYSTEM_ADMIN') &&
@@ -4001,6 +5832,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
 
                           const canConsultantManagerDispatchNow =
                             !isIssuedAndApproved &&
+                            !isReadOnlyEmployerUser &&
                             (st === WorkflowStatus.SENT_TO_CONSULTANT || st === WorkflowStatus.IN_CONSULTANT_REVIEW) &&
                             !allConsultantDiscApproved &&
                             (userOrgType === OrganizationType.CONSULTANT || currentUser?.role === 'SYSTEM_ADMIN') &&
@@ -4031,11 +5863,11 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                                   className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-black flex items-center gap-1 shadow-xs whitespace-nowrap"
                                 >
                                   <Stamp size={13} />
-                                  <span>صدور نهایی مجوز</span>
+                                  <span>تایید نهایی مشاور و صدور مجوز</span>
                                 </button>
                               )}
 
-                              {!isSenderLocked && openWorkflowModal && (
+                              {!isSenderLocked && !isReadOnlyEmployerUser && openWorkflowModal && (
                                 <WorkflowActionToolbar
                                   item={p as any}
                                   currentUser={currentUser}
@@ -4059,22 +5891,36 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
 
                               <div className="flex flex-wrap justify-end gap-1">
                                 {isIssuedAndApproved &&
+                                  !isReadOnlyEmployerUser &&
                                   effectiveValidity !== 'CLOSED' &&
                                   effectiveValidity !== 'SUSPENDED' && (
                                     <>
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setExtendTarget(p);
-                                          setExtendNewEndTime(p.endTime || '20:00');
-                                          setExtendNewEndDate(p.endDate || p.date);
-                                          setExtendReason('');
-                                        }}
-                                        className="p-1.5 rounded-lg bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-700"
-                                        title="تمدید بازه اعتبار مجوز"
-                                      >
-                                        <CalendarClock size={14} />
-                                      </button>
+                                      {/* Contractor: Request Extension ONLY when 2 days or less remain */}
+                                      {canContractorRequestExtensionNow && (
+                                        <button
+                                          type="button"
+                                          onClick={() => openContractorExtensionRequestModal(p)}
+                                          className="px-2.5 py-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 border border-amber-400 text-amber-950 text-[10px] font-black flex items-center gap-1"
+                                          title="درخواست تمدید مجوز کار و ارسال به مشاور (فعال در ۲ روز پایانی اعتبار)"
+                                        >
+                                          <CalendarClock size={13} />
+                                          <span>درخواست تمدید</span>
+                                        </button>
+                                      )}
+
+                                      {/* Consultant: Review/Approve/Modify Contractor's extension request */}
+                                      {hasPendingExtensionRequestForConsultant && isConsultantOrAdmin && (
+                                        <button
+                                          type="button"
+                                          onClick={() => openConsultantExtensionReviewModal(p)}
+                                          className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black flex items-center gap-1"
+                                          title="بررسی، تایید یا اصلاح تاریخ تمدید درخواستی پیمانکار"
+                                        >
+                                          <CalendarClock size={13} />
+                                          <span>بررسی تمدید</span>
+                                        </button>
+                                      )}
+
                                       {canIssueOrLiftHold && (
                                         <button
                                           type="button"
@@ -4088,27 +5934,36 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                                           <PauseCircle size={14} />
                                         </button>
                                       )}
-                                      <button
-                                        type="button"
-                                        onClick={() => setCloseOutTarget(p)}
-                                        className="p-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-700"
-                                        title="اختتام مجوز کار"
-                                      >
-                                        <CheckCircle2 size={14} />
-                                      </button>
+
+                                      {/* Close-Out strictly ONLY for Consultant */}
+                                      {canConsultantClosePermit && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setCloseOutTarget(p)}
+                                          className="px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-[10px] font-black flex items-center gap-1"
+                                          title="اختتام مجوز کار توسط مهندس مشاور (ثبت تاریخ بسته شدن مجوز)"
+                                        >
+                                          <CheckCircle2 size={13} />
+                                          <span>اختتام</span>
+                                        </button>
+                                      )}
                                     </>
                                   )}
                                 {isIssuedAndApproved && effectiveValidity === 'SUSPENDED' && canIssueOrLiftHold && (
                                   <button
                                     type="button"
-                                    onClick={() => handleResumePermit(p)}
-                                    className="p-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-700"
-                                    title="رفع توقف فنی"
+                                    onClick={() => {
+                                      setResumeTarget(p);
+                                      setResumeReason('');
+                                    }}
+                                    className="px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-[10px] font-black flex items-center gap-1"
+                                    title="رفع توقف فنی و ثبت علت بازگشایی مجوز"
                                   >
-                                    <PlayCircle size={14} />
+                                    <PlayCircle size={13} />
+                                    <span>رفع توقف</span>
                                   </button>
                                 )}
-                                {effectiveValidity === 'CLOSED' && !p.linkedMinuteNumber && (
+                                {effectiveValidity === 'CLOSED' && !p.linkedMinuteNumber && !isReadOnlyEmployerUser && (
                                   <button
                                     type="button"
                                     onClick={() => handleCreateMinuteFromPermit(p)}
@@ -4128,6 +5983,16 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                                   <Eye size={13} />
                                   <span>برگه مجوز</span>
                                 </button>
+                                {canCreate && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openClonePermitForm(p)}
+                                    className="p-1.5 rounded-lg bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-800"
+                                    title="کپی و صدور مجوز مرحله بعد از روی این الگو"
+                                  >
+                                    <Copy size={14} />
+                                  </button>
+                                )}
                                 {canEditPermit && (
                                   <button
                                     type="button"
@@ -4512,7 +6377,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                       <div className="font-black text-stone-900 mt-0.5">
                         {formPrerequisiteGate.hasPrerequisite
                           ? `${formPrerequisiteGate.prereqPermit?.number || permitForm.prerequisitePermitNumber} (${
-                              formPrerequisiteGate.isCleared ? 'تایید ✓' : 'ناقص ✗'
+                              formPrerequisiteGate.isCleared ? 'تاییدشده' : 'ناقص'
                             })`
                           : 'اولین مرحله (فاقد پیش‌نیاز)'}
                       </div>
@@ -4524,6 +6389,87 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                       </div>
                     </div>
                   </div>
+
+                  {/* Cross-Module Traceability Strip (BoQ Estimate, WBS, Daily Execution, MIV, HSE & Minute) */}
+                  {(() => {
+                    const tr = resolvePermitTraceability(permitForm);
+                    const hseInfo = resolveHseLinkInfo(permitForm);
+                    const hasAnyLink =
+                      Boolean(permitForm.estimateItemCode) ||
+                      Boolean(permitForm.wbsCode) ||
+                      Boolean(permitForm.linkedMaterialRef) ||
+                      Boolean(permitForm.linkedMinuteNumber) ||
+                      tr.dailyReportCount > 0 ||
+                      hseInfo.status !== 'NOT_REQUIRED';
+                    if (!hasAnyLink) return null;
+                    return (
+                      <div className="bg-indigo-50/50 border border-indigo-200 rounded-2xl p-3.5 space-y-2.5">
+                        <div className="text-xs font-black text-indigo-950 flex items-center gap-1.5">
+                          <Link2 size={14} className="text-indigo-700" />
+                          <span>زنجیره یکپارچه‌سازی با قرارداد فهرست بهایی، مصالح، اجرا و ایمنی</span>
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5 text-xs">
+                          <div className="p-2.5 rounded-xl bg-white border border-indigo-100">
+                            <div className="text-[10px] font-bold text-stone-500">ردیف برآورد / فهرست بها</div>
+                            <div className="font-mono font-black text-indigo-950 mt-0.5">
+                              {permitForm.estimateItemCode || '—'}
+                            </div>
+                            {tr.matchedEstimate?.description && (
+                              <div className="text-[10px] font-bold text-stone-600 line-clamp-1 mt-0.5">
+                                {tr.matchedEstimate.description}
+                              </div>
+                            )}
+                            {permitForm.estimatedVolume !== undefined && Number(permitForm.estimatedVolume) > 0 && (
+                              <div className="text-[10px] font-black text-emerald-700 mt-0.5">
+                                حجم مجوز: {Number(permitForm.estimatedVolume).toLocaleString('fa-IR')}{' '}
+                                {permitForm.volumeUnit || tr.matchedEstimate?.unit || ''}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="p-2.5 rounded-xl bg-white border border-indigo-100">
+                            <div className="text-[10px] font-bold text-stone-500">کارکرد ثبت‌شده در گزارش روزانه</div>
+                            <div className="font-black text-stone-900 mt-0.5">
+                              {tr.dailyReportCount > 0
+                                ? `${tr.reportedDailyQty.toLocaleString('fa-IR')} ${permitForm.volumeUnit || tr.matchedEstimate?.unit || ''} (${tr.dailyReportCount.toLocaleString('fa-IR')} گزارش)`
+                                : 'هنوز در گزارش روزانه ثبت نشده'}
+                            </div>
+                            {permitForm.wbsCode && (
+                              <div className="text-[10px] font-mono font-bold text-stone-600 mt-0.5">
+                                WBS: {permitForm.wbsCode}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="p-2.5 rounded-xl bg-white border border-indigo-100">
+                            <div className="text-[10px] font-bold text-stone-500">حواله مصالح پای کار (MIV)</div>
+                            <div className="font-mono font-black text-amber-900 mt-0.5">
+                              {permitForm.linkedMaterialRef || 'متصل نشده'}
+                            </div>
+                            {permitForm.linkedMinuteNumber && (
+                              <div className="text-[10px] font-mono font-black text-emerald-800 mt-0.5">
+                                صورت‌جلسه: {permitForm.linkedMinuteNumber}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="p-2.5 rounded-xl bg-white border border-indigo-100">
+                            <div className="text-[10px] font-bold text-stone-500">وضعیت گیت ایمنی (HSE)</div>
+                            <div className="mt-1">
+                              <span className={`inline-flex px-2 py-0.5 rounded border text-[10px] font-black ${HSE_GATE_META[hseInfo.status].style}`}>
+                                {HSE_GATE_META[hseInfo.status].label}
+                              </span>
+                            </div>
+                            {(hseInfo.hsePermit?.permitNumber || permitForm.linkedHsePermitNumber) && (
+                              <div className="text-[10px] font-mono font-bold text-stone-700 mt-0.5">
+                                شماره HSE: {hseInfo.hsePermit?.permitNumber || permitForm.linkedHsePermitNumber}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   {/* Consultant Checklist Summary */}
                   <div className="bg-[#faf8f4] border border-[#e5ded0] rounded-2xl p-4 space-y-2">
@@ -4545,13 +6491,23 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                               {(idx + 1).toLocaleString('fa-IR')}. {chk.question}
                             </span>
                             <span
-                              className={`px-2 py-0.5 rounded text-[10px] font-black shrink-0 ${
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-black shrink-0 ${
                                 chk.status === 'YES'
                                   ? 'bg-emerald-100 text-emerald-800'
                                   : 'bg-rose-100 text-rose-800'
                               }`}
                             >
-                              {chk.status === 'YES' ? 'تایید ✓' : 'نقص ✗'}
+                              {chk.status === 'YES' ? (
+                                <>
+                                  <span>تایید</span>
+                                  <Check size={11} />
+                                </>
+                              ) : (
+                                <>
+                                  <span>نقص</span>
+                                  <X size={11} />
+                                </>
+                              )}
                             </span>
                           </div>
                         ))}
@@ -4593,9 +6549,12 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                                 </td>
                                 <td className="p-2.5">
                                   {cont.isApproved ? (
-                                    <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-black">
-                                      {cont.approvalStatus === 'APPROVED_NO_CLASH' ? 'عدم تداخل ✓' : 'تایید فنی ✓'}{' '}
-                                      {cont.date ? `(${cont.date})` : ''}
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-black">
+                                      <Check size={11} />
+                                      <span>
+                                        {cont.approvalStatus === 'APPROVED_NO_CLASH' ? 'عدم تداخل' : 'تایید فنی'}{' '}
+                                        {cont.date ? `(${cont.date})` : ''}
+                                      </span>
                                     </span>
                                   ) : (
                                     <span className="text-[10px] font-bold text-stone-400">در انتظار تایید</span>
@@ -4606,9 +6565,12 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                                 </td>
                                 <td className="p-2.5">
                                   {cons.isApproved ? (
-                                    <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-black">
-                                      {cons.approvalStatus === 'APPROVED_NO_CLASH' ? 'عدم تداخل ✓' : 'تایید فنی ✓'}{' '}
-                                      {cons.date ? `(${cons.date})` : ''}
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10px] font-black">
+                                      <Check size={11} />
+                                      <span>
+                                        {cons.approvalStatus === 'APPROVED_NO_CLASH' ? 'عدم تداخل' : 'تایید فنی'}{' '}
+                                        {cons.date ? `(${cons.date})` : ''}
+                                      </span>
                                     </span>
                                   ) : (
                                     <span className="text-[10px] font-bold text-stone-400">در انتظار تایید</span>
@@ -4644,13 +6606,20 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                         )}
                       </div>
                       <span
-                        className={`px-3 py-1 rounded-xl text-xs font-black border ${
+                        className={`inline-flex items-center gap-1 px-3 py-1 rounded-xl text-xs font-black border ${
                           permitForm.contractorSiteManagerApproval?.isApproved
                             ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
                             : 'bg-stone-100 text-stone-500 border-stone-300'
                         }`}
                       >
-                        {permitForm.contractorSiteManagerApproval?.isApproved ? 'تایید و ارسال شده ✓' : 'منتظر ۶/۶ دیسیپلین'}
+                        {permitForm.contractorSiteManagerApproval?.isApproved ? (
+                          <>
+                            <Check size={12} />
+                            <span>تایید و ارسال شده</span>
+                          </>
+                        ) : (
+                          'منتظر ۶/۶ دیسیپلین'
+                        )}
                       </span>
                     </div>
 
@@ -4667,13 +6636,20 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                         )}
                       </div>
                       <span
-                        className={`px-3 py-1 rounded-xl text-xs font-black border ${
+                        className={`inline-flex items-center gap-1 px-3 py-1 rounded-xl text-xs font-black border ${
                           permitForm.consultantSiteManagerApproval?.isApproved
                             ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
                             : 'bg-stone-100 text-stone-500 border-stone-300'
                         }`}
                       >
-                        {permitForm.consultantSiteManagerApproval?.isApproved ? 'مجوز صادر شده ✓' : 'در انتظار صدور'}
+                        {permitForm.consultantSiteManagerApproval?.isApproved ? (
+                          <>
+                            <Check size={12} />
+                            <span>مجوز صادر شده</span>
+                          </>
+                        ) : (
+                          'در انتظار صدور'
+                        )}
                       </span>
                     </div>
                   </div>
@@ -4775,7 +6751,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                               return (
                                 <option key={x.id} value={x.id}>
                                   [{x.number}] {x.operationTypeCustom || x.description} — {x.location} (
-                                  {xEval.isCleared ? 'چک‌لیست و مجوز تایید شده ✓' : 'در جریان / ناقص ⏳'})
+                                  {xEval.isCleared ? 'چک‌لیست و مجوز تایید شده' : 'در جریان / ناقص'})
                                 </option>
                               );
                             })}
@@ -4958,6 +6934,195 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                         />
                       </div>
                     </div>
+
+                    {/* Unit-Price Contract & Cross-Module Linkage Panel (برآورد پیمان، WBS، مصالح MIV، موقعیت هندسی و HSE) */}
+                    <div className="p-3.5 rounded-xl bg-white border border-[#e5ded0] space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#ece5d8] pb-2">
+                        <div className="text-[11px] font-black text-stone-900 flex items-center gap-1.5">
+                          <Link2 size={14} className="text-indigo-600" />
+                          <span>اتصال به برآورد پیمان (فهرست بها)، WBS، حواله مصالح (MIV) و مجوز ایمنی (HSE)</span>
+                        </div>
+                        <span className="text-[10px] font-bold text-stone-500">
+                          جهت تولید خودکار ریزمتره فهرست بهایی هنگام اختتام مجوز و کنترل در گزارش روزانه اجرا
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                        <div className="md:col-span-2">
+                          <label className="text-[10px] font-black text-stone-500 block mb-1">
+                            ردیف برآورد پیمان / فهرست بها
+                          </label>
+                          <select
+                            disabled={!canEditContractorFields}
+                            value={permitForm.estimateItemCode || ''}
+                            onChange={(e) => {
+                              const codeVal = e.target.value;
+                              const picked = projectEstimates.find(
+                                (item) => String(item.code || item.itemCode || '').trim() === codeVal,
+                              );
+                              setPermitForm((p) => ({
+                                ...p,
+                                estimateItemCode: codeVal || undefined,
+                                volumeUnit: picked?.unit || p.volumeUnit,
+                                wbsCode: !p.wbsCode && picked?.wbsCode ? picked.wbsCode : p.wbsCode,
+                              }));
+                            }}
+                            className="w-full px-3 py-2 rounded-xl bg-[#faf8f4] border border-[#e5ded0] text-xs font-bold text-stone-900 outline-none disabled:bg-stone-100"
+                          >
+                            <option value="">-- انتخاب ردیف فهرست بها از برآورد پیمان (اختیاری) --</option>
+                            {projectEstimates.map((est) => {
+                              const code = String(est.code || est.itemCode || '').trim();
+                              return (
+                                <option key={est.id || code} value={code}>
+                                  [{code}] {String(est.description || '').slice(0, 58)} ({est.unit || '—'} · برآورد: {Number(est.quantity || 0).toLocaleString('fa-IR')})
+                                </option>
+                              );
+                            })}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="text-[10px] font-black text-stone-500 block mb-1">
+                            حجم / مقدار برآوردی این مجوز
+                          </label>
+                          <div className="flex gap-1.5">
+                            <input
+                              type="number"
+                              min={0}
+                              step="any"
+                              disabled={!canEditContractorFields}
+                              value={permitForm.estimatedVolume ?? ''}
+                              onChange={(e) =>
+                                setPermitForm((p) => ({
+                                  ...p,
+                                  estimatedVolume: e.target.value === '' ? undefined : Number(e.target.value),
+                                }))
+                              }
+                              placeholder="مثلاً: ۴۵"
+                              className="w-2/3 px-2.5 py-2 rounded-xl bg-[#faf8f4] border border-[#e5ded0] text-xs font-mono font-black text-stone-900 outline-none disabled:bg-stone-100"
+                            />
+                            <input
+                              disabled={!canEditContractorFields}
+                              value={permitForm.volumeUnit || ''}
+                              onChange={(e) => setPermitForm((p) => ({ ...p, volumeUnit: e.target.value }))}
+                              placeholder="واحد"
+                              className="w-1/3 px-2 py-2 rounded-xl bg-[#faf8f4] border border-[#e5ded0] text-xs font-bold text-center text-stone-800 outline-none disabled:bg-stone-100"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="text-[10px] font-black text-stone-500 block mb-1">
+                            کد فعالیت زمان‌بندی (WBS)
+                          </label>
+                          <select
+                            disabled={!canEditContractorFields}
+                            value={permitForm.wbsCode || ''}
+                            onChange={(e) => {
+                              const wCode = e.target.value;
+                              const matched = projectWbsOptions.find((w) => w.code === wCode);
+                              setPermitForm((p) => ({
+                                ...p,
+                                wbsCode: wCode || undefined,
+                                wbsNodeId: matched?.nodeId || undefined,
+                              }));
+                            }}
+                            className="w-full px-3 py-2 rounded-xl bg-[#faf8f4] border border-[#e5ded0] text-xs font-bold text-stone-900 outline-none disabled:bg-stone-100"
+                          >
+                            <option value="">-- بدون کد WBS --</option>
+                            {projectWbsOptions.map((w) => (
+                              <option key={w.code} value={w.code}>
+                                [{w.code}] {w.title}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="text-[10px] font-black text-stone-500 block mb-1">محور / آکس اجرایی</label>
+                          <input
+                            disabled={!canEditContractorFields}
+                            value={permitForm.axisRange || ''}
+                            onChange={(e) => setPermitForm((p) => ({ ...p, axisRange: e.target.value }))}
+                            placeholder="مثلاً: آکس A-D / 1-4"
+                            className="w-full px-3 py-2 rounded-xl bg-[#faf8f4] border border-[#e5ded0] text-xs font-bold text-stone-800 outline-none disabled:bg-stone-100"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="text-[10px] font-black text-stone-500 block mb-1">کد تراز ارتفاعی</label>
+                          <input
+                            disabled={!canEditContractorFields}
+                            value={permitForm.elevationLevel || ''}
+                            onChange={(e) => setPermitForm((p) => ({ ...p, elevationLevel: e.target.value }))}
+                            placeholder="مثلاً: تراز 3.50+"
+                            className="w-full px-3 py-2 rounded-xl bg-[#faf8f4] border border-[#e5ded0] text-xs font-bold text-stone-800 outline-none disabled:bg-stone-100"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="text-[10px] font-black text-stone-500 block mb-1">
+                            حواله خروج مصالح پای کار (MIV)
+                          </label>
+                          <select
+                            disabled={!canEditContractorFields}
+                            value={permitForm.linkedMaterialRef || ''}
+                            onChange={(e) => setPermitForm((p) => ({ ...p, linkedMaterialRef: e.target.value || undefined }))}
+                            className="w-full px-3 py-2 rounded-xl bg-[#faf8f4] border border-[#e5ded0] text-xs font-bold text-stone-900 outline-none disabled:bg-stone-100"
+                          >
+                            <option value="">-- بدون حواله MIV (اختیاری) --</option>
+                            {projectMivs.map((m) => {
+                              const num = String(m.serialNumber || m.mivNumber || m.number || m.id || '').trim();
+                              return (
+                                <option key={m.id || num} value={num}>
+                                  {num} ({m.date || '—'} · {m.requestedBy || m.contractorName || m.location || 'تحویل کارگاه'})
+                                </option>
+                              );
+                            })}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="text-[10px] font-black text-stone-500 flex items-center justify-between mb-1">
+                            <span>مجوز ایمنی کار (HSE PTW)</span>
+                            <label className="inline-flex items-center gap-1 text-[9px] font-black text-rose-700 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                disabled={!canEditContractorFields}
+                                checked={Boolean(permitForm.requiresHsePermit)}
+                                onChange={(e) =>
+                                  setPermitForm((p) => ({ ...p, requiresHsePermit: e.target.checked }))
+                                }
+                                className="accent-rose-600"
+                              />
+                              <span>الزامی</span>
+                            </label>
+                          </label>
+                          <select
+                            disabled={!canEditContractorFields}
+                            value={permitForm.linkedHsePermitId || ''}
+                            onChange={(e) => {
+                              const hid = e.target.value;
+                              const pickedHse = hseSafePermits.find((h) => h.id === hid);
+                              setPermitForm((p) => ({
+                                ...p,
+                                linkedHsePermitId: hid || undefined,
+                                linkedHsePermitNumber: pickedHse?.permitNumber || undefined,
+                                requiresHsePermit: hid ? true : p.requiresHsePermit,
+                              }));
+                            }}
+                            className="w-full px-3 py-2 rounded-xl bg-[#faf8f4] border border-[#e5ded0] text-xs font-bold text-stone-900 outline-none disabled:bg-stone-100"
+                          >
+                            <option value="">-- انتخاب مجوز ایمنی HSE --</option>
+                            {hseSafePermits.map((h) => (
+                              <option key={h.id} value={h.id}>
+                                [{h.permitNumber}] {h.title || h.permitType || 'مجوز ایمنی'} ({h.validityStatus || 'ACTIVE'})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                    </div>
                   </div>
 
                   {/* SECTION 2: CONSULTANT-DEFINED OPERATION CHECKLIST (چک‌لیست مصوب مهندس مشاور برای این عملیات) */}
@@ -4982,15 +7147,19 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                         (canEditContractorFields || canEditConsultantFields) && (
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              const actorLabel = currentUser ? formatUserDisplayFormal(currentUser) : '';
+                              const checkTime = getCurrentTimeHHMM();
                               setPermitForm((prev) => ({
                                 ...prev,
                                 checklistResponses: (prev.checklistResponses || []).map((x) => ({
                                   ...x,
                                   status: 'YES',
+                                  checkedBy: x.status === 'YES' && x.checkedBy ? x.checkedBy : actorLabel,
+                                  checkedAt: x.status === 'YES' && x.checkedAt ? x.checkedAt : checkTime,
                                 })),
-                              }))
-                            }
+                              }));
+                            }}
                             className="px-2.5 py-1 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-900 border border-emerald-300 text-[10px] font-black"
                           >
                             تیک تایید همه بندهای چک‌لیست
@@ -5049,11 +7218,16 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                                   disabled={!canEditContractorFields && !canEditConsultantFields}
                                   checked={checked}
                                   onChange={(e) => {
-                                    const nextStatus = e.target.checked ? 'YES' : 'NO';
+                                    const isChecked = e.target.checked;
+                                    const nextStatus = isChecked ? 'YES' : 'NO';
+                                    const actorLabel = isChecked && currentUser ? formatUserDisplayFormal(currentUser) : '';
+                                    const checkTime = isChecked ? getCurrentTimeHHMM() : '';
                                     setPermitForm((prev) => ({
                                       ...prev,
                                       checklistResponses: (prev.checklistResponses || []).map((x, i) =>
-                                        i === idx ? { ...x, status: nextStatus } : x,
+                                        i === idx
+                                          ? { ...x, status: nextStatus, checkedBy: actorLabel, checkedAt: checkTime }
+                                          : x,
                                       ),
                                     }));
                                   }}
@@ -5065,11 +7239,18 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                               </label>
                               <div className="flex items-center gap-1.5 shrink-0">
                                 <span
-                                  className={`px-2 py-0.5 rounded text-[10px] font-black ${
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-black ${
                                     checked ? 'bg-emerald-100 text-emerald-800' : 'bg-stone-200 text-stone-600'
                                   }`}
                                 >
-                                  {checked ? 'تایید ✓' : 'تایید نشده'}
+                                  {checked ? (
+                                    <>
+                                      <span>تایید</span>
+                                      <Check size={11} />
+                                    </>
+                                  ) : (
+                                    'تایید نشده'
+                                  )}
                                 </span>
                                 {(canEditConsultantFields || isConsultantOrAdmin) && (
                                   <button
@@ -5186,8 +7367,9 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                             : OrganizationType.CONSULTANT;
                         const eligibleUsers = getEligibleOrgUsersForDiscipline(targetOrgType, d.key);
                         const canSelectAssignee =
-                          (disciplineOrgTab === 'contractor' && canEditContractorFields) ||
-                          (disciplineOrgTab === 'consultant' && canEditConsultantFields);
+                          (!editingPermitId || isCurrentUserSiteOrPM || currentUser?.role === 'SYSTEM_ADMIN') &&
+                          ((disciplineOrgTab === 'contractor' && canEditContractorFields) ||
+                            (disciplineOrgTab === 'consultant' && canEditConsultantFields));
                         const approveAuth = canUserApproveDisciplineRow(permitForm, disciplineOrgTab, d.key);
 
                         return (
@@ -5209,7 +7391,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                                 <div className="text-[10px] font-bold text-stone-500 mt-0.5">{d.engRole}</div>
                               </div>
                               <span
-                                className={`px-2 py-0.5 rounded-md border text-[10px] font-black shrink-0 ${
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-black shrink-0 ${
                                   detail.isApproved
                                     ? 'bg-emerald-600 text-white border-emerald-700'
                                     : detail.approvalStatus === 'REJECTED'
@@ -5217,32 +7399,48 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                                       : 'bg-stone-100 text-stone-600 border-stone-300'
                                 }`}
                               >
-                                {detail.isApproved
-                                  ? detail.approvalStatus === 'APPROVED_NO_CLASH'
-                                    ? 'تایید عدم تداخل ✓'
-                                    : 'تایید فنی دیسیپلین ✓'
-                                  : detail.approvalStatus === 'REJECTED'
-                                    ? 'رد / نقص فنی ✗'
-                                    : 'در انتظار تایید ⏳'}
+                                {detail.isApproved ? (
+                                  <>
+                                    <Check size={11} />
+                                    <span>
+                                      {detail.approvalStatus === 'APPROVED_NO_CLASH'
+                                        ? 'تایید عدم تداخل'
+                                        : 'تایید فنی دیسیپلین'}
+                                    </span>
+                                  </>
+                                ) : detail.approvalStatus === 'REJECTED' ? (
+                                  <>
+                                    <X size={11} />
+                                    <span>رد / نقص فنی</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Clock size={11} />
+                                    <span>در انتظار تایید</span>
+                                  </>
+                                )}
                               </span>
                             </div>
 
                             {/* Specialist User Dropdown for this Discipline */}
                             <div>
                               <label className="text-[10px] font-black text-stone-500 block mb-1">
-                                کارشناس تاییدکننده این دیسیپلین (فیلترشده بر اساس تخصص رشته در پروفایل کاربر):
+                                کارشناس تاییدکننده این دیسیپلین (فقط کارشناسان دارای تخصص «{d.short}»):
                               </label>
                               <select
                                 disabled={!canSelectAssignee || detail.isApproved || detail.approvalStatus === 'REJECTED'}
                                 value={detail.assignedUserId || ''}
                                 onChange={(e) => {
                                   const uid = e.target.value;
-                                  const picked = allSystemUsers.find((u) => u.id === uid);
+                                  const fallbackMgr = getFallbackManagerForOrg(targetOrgType);
+                                  const picked = uid
+                                    ? allSystemUsers.find((u) => u.id === uid)
+                                    : fallbackMgr;
                                   setPermitForm((prev) => ({
                                     ...prev,
                                     [fieldKey]: {
                                       ...detail,
-                                      assignedUserId: uid || undefined,
+                                      assignedUserId: picked?.id || undefined,
                                       assignedUserName: picked ? formatUserDisplayFormal(picked) : undefined,
                                       assignedUserDepartment: picked?.department || picked?.jobTitle,
                                     },
@@ -5250,14 +7448,26 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                                 }}
                                 className="w-full px-2.5 py-1.5 rounded-xl bg-[#faf8f4] border border-[#e5ded0] text-[11px] font-bold text-stone-900 outline-none disabled:opacity-70"
                               >
-                                <option value="">-- انتخاب کارشناس هم‌رشته از لیست سازمان --</option>
+                                <option value="">
+                                  {(() => {
+                                    const fallbackMgr = getFallbackManagerForOrg(targetOrgType);
+                                    return fallbackMgr
+                                      ? `-- پیش‌فرض خودکار: ${formatUserDisplayFormal(fallbackMgr)} (${isUserSiteManager(fallbackMgr) ? 'سرپرست کارگاه' : 'مدیر پروژه'}) --`
+                                      : `-- پیش‌فرض خودکار: سرپرست کارگاه / مدیر پروژه --`;
+                                  })()}
+                                </option>
                                 {eligibleUsers.map((u) => {
                                   const uDiscs = detectUserExplicitDisciplines(u)
                                     .map((k) => PERMIT_DISCIPLINES.find((x) => x.key === k)?.short || k)
                                     .join('، ');
+                                  const mgrBadge = isUserSiteManager(u)
+                                    ? ' [پیش‌فرض اولویت ۱: سرپرست کارگاه]'
+                                    : isUserProjectManager(u)
+                                      ? ' [پیش‌فرض اولویت ۲: مدیر پروژه]'
+                                      : '';
                                   return (
                                     <option key={u.id} value={u.id}>
-                                      {formatUserDisplayFormal(u)} {uDiscs ? `[تخصص: ${uDiscs}]` : ''}
+                                      {formatUserDisplayFormal(u)} {uDiscs ? `[تخصص: ${uDiscs}]` : ''}{mgrBadge}
                                     </option>
                                   );
                                 })}
@@ -5280,9 +7490,10 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                                           Boolean(editingPermitId),
                                         )
                                       }
-                                      className="px-2.5 py-1 rounded-lg text-[10px] font-black border transition-colors bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border-emerald-300"
+                                      className="px-2.5 py-1 rounded-lg text-[10px] font-black border transition-colors bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border-emerald-300 inline-flex items-center gap-1"
                                     >
-                                      تایید فنی ✓
+                                      <span>تایید فنی</span>
+                                      <Check size={11} />
                                     </button>
                                     <button
                                       type="button"
@@ -5296,9 +7507,10 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                                           Boolean(editingPermitId),
                                         )
                                       }
-                                      className="px-2.5 py-1 rounded-lg text-[10px] font-black border transition-colors bg-sky-50 hover:bg-sky-100 text-sky-900 border-sky-300"
+                                      className="px-2.5 py-1 rounded-lg text-[10px] font-black border transition-colors bg-sky-50 hover:bg-sky-100 text-sky-900 border-sky-300 inline-flex items-center gap-1"
                                     >
-                                      عدم تداخل ✓
+                                      <span>عدم تداخل</span>
+                                      <Check size={11} />
                                     </button>
                                     <button
                                       type="button"
@@ -5312,9 +7524,10 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                                           Boolean(editingPermitId),
                                         )
                                       }
-                                      className="px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 text-[10px] font-black"
+                                      className="px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 text-[10px] font-black inline-flex items-center gap-1"
                                     >
-                                      رد
+                                      <span>رد</span>
+                                      <X size={11} />
                                     </button>
                                   </div>
                               ) : (
@@ -5585,17 +7798,21 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
         </div>
       )}
 
-      {/* === SHIFT/TIME EXTENSION MODAL === */}
+      {/* === SHIFT/TIME EXTENSION REQUEST & CONSULTANT REVIEW MODAL === */}
       {extendTarget && (
         <div className="fixed inset-0 z-[170] bg-black/50 backdrop-blur-xs flex items-center justify-center p-4" dir="rtl">
           <form
             onSubmit={handleConfirmExtend}
-            className="bg-white rounded-3xl border border-[#e5ded0] w-full max-w-md p-6 space-y-4 shadow-2xl"
+            className="bg-white rounded-3xl border border-[#e5ded0] w-full max-w-lg p-6 space-y-4 shadow-2xl"
           >
             <div className="flex items-center justify-between border-b border-[#e5ded0] pb-3">
               <h3 className="text-sm font-black text-stone-900 flex items-center gap-2">
                 <CalendarClock size={18} className="text-sky-600" />
-                <span>تمدید بازه اجرایی مجوز {extendTarget.number}</span>
+                <span>
+                  {extendModalMode === 'CONTRACTOR_REQUEST'
+                    ? `ارسال درخواست تمدید مجوز کار ${extendTarget.number} به مهندس مشاور`
+                    : `بررسی، تایید یا اصلاح زمان تمدید مجوز ${extendTarget.number} (مهندس مشاور)`}
+                </span>
               </h3>
               <button
                 type="button"
@@ -5605,9 +7822,54 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                 <X size={18} />
               </button>
             </div>
+
+            {extendModalMode === 'CONTRACTOR_REQUEST' ? (
+              <div className="p-3 rounded-2xl bg-amber-50 border border-amber-300 text-xs font-bold text-amber-950 space-y-1">
+                <div className="font-black flex items-center gap-1.5">
+                  <AlertTriangle size={14} className="text-amber-600 shrink-0" />
+                  <span>درخواست تمدید از سمت پیمانکار (فعال در ۲ روز پایانی اعتبار مجوز)</span>
+                </div>
+                <p className="text-[11px] leading-relaxed">
+                  تاریخ خاتمه فعلی مجوز: <span className="font-mono font-black">{extendTarget.endDate || extendTarget.date}</span> ساعت{' '}
+                  <span className="font-mono font-black">{extendTarget.endTime || '17:00'}</span>. درخواست شما جهت بررسی، تایید یا اصلاح تاریخ به کارتابل مهندس مشاور ارسال می‌گردد.
+                </p>
+              </div>
+            ) : (
+              <div className="p-3.5 rounded-2xl bg-indigo-50 border border-indigo-200 text-xs font-bold text-indigo-950 space-y-1.5">
+                <div className="font-black text-indigo-900">مشخصات درخواست تمدید ارسالی از سمت پیمانکار:</div>
+                <div className="grid grid-cols-2 gap-2 text-[11px]">
+                  <div>
+                    درخواست‌کننده: <span className="font-black">{extendTarget.extensionRequest?.requestedByName || 'پیمانکار'}</span>
+                  </div>
+                  <div>
+                    تاریخ پایان قبلی:{' '}
+                    <span className="font-mono font-black">
+                      {extendTarget.extensionRequest?.previousEndDate || extendTarget.endDate || extendTarget.date}
+                    </span>
+                  </div>
+                  <div className="col-span-2">
+                    زمان تمدید درخواستی پیمانکار:{' '}
+                    <span className="font-mono font-black bg-white px-2 py-0.5 rounded border border-indigo-300 text-indigo-950">
+                      {extendTarget.extensionRequest?.requestedEndDate || extendNewEndDate} ساعت{' '}
+                      {extendTarget.extensionRequest?.requestedEndTime || extendNewEndTime}
+                    </span>
+                  </div>
+                  {extendTarget.extensionRequest?.reason && (
+                    <div className="col-span-2 text-stone-700">
+                      علت اعلامی پیمانکار: <span className="font-black">{extendTarget.extensionRequest.reason}</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="text-[11px] font-black text-stone-500 block mb-1">تاریخ پایان جدید</label>
+                <label className="text-[11px] font-black text-stone-600 block mb-1">
+                  {extendModalMode === 'CONTRACTOR_REQUEST'
+                    ? 'تاریخ پایان جدید درخواستی پیمانکار *'
+                    : 'تاریخ پایان مورد تایید مشاور (قابل اصلاح) *'}
+                </label>
                 <ShamsiDatePicker
                   value={extendNewEndDate}
                   onChange={setExtendNewEndDate}
@@ -5615,7 +7877,11 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                 />
               </div>
               <div>
-                <label className="text-[11px] font-black text-stone-500 block mb-1">ساعت پایان جدید *</label>
+                <label className="text-[11px] font-black text-stone-600 block mb-1">
+                  {extendModalMode === 'CONTRACTOR_REQUEST'
+                    ? 'ساعت پایان درخواستی *'
+                    : 'ساعت پایان مورد تایید مشاور *'}
+                </label>
                 <input
                   required
                   value={extendNewEndTime}
@@ -5624,17 +7890,50 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                 />
               </div>
             </div>
-            <div>
-              <label className="text-[11px] font-black text-stone-500 block mb-1">علت تمدید فنی و تاییدیه ناظر *</label>
-              <textarea
-                required
-                rows={3}
-                value={extendReason}
-                onChange={(e) => setExtendReason(e.target.value)}
-                placeholder="مثلاً: ادامه عملیات بتن‌ریزی یا تکمیل نصب..."
-                className="w-full px-3 py-2 rounded-xl bg-[#faf8f4] border border-[#e5ded0] text-xs font-bold outline-none"
-              />
-            </div>
+
+            {extendModalMode === 'CONSULTANT_REVIEW' &&
+              extendTarget.extensionRequest &&
+              (normPersian(toEngDigits(extendNewEndDate)) !==
+                normPersian(toEngDigits(extendTarget.extensionRequest.requestedEndDate)) ||
+                normPersian(toEngDigits(extendNewEndTime)) !==
+                  normPersian(toEngDigits(extendTarget.extensionRequest.requestedEndTime))) && (
+                <div className="p-3 rounded-xl bg-sky-50 border border-sky-300 text-[11px] font-black text-sky-900 flex items-center gap-2">
+                  <AlertTriangle size={15} className="text-sky-600 shrink-0" />
+                  <span>
+                    شما تاریخ/ساعت درخواستی پیمانکار را تغییر داده‌اید؛ پس از ثبت، در بخش مجوز کار برای پیمانکار آلارم «زمان تمدید اصلاح شد» ارسال می‌گردد.
+                  </span>
+                </div>
+              )}
+
+            {extendModalMode === 'CONTRACTOR_REQUEST' ? (
+              <div>
+                <label className="text-[11px] font-black text-stone-600 block mb-1">
+                  علت درخواست تمدید مجوز کار (ارسال به مهندس مشاور) *
+                </label>
+                <textarea
+                  required
+                  rows={3}
+                  value={extendReason}
+                  onChange={(e) => setExtendReason(e.target.value)}
+                  placeholder="مثلاً: ادامه عملیات بتن‌ریزی یا تکمیل نصب..."
+                  className="w-full px-3 py-2 rounded-xl bg-[#faf8f4] border border-[#e5ded0] text-xs font-bold outline-none"
+                />
+              </div>
+            ) : (
+              <div>
+                <label className="text-[11px] font-black text-stone-600 block mb-1">
+                  توضیحات / دستور مهندس مشاور در خصوص تایید یا اصلاح زمان تمدید
+                </label>
+                <textarea
+                  rows={2}
+                  value={consultantExtendComment}
+                  onChange={(e) => setConsultantExtendComment(e.target.value)}
+                  placeholder="درج ملاحظات نظارت یا علت اصلاح تاریخ تمدید..."
+                  className="w-full px-3 py-2 rounded-xl bg-[#faf8f4] border border-[#e5ded0] text-xs font-bold outline-none"
+                />
+              </div>
+            )}
+
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
@@ -5643,8 +7942,26 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
               >
                 انصراف
               </button>
-              <button type="submit" className="px-5 py-2 rounded-xl bg-stone-900 text-[#ffc745] text-xs font-black">
-                ثبت تمدید مجوز
+              <button
+                type="submit"
+                className={`px-5 py-2 rounded-xl text-xs font-black flex items-center gap-1.5 ${
+                  extendModalMode === 'CONTRACTOR_REQUEST'
+                    ? 'bg-stone-900 text-[#ffc745] hover:bg-stone-800'
+                    : 'bg-indigo-700 text-white hover:bg-indigo-800'
+                }`}
+              >
+                <Send size={14} />
+                <span>
+                  {extendModalMode === 'CONTRACTOR_REQUEST'
+                    ? 'ارسال درخواست تمدید به مشاور'
+                    : extendTarget.extensionRequest &&
+                        (normPersian(toEngDigits(extendNewEndDate)) !==
+                          normPersian(toEngDigits(extendTarget.extensionRequest.requestedEndDate)) ||
+                          normPersian(toEngDigits(extendNewEndTime)) !==
+                            normPersian(toEngDigits(extendTarget.extensionRequest.requestedEndTime)))
+                      ? 'اصلاح زمان تمدید و تایید نهایی (ارسال آلارم به پیمانکار)'
+                      : 'تایید نهایی درخواست تمدید'}
+                </span>
               </button>
             </div>
           </form>
@@ -5701,7 +8018,81 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
         </div>
       )}
 
-      {/* === ENGINEERING HANDOVER / CLOSE-OUT MODAL === */}
+      {/* === LIFT TECHNICAL HOLD / RESUME MODAL === */}
+      {resumeTarget && (
+        <div className="fixed inset-0 z-[170] bg-black/50 backdrop-blur-xs flex items-center justify-center p-4" dir="rtl">
+          <form
+            onSubmit={handleConfirmResume}
+            className="bg-white rounded-3xl border border-emerald-200 w-full max-w-md p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-emerald-100 pb-3">
+              <h3 className="text-sm font-black text-emerald-800 flex items-center gap-2">
+                <PlayCircle size={18} />
+                <span>رفع توقف فنی (Lift Hold) — {resumeTarget.number}</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setResumeTarget(null);
+                  setResumeReason('');
+                }}
+                className="p-1 text-stone-400 hover:text-stone-700"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            {(resumeTarget.suspensionReason || resumeTarget.lastSuspensionReason) && (
+              <div className="p-3 rounded-xl bg-rose-50/70 border border-rose-200 text-xs space-y-1">
+                <div className="text-[10px] font-black text-rose-700">علت توقف ثبت‌شده قبلی:</div>
+                <div className="font-bold text-rose-950">
+                  {resumeTarget.suspensionReason || resumeTarget.lastSuspensionReason}
+                </div>
+                {(resumeTarget.suspendedBy || resumeTarget.suspendedAt) && (
+                  <div className="text-[10px] font-bold text-rose-600">
+                    {[resumeTarget.suspendedBy, resumeTarget.suspendedAt].filter(Boolean).join(' · ')}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div>
+              <label className="text-[11px] font-black text-stone-600 block mb-1">
+                علت و شرح رفع توقف فنی *
+              </label>
+              <textarea
+                required
+                rows={3}
+                value={resumeReason}
+                onChange={(e) => setResumeReason(e.target.value)}
+                placeholder="شرح اقدامات اصلاحی انجام‌شده و دلیل رفع توقف عملیات..."
+                className="w-full px-3 py-2 rounded-xl bg-emerald-50/40 border border-emerald-200 text-xs font-bold outline-none focus:border-emerald-500"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setResumeTarget(null);
+                  setResumeReason('');
+                }}
+                className="px-4 py-2 rounded-xl border border-[#e5ded0] text-xs font-black"
+              >
+                انصراف
+              </button>
+              <button
+                type="submit"
+                className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black"
+              >
+                ثبت رفع توقف و فعال‌سازی مجوز
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* === ENGINEERING HANDOVER / CLOSE-OUT MODAL (CONSULTANT ONLY) === */}
       {closeOutTarget && (
         <div className="fixed inset-0 z-[170] bg-black/50 backdrop-blur-xs flex items-center justify-center p-4" dir="rtl">
           <form
@@ -5711,7 +8102,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
             <div className="flex items-center justify-between border-b border-[#e5ded0] pb-3">
               <h3 className="text-sm font-black text-stone-900 flex items-center gap-2">
                 <CheckCircle2 size={18} className="text-emerald-600" />
-                <span>اختتام مجوز کار مهندسی — {closeOutTarget.number}</span>
+                <span>اختتام مجوز کار مهندسی توسط مشاور — {closeOutTarget.number}</span>
               </h3>
               <button
                 type="button"
@@ -5721,6 +8112,19 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                 <X size={18} />
               </button>
             </div>
+
+            <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-950 space-y-1">
+              <div className="flex items-center justify-between">
+                <span>تاریخ ثبت بسته شدن مجوز (اختتام):</span>
+                <span className="font-mono font-black bg-white px-2 py-0.5 rounded border border-emerald-300">
+                  {new Date().toLocaleDateString('fa-IR')}
+                </span>
+              </div>
+              <p className="text-[10px] text-emerald-800 leading-relaxed">
+                حتی در صورت اختتام مجوز پیش از تاریخ انقضای اولیه ({closeOutTarget.endDate || closeOutTarget.date})، تاریخ امروز به عنوان تاریخ رسمی بسته شدن مجوز کار ثبت می‌گردد.
+              </p>
+            </div>
+
             <div className="space-y-2 text-xs font-bold text-stone-700">
               {[
                 { key: 'executedPerIfc' as const, label: 'عملیات اجرایی مطابق نقشه مصوب (IFC) به پایان رسید' },
@@ -5775,7 +8179,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                 type="submit"
                 className="px-5 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-black"
               >
-                ثبت اختتام مجوز
+                ثبت اختتام و بستن مجوز
               </button>
             </div>
           </form>

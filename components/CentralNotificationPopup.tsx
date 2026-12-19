@@ -29,7 +29,10 @@ import {
   MessageSquare,
   Filter,
   Briefcase,
+  Check,
 } from 'lucide-react';
+import { AnimatePresence, motion } from 'framer-motion';
+import { EASE_SHADCN } from './ui/MotionPrimitives';
 import {
   NotificationService,
   ExtendedNotification,
@@ -179,11 +182,17 @@ export const CentralNotificationPopup: React.FC<CentralNotificationPopupProps> =
       }
 
       const rawTo = String(notif.toUserId || '').trim();
-      const targetList = rawTo.includes(',') ? rawTo.split(',').map((s) => s.trim()) : [rawTo];
+      const targetList = rawTo.includes(',')
+        ? rawTo.split(',').map((s) => s.trim().toLowerCase())
+        : [rawTo.toLowerCase()];
+      const myUserIdLower = String(myUserId || '').trim().toLowerCase();
+      const myUnameLower = String(currentUser.username || '').trim().toLowerCase();
+      const isSysAdmin = currentUser.role === 'SYSTEM_ADMIN' || myUnameLower === 'admin' || myUserIdLower === 'admin';
       const isRecipient =
-        targetList.includes(myUserId) ||
-        (Boolean(currentUser.username) && targetList.includes(currentUser.username)) ||
-        (rawTo === 'ALL' && (!notif.orgId || notif.orgId === myOrgId || currentUser.role === 'SYSTEM_ADMIN'));
+        (myUserIdLower !== '' && targetList.includes(myUserIdLower)) ||
+        (myUnameLower !== '' && targetList.includes(myUnameLower)) ||
+        (isSysAdmin && (targetList.includes('system_admin') || targetList.includes('admin'))) ||
+        (rawTo === 'ALL' && (!notif.orgId || notif.orgId === myOrgId || isSysAdmin));
 
       if (isRecipient && notif.fromUserId !== myUserId) {
         NotificationService.playNotificationSound();
@@ -422,6 +431,8 @@ export const CentralNotificationPopup: React.FC<CentralNotificationPopupProps> =
         return <Layers size={13} />;
       case 'planning':
         return <Sparkles size={13} />;
+      case 'projects':
+        return <FileText size={13} />;
       case 'hse':
         return <Shield size={13} />;
       default:
@@ -594,112 +605,118 @@ export const CentralNotificationPopup: React.FC<CentralNotificationPopupProps> =
     return found?.name || (found as any)?.title || 'پروژه فعال';
   }, [allProjects, activeProjectId]);
 
-  if (!isVisible && !liveArrivalToast) return null;
-
   return (
     <>
       {/* Non-intrusive 5-second Live Arrival Toast (renders only when drawer is closed and new notification arrives) */}
-      {!isVisible && liveArrivalToast && (
-        <div
-          className="fixed top-16 left-3 sm:left-6 z-[9998] max-w-sm w-[calc(100vw-1.5rem)] font-['Vazirmatn'] animate-slideInLeft select-none"
-          dir="rtl"
-        >
-          {(() => {
-            const toastDocInfo = NotificationService.resolveDocumentInfo(
-              liveArrivalToast.recordId,
-              liveArrivalToast.module,
-              liveArrivalToast.targetModuleTab,
-              liveArrivalToast
-            );
-            const senderInfo = resolveSenderDetails(liveArrivalToast);
-            const actionBadge = getActionBadge(liveArrivalToast.action, liveArrivalToast.type);
+      <AnimatePresence>
+        {!isVisible && liveArrivalToast && (
+          <motion.div
+            key={liveArrivalToast.id || 'live-toast'}
+            initial={{ opacity: 0, x: -24, scale: 0.97 }}
+            animate={{ opacity: 1, x: 0, scale: 1 }}
+            exit={{ opacity: 0, x: -20, scale: 0.97 }}
+            transition={{ duration: 0.18, ease: EASE_SHADCN }}
+            className="fixed top-16 left-3 sm:left-6 z-[9998] max-w-sm w-[calc(100vw-1.5rem)] font-['Vazirmatn'] select-none"
+            dir="rtl"
+          >
+            {(() => {
+              const toastDocInfo = NotificationService.resolveDocumentInfo(
+                liveArrivalToast.recordId,
+                liveArrivalToast.module,
+                liveArrivalToast.targetModuleTab,
+                liveArrivalToast
+              );
+              const senderInfo = resolveSenderDetails(liveArrivalToast);
+              const actionBadge = getActionBadge(liveArrivalToast.action, liveArrivalToast.type);
 
-            return (
-              <div className="bg-white/95 dark:bg-[#1c1c1e]/95 backdrop-blur-2xl border border-amber-400/60 dark:border-amber-500/40 rounded-2xl shadow-2xl p-3.5 flex flex-col gap-2">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <span
-                      className={`px-2 py-0.5 rounded-lg text-[10px] font-bold flex items-center gap-1 border ${toastDocInfo.badgeColor}`}
-                    >
-                      {getModuleBadgeIcon(toastDocInfo.tab)}
-                      <span>{toastDocInfo.label}</span>
-                    </span>
-                    <span className={`px-2 py-0.5 rounded-lg text-[9.5px] font-bold border ${actionBadge.cls}`}>
-                      {actionBadge.label}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (liveArrivalToast?.id) {
-                        NotificationService.markAsRead(liveArrivalToast.id);
-                      }
-                      setLiveArrivalToast(null);
-                    }}
-                    className="p-1 rounded-lg text-stone-400 hover:text-stone-700 dark:hover:text-white hover:bg-stone-100 dark:hover:bg-white/10 transition-colors cursor-pointer"
-                    title="بستن اعلان آنی"
-                  >
-                    <X size={14} />
-                  </button>
-                </div>
-
-                <div>
-                  <h5 className="font-bold text-xs text-[#1d1d1f] dark:text-white truncate">
-                    {liveArrivalToast.documentTitle || 'ارجاع سند جدید'}
-                  </h5>
-                  <p className="text-[11px] text-[#6e6e73] dark:text-[#d1d1d6] line-clamp-2 mt-0.5">
-                    {liveArrivalToast.message}
-                  </p>
-                </div>
-
-                <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-stone-200/70 dark:border-white/10 text-[10px]">
-                  <span className="text-stone-600 dark:text-stone-300 font-semibold truncate">
-                    از طرف: {senderInfo.fullName}
-                    {senderInfo.orgName ? ` (${senderInfo.orgName})` : ''}
-                  </span>
-                  <div className="flex items-center gap-1.5 shrink-0">
+              return (
+                <div className="bg-white dark:bg-[#111113] border border-zinc-200 dark:border-zinc-800 rounded-xl shadow-shadcn-lg p-3.5 flex flex-col gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-semibold flex items-center gap-1 border ${toastDocInfo.badgeColor}`}
+                      >
+                        {getModuleBadgeIcon(toastDocInfo.tab)}
+                        <span>{toastDocInfo.label}</span>
+                      </span>
+                      <span className={`px-2 py-0.5 rounded-md text-[9.5px] font-semibold border ${actionBadge.cls}`}>
+                        {actionBadge.label}
+                      </span>
+                    </div>
                     <button
                       type="button"
                       onClick={() => {
+                        if (liveArrivalToast?.id) {
+                          NotificationService.markAsRead(liveArrivalToast.id);
+                        }
                         setLiveArrivalToast(null);
-                        setInternalOpen(true);
                       }}
-                      className="px-2 py-1 rounded-lg bg-stone-100 hover:bg-stone-200 dark:bg-white/10 dark:hover:bg-white/15 text-[#1d1d1f] dark:text-white font-bold cursor-pointer"
+                      className="p-1 rounded-md text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+                      title="بستن اعلان آنی"
                     >
-                      کارتابل ({totalUnreadCount})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleOpenDocument(liveArrivalToast)}
-                      className="px-2.5 py-1 rounded-lg font-bold text-white cursor-pointer flex items-center gap-1"
-                      style={{
-                        backgroundColor: 'var(--primary-accent-color)',
-                        color: 'var(--primary-accent-contrast, #ffffff)',
-                      }}
-                    >
-                      <span>مشاهده</span>
-                      <ArrowRight size={11} className="rotate-180" />
+                      <X size={14} />
                     </button>
                   </div>
+
+                  <div>
+                    <h5 className="font-semibold text-xs text-zinc-900 dark:text-zinc-50 truncate">
+                      {liveArrivalToast.documentTitle || 'ارجاع سند جدید'}
+                    </h5>
+                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400 line-clamp-2 mt-0.5">
+                      {liveArrivalToast.message}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-zinc-200 dark:border-zinc-800 text-[10px]">
+                    <span className="text-zinc-600 dark:text-zinc-300 font-medium truncate">
+                      از طرف: {senderInfo.fullName}
+                      {senderInfo.orgName ? ` (${senderInfo.orgName})` : ''}
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLiveArrivalToast(null);
+                          setInternalOpen(true);
+                        }}
+                        className="px-2 py-1 rounded-md bg-zinc-100 hover:bg-zinc-200 dark:bg-zinc-800 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-100 font-semibold cursor-pointer tabular-nums"
+                      >
+                        کارتابل ({totalUnreadCount})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenDocument(liveArrivalToast)}
+                        className="px-2.5 py-1 rounded-md font-semibold cursor-pointer flex items-center gap-1 hover:opacity-95 transition-opacity"
+                        style={{
+                          backgroundColor: 'var(--primary-accent-color)',
+                          color: 'var(--primary-accent-contrast, #ffffff)',
+                        }}
+                      >
+                        <span>مشاهده</span>
+                        <ArrowRight size={11} className="rotate-180" />
+                      </button>
+                    </div>
+                  </div>
                 </div>
-              </div>
-            );
-          })()}
-        </div>
-      )}
+              );
+            })()}
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Main Notification Center Drawer (renders only when explicitly opened) */}
-      {isVisible && (
-        <div
-          className="fixed top-16 left-3 sm:left-6 z-[9999] flex flex-col max-w-sm md:max-w-[450px] w-[calc(100vw-1.5rem)] pointer-events-none font-['Vazirmatn'] animate-slideInLeft select-none"
-          dir="rtl"
-        >
-          <div
-            className="pointer-events-auto bg-white/95 dark:bg-[#1c1c1e]/95 backdrop-blur-3xl border border-stone-300/80 dark:border-white/15 rounded-[24px] shadow-[0_28px_80px_rgba(0,0,0,0.38)] overflow-hidden flex flex-col transition-all duration-300"
-            style={{
-              boxShadow: '0 24px 68px rgba(0, 0, 0, 0.32), 0 0 0 1px var(--primary-accent-border)',
-            }}
+      <AnimatePresence>
+        {isVisible && (
+          <motion.div
+            key="notification-drawer"
+            initial={{ opacity: 0, y: -8, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -8, scale: 0.98 }}
+            transition={{ duration: 0.18, ease: EASE_SHADCN }}
+            className="fixed top-16 left-3 sm:left-6 z-[9999] flex flex-col max-w-sm md:max-w-[440px] w-[calc(100vw-1.5rem)] pointer-events-none font-['Vazirmatn'] select-none"
+            dir="rtl"
           >
+            <div className="pointer-events-auto bg-white dark:bg-[#111113] border border-zinc-200 dark:border-zinc-800 rounded-2xl shadow-shadcn-lg overflow-hidden flex flex-col">
             {/* Top Header Bar */}
             <div
               className="px-4 py-3 flex items-center justify-between gap-2 shadow-xs"
@@ -1130,13 +1147,20 @@ export const CentralNotificationPopup: React.FC<CentralNotificationPopupProps> =
 
                                 {activeTabMode === 'sent' && (
                                   <span
-                                    className={`px-2 py-0.5 rounded-full text-[9.5px] font-bold ${
+                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] font-semibold ${
                                       isRead
                                         ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                                         : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 semantic-amber'
                                     }`}
                                   >
-                                    {isRead ? '✓ مشاهده‌شده توسط گیرنده' : 'در انتظار بررسی گیرنده'}
+                                    {isRead ? (
+                                      <>
+                                        <Check size={11} />
+                                        <span>مشاهده‌شده توسط گیرنده</span>
+                                      </>
+                                    ) : (
+                                      'در انتظار بررسی گیرنده'
+                                    )}
                                   </span>
                                 )}
                               </div>
@@ -1217,9 +1241,10 @@ export const CentralNotificationPopup: React.FC<CentralNotificationPopupProps> =
                 </div>
               </>
             )}
-          </div>
-        </div>
-      )}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </>
   );
 };

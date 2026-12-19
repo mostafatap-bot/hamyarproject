@@ -5,6 +5,11 @@ import { GlobalCacheService } from './globalCacheService';
 import { DatabaseBackupService } from './databaseBackupService';
 import { PlanningV2Store } from '../src/planning/v2/planningStore';
 import { getTodayShamsi, addDaysToShamsiDate } from '../utils/dateUtils';
+import {
+  isVariationOrderApproved,
+  resolveContractItemMultipliers,
+} from './financialCalculationEngine';
+import { normalizeEstimateCode } from './contractEstimateService';
 
 export interface AfterDocumentDeletedParams {
   projectId?: string;
@@ -19,6 +24,7 @@ export interface AfterDocumentDeletedParams {
 const ALL_PROJECT_SCOPED_STORAGE_KEYS = [
   'hamyar_cbs_contracts',
   'hamyar_cbs_nodes',
+  'hamyar_cbs_revisions',
   'hamyar_estimates',
   'hamyar_minutes',
   'hamyar_metres',
@@ -65,6 +71,13 @@ const ALL_PROJECT_SCOPED_STORAGE_KEYS = [
   'hamyar_dcc_custom_docs',
   'hamyar_dcc_transmittals',
   'hamyar_project_replans',
+  'hamyar_finance_bonds',
+  'hamyar_finance_tax_records',
+  'hamyar_finance_journals',
+  'hamyar_finance_expenses',
+  'system_admin_access',
+  'hamyar_contract_change_requests',
+  'hamyar_contract_change_audits',
 ];
 
 const ALL_CASCADE_REFRESH_EVENTS = [
@@ -95,6 +108,7 @@ const ALL_CASCADE_REFRESH_EVENTS = [
   'dcc-documents-updated',
   'drawings-updated',
   'wbs-updated',
+  'finance-accounting-updated',
   'dashboard-refresh',
   'storage',
 ];
@@ -707,9 +721,16 @@ export class DocumentCascadeService {
   static cascadeOnVariationDeleted(projectId: string, variationId: string): void {
     const pId = String(projectId || '').trim();
     const vId = String(variationId || '').trim();
-    const affectedKeys = ['hamyar_variations', 'hamyar_projects', 'hamyar_cbs_contracts'];
+    const affectedKeys = [
+      'hamyar_variations',
+      'hamyar_projects',
+      'hamyar_cbs_contracts',
+      'hamyar_cbs_nodes',
+      'hamyar_cbs_revisions',
+    ];
 
     const storedProjs = safeParseArray('hamyar_projects');
+    const targetProj = storedProjs.find((p: any) => String(p?.id || '') === pId) || null;
     if (storedProjs.length > 0) {
       let projChanged = false;
       const nextProjs = storedProjs.map((p: any) => {
@@ -733,6 +754,255 @@ export class DocumentCascadeService {
       }
     }
 
+    // Roll back BOQ estimate items (hamyar_estimates) mutated or inserted by the deleted Variation Order
+    let estimatesChanged = false;
+    const storedEsts = safeParseArray('hamyar_estimates');
+    if (storedEsts.length > 0) {
+      const storedVars = safeParseArray('hamyar_variations');
+      const remainingFrozenVos = storedVars.filter(
+        (vo: any) =>
+          vo &&
+          String(vo.projectId || '').trim() === pId &&
+          String(vo.id || '').trim() !== vId &&
+          isVariationOrderApproved(vo),
+      );
+
+      const findMatchingVoItem = (vo: any, est: any) => {
+        const eCode = normalizeEstimateCode(est?.code || est?.itemCode);
+        if (!eCode) return undefined;
+        const ePl = String(est?.priceListId || '').trim().toLowerCase();
+        const voItems = Array.isArray(vo?.items) ? vo.items : [];
+        if (ePl) {
+          const exact = voItems.find(
+            (vi: any) =>
+              normalizeEstimateCode(vi?.code) === eCode &&
+              String(vi?.priceListId || '').trim().toLowerCase() === ePl,
+          );
+          if (exact) return exact;
+        }
+        return voItems.find(
+          (vi: any) =>
+            normalizeEstimateCode(vi?.code) === eCode &&
+            (!ePl ||
+              !String(vi?.priceListId || '').trim() ||
+              String(vi?.priceListId || '').trim().toLowerCase() === 'all' ||
+              String(vi?.priceListId || '').trim().toLowerCase() === 'default'),
+        );
+      };
+
+      const nextEsts: any[] = [];
+      for (const est of storedEsts) {
+        if (!est || String(est.projectId || '').trim() !== pId) {
+          nextEsts.push(est);
+          continue;
+        }
+        if (String(est.addedViaVariationId || '').trim() !== vId) {
+          nextEsts.push(est);
+          continue;
+        }
+
+        estimatesChanged = true;
+        const isPureNewRow =
+          est.isContractBaseline === false && Number(est.originalContractQty || 0) === 0;
+
+        // Check whether any remaining frozen VO still sets a quantity for this item
+        let replayQty = isPureNewRow
+          ? 0
+          : Number(est.originalContractQty !== undefined ? est.originalContractQty : est.quantity || 0);
+        let replayVoId: string | undefined = undefined;
+        let replayVoNum: string | undefined = undefined;
+        let replayMatched = false;
+
+        for (const remVo of remainingFrozenVos) {
+          const vi = findMatchingVoItem(remVo, est);
+          if (!vi) continue;
+          const origQ = Number(vi.originalQty ?? replayQty);
+          const effQ = Number(vi.employerQty ?? vi.consultantQty ?? vi.contractorQty ?? origQ);
+          if (isPureNewRow ? effQ > 0 : Math.abs(effQ - origQ) > 0.0001) {
+            replayQty = effQ;
+            replayVoId = remVo.id;
+            replayVoNum = remVo.number;
+            replayMatched = true;
+          }
+        }
+
+        if (isPureNewRow && !replayMatched) {
+          // Remove orphaned non-baseline row added solely by the deleted VO
+          continue;
+        }
+
+        const itemType = est.itemType || (String(est.code || '').includes('*') ? 'STARRED' : 'NORMAL');
+        const mult =
+          resolveContractItemMultipliers(
+            targetProj,
+            String(est.code || est.itemCode || ''),
+            itemType,
+            est.independentCoefficient,
+            { priceListId: est.priceListId },
+          ).total || 1;
+        const nextTotal = Math.round(replayQty * Number(est.unitPrice || 0) * mult);
+
+        nextEsts.push({
+          ...est,
+          quantity: replayQty,
+          total: nextTotal,
+          addedViaVariationId: replayVoId,
+          addedViaVariationNumber: replayVoNum,
+        });
+      }
+
+      if (estimatesChanged) {
+        safeWriteArray('hamyar_estimates', nextEsts);
+        affectedKeys.push('hamyar_estimates');
+      }
+    }
+
+    // Roll back CBS nodes (hamyar_cbs_nodes) created or mutated by the deleted Variation Order
+    let cbsNodesChanged = false;
+    const storedCbsNodes = safeParseArray('hamyar_cbs_nodes');
+    if (storedCbsNodes.length > 0) {
+      const storedVarsForCbs = safeParseArray('hamyar_variations');
+      const remainingFrozenCbsVos = storedVarsForCbs.filter(
+        (vo: any) =>
+          vo &&
+          String(vo.projectId || '').trim() === pId &&
+          String(vo.id || '').trim() !== vId &&
+          isVariationOrderApproved(vo),
+      );
+      const normCbs = (c: unknown) =>
+        String(c ?? '')
+          .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+          .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+          .replace(/\s+/g, '')
+          .replace(/\.+$/g, '')
+          .trim();
+
+      const nextNodes: any[] = [];
+      for (const node of storedCbsNodes) {
+        if (!node || String(node.projectId || '').trim() !== pId) {
+          nextNodes.push(node);
+          continue;
+        }
+        const addedByThis = String(node.addedViaVariationId || '').trim() === vId;
+        const lastByThis = String(node.lastVariationId || '').trim() === vId;
+        if (!addedByThis && !lastByThis) {
+          nextNodes.push(node);
+          continue;
+        }
+
+        const nCode = normCbs(node.code);
+        const replayMatch = remainingFrozenCbsVos
+          .map((vo: any) => {
+            const vi = (Array.isArray(vo.items) ? vo.items : []).find(
+              (item: any) => normCbs(item?.code) === nCode,
+            );
+            return vi ? { vo, vi } : null;
+          })
+          .filter(Boolean) as Array<{ vo: any; vi: any }>;
+
+        if (addedByThis && node.isContractBaseline === false && replayMatch.length === 0) {
+          cbsNodesChanged = true;
+          continue;
+        }
+
+        cbsNodesChanged = true;
+        if (replayMatch.length > 0) {
+          const latest = replayMatch[replayMatch.length - 1];
+          const vi = latest.vi;
+          const up = Number(vi.unitPrice ?? node.unitPrice ?? 0);
+          const q = Number(vi.employerQty ?? vi.consultantQty ?? vi.contractorQty ?? node.quantity ?? 1);
+          const isLump = Boolean(vi.isLumpSumRow) || up <= 0;
+          const explicitAmt = vi.employerAmount ?? vi.consultantAmount ?? vi.contractorAmount;
+          const budget =
+            isLump && explicitAmt !== undefined
+              ? Math.max(0, Math.round(Number(explicitAmt)))
+              : up > 0
+                ? Math.max(0, Math.round(up * q))
+                : Math.max(0, Math.round(Number(explicitAmt ?? node.budget ?? 0)));
+          nextNodes.push({
+            ...node,
+            title: vi.description || node.title,
+            description: vi.description || node.description,
+            unit: vi.unit || node.unit,
+            quantity: isLump ? (q > 0 ? q : 1) : q,
+            unitPrice: isLump ? budget : up,
+            budget,
+            addedViaVariationId: addedByThis ? latest.vo.id : node.addedViaVariationId,
+            lastVariationId: latest.vo.id,
+          });
+        } else if (node.preVariationSnapshot && typeof node.preVariationSnapshot === 'object') {
+          const snap = node.preVariationSnapshot;
+          const restored: any = {
+            ...node,
+            title: snap.title ?? node.title,
+            description: snap.description ?? node.description,
+            unit: snap.unit ?? node.unit,
+            quantity: snap.quantity ?? node.quantity,
+            unitPrice: snap.unitPrice ?? node.unitPrice,
+            budget: snap.budget ?? node.budget,
+            weightPercent: snap.weightPercent ?? node.weightPercent,
+          };
+          delete restored.lastVariationId;
+          delete restored.preVariationSnapshot;
+          nextNodes.push(restored);
+        } else {
+          const cleaned: any = { ...node };
+          if (lastByThis) delete cleaned.lastVariationId;
+          nextNodes.push(cleaned);
+        }
+      }
+
+      if (cbsNodesChanged) {
+        // Recompute leaf weights (100.00%) and roll up parent budgets bottom-up (parents with 0 children sum become 0!)
+        const projNodes = nextNodes.filter((n: any) => String(n?.projectId || '').trim() === pId);
+        const childrenByParent = new Map<string, any[]>();
+        for (const n of projNodes) {
+          if (n.parentId) {
+            const pk = String(n.parentId);
+            if (!childrenByParent.has(pk)) childrenByParent.set(pk, []);
+            childrenByParent.get(pk)!.push(n);
+          }
+        }
+        const leaves = projNodes.filter((n) => !(childrenByParent.get(String(n.id))?.length));
+        const totalLeafBudget = leaves.reduce((s, n) => s + Math.max(0, Number(n.budget || 0)), 0);
+        if (totalLeafBudget > 0) {
+          let sumW = 0;
+          let largest = leaves[0];
+          for (const lf of leaves) {
+            const b = Math.max(0, Number(lf.budget || 0));
+            const w = Number(((b / totalLeafBudget) * 100).toFixed(2));
+            lf.weightPercent = w;
+            sumW += w;
+            if (b > Math.max(0, Number(largest?.budget || 0))) largest = lf;
+          }
+          const diff = Number((100 - sumW).toFixed(2));
+          if (largest && Math.abs(diff) > 0 && Math.abs(diff) <= 5) {
+            largest.weightPercent = Number(Math.max(0, largest.weightPercent + diff).toFixed(2));
+          }
+        }
+        for (let pass = 0; pass < 8; pass++) {
+          for (const n of projNodes) {
+            const kids = childrenByParent.get(String(n.id));
+            if (!kids || kids.length === 0) continue;
+            n.budget = Math.round(kids.reduce((s, k) => s + Math.max(0, Number(k.budget || 0)), 0));
+            n.weightPercent = Number(kids.reduce((s, k) => s + Number(k.weightPercent || 0), 0).toFixed(2));
+          }
+        }
+        safeWriteArray('hamyar_cbs_nodes', nextNodes);
+      }
+    }
+
+    // Roll back CBS revisions history (hamyar_cbs_revisions) created by the deleted Variation Order
+    const storedCbsRevs = safeParseArray('hamyar_cbs_revisions');
+    if (storedCbsRevs.length > 0) {
+      const nextCbsRevs = storedCbsRevs.filter(
+        (r: any) => !(String(r?.projectId || '').trim() === pId && String(r?.sourceVariationId || '').trim() === vId),
+      );
+      if (nextCbsRevs.length !== storedCbsRevs.length) {
+        safeWriteArray('hamyar_cbs_revisions', nextCbsRevs);
+      }
+    }
+
     const storedCbs = safeParseArray('hamyar_cbs_contracts');
     if (storedCbs.length > 0) {
       let cbsChanged = false;
@@ -752,7 +1022,15 @@ export class DocumentCascadeService {
           removedDays !== 0 && c.currentEndDate
             ? addDaysToShamsiDate(String(c.currentEndDate), -removedDays)
             : c.currentEndDate;
-        return { ...c, revisions: nextRevs, currentEndDate: nextEnd };
+        const approvedDeltaSum = nextRevs.reduce((s: number, r: any) => {
+          if (r && String(r.status || 'APPROVED').toUpperCase() === 'APPROVED') {
+            return s + (Number(r.amountDifference) || 0);
+          }
+          return s;
+        }, 0);
+        const baseInitial = Number(c.initialAmount ?? targetProj?.initialBudget ?? 0);
+        const nextCurrentAmount = Math.max(0, Math.round(baseInitial + approvedDeltaSum));
+        return { ...c, revisions: nextRevs, currentEndDate: nextEnd, currentAmount: nextCurrentAmount };
       });
       if (cbsChanged) {
         safeWriteArray('hamyar_cbs_contracts', nextCbs);
@@ -766,6 +1044,8 @@ export class DocumentCascadeService {
       affectedKeys,
       eventsToDispatch: [
         'variations-updated',
+        ...(estimatesChanged ? ['estimates-updated'] : []),
+        ...(cbsNodesChanged ? ['cbs-nodes-updated'] : []),
         'projects-updated',
         'cbs-contracts-updated',
         'wbs-updated',

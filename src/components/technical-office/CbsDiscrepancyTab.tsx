@@ -197,11 +197,12 @@ export const CbsDiscrepancyTab: React.FC<CbsDiscrepancyTabProps> = ({
         netCeilingPct: 15,
       };
     }
+    const cbsCeiling = Number(currentProject?.cbsTerms?.maxVariationCeilingPercent ?? 20);
     return {
-      label: 'حدود مجاز تغییرات ساختار شکست (±۲۵٪)',
-      maxIncreasePct: 25,
-      maxDecreasePct: 25,
-      netCeilingPct: 25,
+      label: `حدود مجاز تغییرات ساختار شکست (±${cbsCeiling.toLocaleString('fa-IR')}٪ ماده ۲۲ نشریه ۵۴۹۰)`,
+      maxIncreasePct: cbsCeiling,
+      maxDecreasePct: cbsCeiling,
+      netCeilingPct: cbsCeiling,
     };
   }, [isLumpSum, isCostPlus, currentProject]);
 
@@ -225,15 +226,24 @@ export const CbsDiscrepancyTab: React.FC<CbsDiscrepancyTabProps> = ({
     );
   }, [variations, selectedProjectId]);
 
-  // Build earliest baseline revision map if available
+  // Build earliest explicit baseline (V1.0) revision map if available
   const baselineRevisionNodeMap = useMemo(() => {
     const map = new Map<string, number>();
     const projRevs = cbsRevisions
-      .filter((r: any) => String(r.projectId || '').trim() === String(selectedProjectId).trim())
-      .sort((a: any, b: any) => Number(a.createdAt || a.version || 0) - Number(b.createdAt || b.version || 0));
+      .filter((r: any) => {
+        if (String(r.projectId || '').trim() !== String(selectedProjectId).trim()) return false;
+        const ver = String(r.version || '').trim().toUpperCase();
+        return ver === 'V1.0' || Boolean(r.isBaseline);
+      })
+      .sort((a: any, b: any) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
 
-    if (projRevs.length > 0 && Array.isArray(projRevs[0].nodes)) {
-      projRevs[0].nodes.forEach((rn: any) => {
+    if (projRevs.length > 0) {
+      const snapNodes = Array.isArray(projRevs[0].nodes)
+        ? projRevs[0].nodes
+        : Array.isArray(projRevs[0].nodesSnapshot)
+          ? projRevs[0].nodesSnapshot
+          : [];
+      snapNodes.forEach((rn: any) => {
         const nc = normalizeCbsCode(rn.code || '');
         if (nc) map.set(nc, Number(rn.budget || 0));
       });
@@ -272,7 +282,34 @@ export const CbsDiscrepancyTab: React.FC<CbsDiscrepancyTabProps> = ({
       return curr || node;
     };
 
-    // Map Variation Orders by normalized code
+    const isDirectVarChild = (parentCode: string, childCode: string): boolean => {
+      if (!parentCode || !childCode || parentCode === childCode) return false;
+      const pParts = parentCode.split('.');
+      const cParts = childCode.split('.');
+      if (cParts.length === pParts.length + 1 && childCode.startsWith(parentCode + '.')) {
+        return true;
+      }
+      if (cParts.length === pParts.length) {
+        const pLast = pParts[pParts.length - 1];
+        const cLast = cParts[cParts.length - 1];
+        if (
+          (pLast === '00' || pLast === '0' || pLast === '000') &&
+          !(cLast === '00' || cLast === '0' || cLast === '000') &&
+          pParts.slice(0, -1).join('.') === cParts.slice(0, -1).join('.')
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const isVarDescendant = (ancestorCode: string, candidateCode: string): boolean => {
+      if (!ancestorCode || !candidateCode || ancestorCode === candidateCode) return false;
+      if (candidateCode.startsWith(ancestorCode + '.')) return true;
+      return isDirectVarChild(ancestorCode, candidateCode);
+    };
+
+    // Map Variation Orders by normalized code (leaf-only + lump-sum support)
     const approvedVarByCode = new Map<string, { delta: number; isNew: boolean }>();
     const pendingVarByCode = new Map<string, number>();
 
@@ -287,17 +324,38 @@ export const CbsDiscrepancyTab: React.FC<CbsDiscrepancyTabProps> = ({
           st === 'FINAL_APPROVED'
       );
 
-      (vo.items || []).forEach((item) => {
-        const code = normalizeCbsCode(item.code || item.itemCode || '');
+      const voItems = vo.items || [];
+      const varParentCodes = new Set<string>();
+      voItems.forEach((p: any) => {
+        const pCode = String(p.code || p.itemCode || '').trim();
+        if (pCode && voItems.some((c: any) => isVarDescendant(pCode, String(c.code || c.itemCode || '').trim()))) {
+          varParentCodes.add(pCode);
+        }
+      });
+
+      voItems.forEach((item: any) => {
+        const rawCode = String(item.code || item.itemCode || '').trim();
+        if (!rawCode || varParentCodes.has(rawCode)) return;
+        const code = normalizeCbsCode(rawCode);
         if (!code) return;
+
         const unitPrice = Number(item.unitPrice || 0);
         const origQty = Number(item.originalQty || 0);
         const newQty = Number(
           item.employerQty ?? item.consultantQty ?? item.contractorQty ?? origQty
         );
-        const coeff = Number(item.independentCoefficient || 1);
-        const delta = Math.round((newQty - origQty) * unitPrice * coeff);
-        const isNew = origQty === 0 && newQty > 0;
+        const isLump = Boolean(item.isLumpSumRow) || unitPrice <= 0;
+        const origAmt = Number(item.originalAmount ?? (unitPrice > 0 ? Math.round(origQty * unitPrice) : 0));
+        const effAmt = Number(
+          item.employerAmount ??
+            item.consultantAmount ??
+            item.contractorAmount ??
+            (isLump ? origAmt : Math.round(newQty * unitPrice))
+        );
+        const delta = isLump
+          ? Math.round(effAmt - origAmt)
+          : Math.round((newQty - origQty) * unitPrice);
+        const isNew = Boolean(item.isNewItem) || (isLump ? origAmt === 0 && effAmt > 0 : origQty === 0 && newQty > 0);
 
         if (isApproved) {
           const prev = approvedVarByCode.get(code) || { delta: 0, isNew: false };
@@ -335,7 +393,9 @@ export const CbsDiscrepancyTab: React.FC<CbsDiscrepancyTabProps> = ({
       let certPctSum = 0;
 
       projectStatements.forEach((stmt) => {
-        const val = (stmt.values || []).find((v) => v.cbsId === node.id);
+        const val = (stmt.values || []).find(
+          (v) => v.cbsId === node.id || (v as any).cbsNodeId === node.id
+        );
         if (!val) return;
         const cPct = Number(val.currentProgressPercent || 0);
         const contP =
@@ -356,9 +416,9 @@ export const CbsDiscrepancyTab: React.FC<CbsDiscrepancyTabProps> = ({
         certPctSum += empP;
       });
 
-      const contractorPct = Math.min(100, Math.max(0, contPctSum));
-      const consultantPct = Math.min(100, Math.max(0, consPctSum));
-      const certifiedPct = Math.min(100, Math.max(0, certPctSum));
+      const contractorPct = Math.max(0, contPctSum);
+      const consultantPct = Math.max(0, consPctSum);
+      const certifiedPct = Math.max(0, certPctSum);
 
       const contractorAmount = Math.round((contractorPct / 100) * revisedBudget);
       const consultantAmount = Math.round((consultantPct / 100) * revisedBudget);

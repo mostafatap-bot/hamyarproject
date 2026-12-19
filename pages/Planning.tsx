@@ -7,6 +7,7 @@ import {
   Printer,
   TrendingUp,
 } from 'lucide-react';
+import { appToast } from '../components/ui';
 import {
   DelayClaim,
   DelayClaimCategory,
@@ -228,10 +229,12 @@ function PlanningInner({ onRequestSafeReset }: { onRequestSafeReset: () => void 
   const highlightClearTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((msg: string) => {
-    setToastMessage(msg);
-    window.setTimeout(() => {
-      setToastMessage((prev) => (prev === msg ? null : prev));
-    }, 4000);
+    if (msg.includes('خطا') || msg.includes('نامعتبر') || msg.includes('الزامی')) {
+      appToast.error(msg);
+    } else {
+      appToast.success(msg);
+    }
+    setToastMessage(null);
   }, []);
 
   const handleRecordOpened = useCallback(
@@ -342,8 +345,17 @@ function PlanningInner({ onRequestSafeReset }: { onRequestSafeReset: () => void 
         key === 'hamyar_cbs_contracts' ||
         key === 'hamyar_cbs_nodes' ||
         key === 'hamyar_estimates' ||
-        key === 'hamyar_planning_activities';
-      scheduleModuleSync(isContractKey);
+        key === 'hamyar_planning_activities' ||
+        key === 'hamyar_variations';
+      const isFinancialProgressKey =
+        key === 'hamyar_minutes' ||
+        key === 'hamyar_metres' ||
+        key === 'hamyar_statements' ||
+        key === 'hamyar_cbs_statements' ||
+        key === 'hamyar_adjustments';
+      if (isContractKey || isFinancialProgressKey || !key) {
+        scheduleModuleSync(isContractKey);
+      }
     };
 
     const contractEvents = [
@@ -360,6 +372,8 @@ function PlanningInner({ onRequestSafeReset }: { onRequestSafeReset: () => void 
     const executionEvents = [
       'focus',
       'daily-reports-updated',
+      'minutes-updated',
+      'metres-updated',
       'statements-updated',
       'cbs-statements-updated',
       'adjustments-updated',
@@ -368,6 +382,7 @@ function PlanningInner({ onRequestSafeReset }: { onRequestSafeReset: () => void 
       'quality-control-updated',
       'hse-records-updated',
       'materials-updated',
+      'hamyar-materials-extra-updated',
       'mrs-updated',
       'miv-updated',
       'permits-updated',

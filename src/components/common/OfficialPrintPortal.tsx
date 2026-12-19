@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { FileDown, Loader2 } from 'lucide-react';
+import { FileDown } from 'lucide-react';
 import {
   PrintableReportPayload,
   downloadOfficialReportPdf,
   triggerSynchronousNativePrint,
 } from '../../../services/officialPdfExportService';
+import { Button, appToast } from '../../../components/ui';
 
 interface OfficialPrintPortalProps {
   portalCss: string;
@@ -164,24 +165,31 @@ export const OfficialPdfDownloadButton: React.FC<OfficialPdfDownloadButtonProps>
     setGenerating(true);
     try {
       await downloadOfficialReportPdf(payload);
+      appToast.success('فایل PDF رسمی با موفقیت تولید و آماده دانلود شد.');
+    } catch (err: any) {
+      appToast.error(err?.message || 'خطا در تولید فایل PDF رسمی.');
     } finally {
       setGenerating(false);
     }
   };
 
   return (
-    <button
+    <Button
       type="button"
+      variant="primary"
+      size="sm"
+      isLoading={generating}
+      loadingText="در حال تولید PDF..."
+      leftIcon={<FileDown size={15} />}
       onClick={handleClick}
-      disabled={disabled || generating || !payload}
+      disabled={disabled || !payload}
       className={
         className ||
-        'inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 cursor-pointer shadow-sm'
+        'bg-emerald-600 hover:bg-emerald-500 text-white whitespace-nowrap shrink-0'
       }
       title="تولید و دانلود مستقیم فایل PDF استاندارد A4 با کیفیت بالا"
     >
-      {generating ? <Loader2 size={15} className="animate-spin" /> : <FileDown size={15} />}
-      <span>{generating ? 'در حال تولید PDF...' : label}</span>
-    </button>
+      {label}
+    </Button>
   );
 };

@@ -57,6 +57,36 @@ export interface CbsReportStatement {
   isFinalFrozen?: boolean;
   applyStatutoryDeductions?: boolean;
   applyVat?: boolean;
+  financialSnapshot?: {
+    frozenAt?: string;
+    frozenBy?: string;
+    periodGrossAmount?: number;
+    cumulativeGrossAmount?: number;
+    managementFeeAmount?: number;
+    periodRetention?: number;
+    periodInsurance?: number;
+    periodTax?: number;
+    periodAdvanceRecovery?: number;
+    periodTotalDeductions?: number;
+    periodVat?: number;
+    performanceBondAmount?: number;
+    insuranceAmount?: number;
+    withholdingTaxAmount?: number;
+    advanceAmortizationAmount?: number;
+    totalDeductions?: number;
+    vatAmount?: number;
+    periodNetPayable?: number;
+    applyStatutoryDeductions?: boolean;
+    applyVat?: boolean;
+    rates?: {
+      performanceBondPercent?: number;
+      insurancePercent?: number;
+      withholdingTaxPercent?: number;
+      advancePercent?: number;
+      vatPercent?: number;
+      managementFeePercent?: number;
+    };
+  };
 }
 
 export type CbsStatementReportKind =
@@ -297,10 +327,10 @@ export const computeCbsDeductionsFromProject = (
   const cumulativeGross = effectivePrevGross + effectivePeriodGross;
 
   const performanceBondPercent =
-    project?.performanceBondPercent !== undefined
-      ? Number(project.performanceBondPercent)
-      : project?.goodPerformanceRetentionPercent !== undefined
-        ? Number(project.goodPerformanceRetentionPercent)
+    project?.goodPerformanceRetentionPercent !== undefined
+      ? Number(project.goodPerformanceRetentionPercent)
+      : project?.performanceBondPercent !== undefined
+        ? Number(project.performanceBondPercent)
         : 10;
   const insurancePercent =
     project?.insurancePercent !== undefined ? Number(project.insurancePercent) : 5;
@@ -562,7 +592,7 @@ export const computeCbsStatementReportBreakdown = (
     prevFeeSum += (l.prevVal * l.feePercent) / 100;
   });
 
-  const deductions = computeCbsDeductionsFromProject(
+  const baseDeductions = computeCbsDeductionsFromProject(
     project,
     periodGross,
     previousGross,
@@ -573,6 +603,92 @@ export const computeCbsStatementReportBreakdown = (
       applyVat: statement.applyVat !== false,
     },
   );
+
+  // Honor immutable Employer-approved financialSnapshot when frozen so Official A4/PDF/Excel reports never drift
+  const snap = statement.isFinalFrozen ? statement.financialSnapshot : undefined;
+  const hasValidSnap = Boolean(
+    snap &&
+      Number.isFinite(Number(snap.periodGrossAmount)) &&
+      Number.isFinite(Number(snap.periodNetPayable)),
+  );
+
+  const effectivePeriodGrossOut = hasValidSnap
+    ? Math.round(Number(snap!.periodGrossAmount))
+    : periodGross;
+  const effectiveCumulativeGrossOut =
+    hasValidSnap && Number.isFinite(Number(snap!.cumulativeGrossAmount))
+      ? Math.round(Number(snap!.cumulativeGrossAmount))
+      : cumulativeGross;
+
+  const deductions: CbsDeductionsResult = hasValidSnap
+    ? (() => {
+        const snapMgmtFee = Number.isFinite(Number(snap!.managementFeeAmount))
+          ? Math.round(Number(snap!.managementFeeAmount))
+          : baseDeductions.managementFeeAmount;
+        const snapEffPeriodGross = effectivePeriodGrossOut + (baseDeductions.isCostPlus ? snapMgmtFee : 0);
+        const rawPerf = snap!.periodRetention ?? snap!.performanceBondAmount;
+        const rawIns = snap!.periodInsurance ?? snap!.insuranceAmount;
+        const rawTax = snap!.periodTax ?? snap!.withholdingTaxAmount;
+        const rawAdv = snap!.periodAdvanceRecovery ?? snap!.advanceAmortizationAmount;
+        const rawTotDed = snap!.periodTotalDeductions ?? snap!.totalDeductions;
+        const rawVat = snap!.periodVat ?? snap!.vatAmount;
+        const snapPerf = rawPerf !== undefined && Number.isFinite(Number(rawPerf))
+          ? Math.round(Number(rawPerf))
+          : baseDeductions.performanceBond;
+        const snapIns = rawIns !== undefined && Number.isFinite(Number(rawIns))
+          ? Math.round(Number(rawIns))
+          : baseDeductions.insurance;
+        const snapTax = rawTax !== undefined && Number.isFinite(Number(rawTax))
+          ? Math.round(Number(rawTax))
+          : baseDeductions.withholdingTax;
+        const snapAdv = rawAdv !== undefined && Number.isFinite(Number(rawAdv))
+          ? Math.round(Number(rawAdv))
+          : baseDeductions.advanceAmortization;
+        const snapTotDed = rawTotDed !== undefined && Number.isFinite(Number(rawTotDed))
+          ? Math.round(Number(rawTotDed))
+          : snapPerf + snapIns + snapTax + snapAdv;
+        const snapVat = rawVat !== undefined && Number.isFinite(Number(rawVat))
+          ? Math.round(Number(rawVat))
+          : baseDeductions.vatAmount;
+        const snapNet = Math.round(Number(snap!.periodNetPayable));
+        const prevPerf = Math.max(0, baseDeductions.cumPerformanceBond - baseDeductions.performanceBond);
+        const prevIns = Math.max(0, baseDeductions.cumInsurance - baseDeductions.insurance);
+        const prevTax = Math.max(0, baseDeductions.cumWithholdingTax - baseDeductions.withholdingTax);
+        const prevAdv = Math.max(0, baseDeductions.cumAdvanceAmortization - baseDeductions.advanceAmortization);
+        const prevVat = Math.max(0, baseDeductions.cumVatAmount - baseDeductions.vatAmount);
+        const prevNet = baseDeductions.cumNetPayable - baseDeductions.netPayable;
+        return {
+          ...baseDeductions,
+          applyDedFlag: snap!.applyStatutoryDeductions !== undefined ? snap!.applyStatutoryDeductions : baseDeductions.applyDedFlag,
+          applyVatFlag: snap!.applyVat !== undefined ? snap!.applyVat : baseDeductions.applyVatFlag,
+          managementFeePercent: snap!.rates?.managementFeePercent ?? baseDeductions.managementFeePercent,
+          performanceBondPercent: snap!.rates?.performanceBondPercent ?? baseDeductions.performanceBondPercent,
+          insurancePercent: snap!.rates?.insurancePercent ?? baseDeductions.insurancePercent,
+          withholdingTaxPercent: snap!.rates?.withholdingTaxPercent ?? baseDeductions.withholdingTaxPercent,
+          advancePercent: snap!.rates?.advancePercent ?? baseDeductions.advancePercent,
+          vatPercent: snap!.rates?.vatPercent ?? baseDeductions.vatPercent,
+          managementFeeAmount: snapMgmtFee,
+          cumManagementFeeAmount: baseDeductions.prevManagementFeeAmount + snapMgmtFee,
+          effectivePeriodGross: snapEffPeriodGross,
+          cumulativeGross: baseDeductions.effectivePrevGross + snapEffPeriodGross,
+          performanceBond: snapPerf,
+          insurance: snapIns,
+          withholdingTax: snapTax,
+          advanceAmortization: snapAdv,
+          totalDeductions: snapTotDed,
+          vatAmount: snapVat,
+          netPayable: snapNet,
+          cumPerformanceBond: prevPerf + snapPerf,
+          cumInsurance: prevIns + snapIns,
+          cumWithholdingTax: prevTax + snapTax,
+          cumAdvanceAmortization: prevAdv + snapAdv,
+          cumTotalDeductions: prevPerf + prevIns + prevTax + prevAdv + snapTotDed,
+          cumVatAmount: prevVat + snapVat,
+          cumNetPayable: prevNet + snapNet,
+          remainingAdvanceBalance: Math.max(0, baseDeductions.totalAdvanceGranted - (prevAdv + snapAdv)),
+        };
+      })()
+    : baseDeductions;
 
   const weightedPeriodPct = leaves.reduce((s, l) => s + (l.currPct * l.weightPercent) / 100, 0);
   const weightedCumPct = Math.min(
@@ -613,8 +729,8 @@ export const computeCbsStatementReportBreakdown = (
     statement,
     contractTotal,
     previousGross,
-    periodGross,
-    cumulativeGross,
+    periodGross: effectivePeriodGrossOut,
+    cumulativeGross: effectiveCumulativeGrossOut,
     weightedPeriodPct,
     weightedCumPct,
     contractorPeriodGross,
@@ -886,6 +1002,17 @@ export const buildOfficialCbsStatementReportParts = ({
             </tr>
           </tfoot>
         </table>
+        ${
+          activeBd.statement.isFinalFrozen && activeBd.statement.financialSnapshot
+            ? `<div style="margin-top:10px;padding:7px 10px;border:1px solid #a7f3d0;background:#ecfdf5;color:#065f46;border-radius:6px;font-size:9.5px;font-weight:bold;">
+                تاییدیه اصالت سند: ارقام این برگ روکش مطابق تصویر مالی قطعی و غیرقابل تغییر (Frozen Snapshot) در زمان تصویب نهایی کارفرما ثبت شده است${
+                  activeBd.statement.financialSnapshot.frozenBy
+                    ? ` (تصویب‌کننده: ${escapeHtml(activeBd.statement.financialSnapshot.frozenBy)})`
+                    : ''
+                }.
+              </div>`
+            : ''
+        }
       `;
     } else if (config.kind === 'CHAPTERS_SUMMARY') {
       reportTitle = `خلاصه مالی سرفصل‌های اصلی (فصول) — صورت‌وضعیت شماره ${activeBd.statement.number}`;

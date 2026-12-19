@@ -21,6 +21,16 @@ import {
   getDaysInShamsiMonth,
   SHAMSI_MONTH_NAMES
 } from '../utils/dateUtils';
+import {
+  evaluateMetreRowFinancials,
+  isAdjustmentRecordApproved,
+  isDocumentArchived,
+  isStatementEmployerApproved,
+  isVariationOrderApproved,
+  resolveAdjustmentNetAmount,
+  resolveContractVariationCeilingPercent,
+} from './financialCalculationEngine';
+import { computeMaterialsActualCostForEvm } from './materialsInventoryEngine';
 
 const BASELINES_STORAGE_KEY = 'hamyar_project_baselines';
 const PROGRESS_TRACKING_STORAGE_KEY = 'hamyar_progress_trackings';
@@ -186,9 +196,26 @@ export class EvmEngineService {
     allMinutes: any[],
     allMetres: any[],
     allEstimates: any[],
-    project?: Project | null
+    project?: Project | null,
+    allVariations?: any[]
   ): number {
-    if (!statement) return 0;
+    if (!statement || isDocumentArchived(statement) || statement.isSuperseded === true) return 0;
+
+    // 0. Honor immutable financialSnapshot captured upon Employer final approval
+    if (statement.financialSnapshot) {
+      const snapPeriod = Number(statement.financialSnapshot.periodGross);
+      if (Number.isFinite(snapPeriod)) {
+        return Math.round(
+          snapPeriod + Number(statement.financialSnapshot.materialsOnSitePeriod || 0),
+        );
+      }
+      const snapCum = Number(statement.financialSnapshot.cumulativeGross);
+      if (Number.isFinite(snapCum) && snapCum > 0) {
+        return Math.round(
+          snapCum + Number(statement.financialSnapshot.materialsOnSiteCumulative || 0),
+        );
+      }
+    }
 
     // 1. Prefer explicit period-only amounts first so summing multiple statements does not double-count cumulative work.
     // Note: netAmount/totalAmount/cumulativeAmount on a traditional statement may represent cumulative-to-date.
@@ -264,76 +291,39 @@ export class EvmEngineService {
       }
     }
 
-    // 3. Dynamic sum from linked minutes -> metres -> estimates
+    // 3. Dynamic sum from linked minutes -> metres using unified Financial Calculation Engine
     const minIds: string[] = Array.isArray(statement.selectedMinuteIds)
       ? statement.selectedMinuteIds.filter(Boolean).map(String)
       : [];
     let totalWithCoeff = 0;
 
+    const safeMinutes = (Array.isArray(allMinutes) ? allMinutes : []).filter(
+      (min) => min && !isDocumentArchived(min) && min.isSuperseded !== true
+    );
+    const activeMinuteIds = new Set(safeMinutes.map((min) => String(min.id)));
     const safeEstimates = (Array.isArray(allEstimates) ? allEstimates : []).filter(Boolean);
-    const safeMetres = (Array.isArray(allMetres) ? allMetres : []).filter(Boolean);
+    const safeMetres = (Array.isArray(allMetres) ? allMetres : []).filter(
+      (m) => m && !isDocumentArchived(m)
+    );
+    const safeVariations = (Array.isArray(allVariations) ? allVariations : []).filter(
+      (v) => v && !isDocumentArchived(v)
+    );
 
-    const getMultipliers = (itemCode: any, itemType: string = 'NORMAL', independentCoef: number = 1) => {
-      if (itemType === 'STARRED' || itemType === 'INVOICE') {
-        return independentCoef || 1;
-      }
-      if (!project || !project.coefficients) return 1;
-      const c = project.coefficients;
-      let base =
-        (c.regional || 1) *
-        (c.overhead || 1) *
-        (c.contractor || 1) *
-        (c.equipment || 1) *
-        (c.others || 1);
-      (Array.isArray(c.generalCoefficients) ? c.generalCoefficients : []).forEach((gc) => {
-        if (gc) base *= gc.value || 1;
-      });
-      const chapterPart = String(itemCode || '').substring(0, 2);
-      const chapterMatch = (Array.isArray(c.chapterCoefficients) ? c.chapterCoefficients : []).find(
-        (cc) => cc && String(cc.chapterCode || '') === chapterPart,
-      );
-      const chapterCoeff = chapterMatch ? chapterMatch.multiplier : 1;
-      return base * chapterCoeff;
-    };
-
-    const getUnitPrice = (code: any) => {
-      const codeStr = String(code || '').trim();
-      const est = safeEstimates.find(
-        (e) => String(e.code || '').trim() === codeStr && (!e.projectId || String(e.projectId).trim() === String(statement.projectId).trim())
-      );
-      if (est && est.unitPrice) return est.unitPrice;
-      if (Array.isArray(project?.priceLists)) {
-        for (const pl of project.priceLists) {
-          const item = Array.isArray(pl?.items) ? pl.items.find((i) => i && String(i.code || '').trim() === codeStr) : undefined;
-          if (item && item.price) return item.price;
-        }
-      }
-      return 0;
-    };
-
-    const getRowEffectivePrice = (m: any) => {
-      if (
-        (m.itemType === 'STARRED' || m.itemType === 'INVOICE') &&
-        m.unitPrice !== undefined &&
-        m.unitPrice !== 0
-      ) {
-        return m.unitPrice;
-      }
-      return getUnitPrice(m.itemCode || '');
+    const evalCtx = {
+      project: project || null,
+      projectId: String(statement.projectId || project?.id || ''),
+      estimates: safeEstimates,
+      variations: safeVariations,
     };
 
     minIds.forEach((mid) => {
+      if (activeMinuteIds.size > 0 && !activeMinuteIds.has(mid)) return;
       const associatedMetres = safeMetres.filter((m) => String(m.minuteId || '') === mid);
       associatedMetres.forEach((m) => {
-        const up = getRowEffectivePrice(m);
-        const mult = getMultipliers(m.itemCode, m.itemType, m.independentCoefficient);
-        const cQty = m.contractorTotal !== undefined ? m.contractorTotal : m.partialTotal;
-        const consQty = m.consultantTotal !== undefined ? m.consultantTotal : cQty;
-        const empQty = m.employerTotal !== undefined ? m.employerTotal : consQty;
-        const finalQty = empQty !== undefined ? empQty : (m.partialTotal || 0);
-
-        const lineTotal = finalQty * up * mult;
-        totalWithCoeff += lineTotal;
+        const evaluated = evaluateMetreRowFinancials(m, evalCtx, {
+          quantityMode: 'ACTIVE',
+        });
+        totalWithCoeff += evaluated.payableWithCoeffAmount;
       });
     });
 
@@ -351,9 +341,28 @@ export class EvmEngineService {
   public static calculateCbsStatementAmount(statement: any, allCbsNodes: any[], project?: Project | null): number {
     if (!statement) return 0;
 
-    // 1. Prefer period grossAmount / currentTotal first so multiple statements don't double-count cumulative amounts
+    // 0a. Prefer immutable Employer-approved financialSnapshot when frozen so EVM AC never drifts
+    if (
+      statement.isFinalFrozen &&
+      statement.financialSnapshot &&
+      Number.isFinite(Number(statement.financialSnapshot.periodGrossAmount))
+    ) {
+      const snapGross = Math.round(Number(statement.financialSnapshot.periodGrossAmount));
+      const snapFee =
+        project?.contractType === 'COST_PLUS' &&
+        Number.isFinite(Number(statement.financialSnapshot.managementFeeAmount))
+          ? Math.round(Number(statement.financialSnapshot.managementFeeAmount))
+          : 0;
+      return snapGross + snapFee;
+    }
+
+    // 0b. If statement carries an explicit period grossAmount from synced Technical Office CBS chain (even 0 or negative rectification), honor it directly
+    if (statement.grossAmount !== undefined && statement.grossAmount !== null && Number.isFinite(Number(statement.grossAmount))) {
+      return Math.round(Number(statement.grossAmount));
+    }
+
+    // 1. Prefer period currentTotal / periodAmount first so multiple statements don't double-count cumulative amounts
     const periodFields = [
-      statement.grossAmount,
       statement.currentTotal,
       statement.periodAmount,
       statement.totalAmount,
@@ -392,22 +401,24 @@ export class EvmEngineService {
 
       rawValues.forEach((v: any) => {
         const directItemAmt = Number(
-          v.currentPeriodValue ||
-          v.employerValue ||
-          v.approvedAmount ||
-          v.amount ||
-          v.total ||
-          v.netAmount ||
-          v.cumulativeFinancialValue ||
+          v.currentAmount ??
+          v.currentPeriodValue ??
+          v.employerValue ??
+          v.approvedAmount ??
+          v.amount ??
+          v.total ??
+          v.netAmount ??
+          v.cumulativeFinancialValue ??
           0
         );
 
-        if (directItemAmt > 0) {
+        if (directItemAmt !== 0 && Number.isFinite(directItemAmt)) {
           total += directItemAmt;
           return;
         }
 
         const node = projNodes.find((n) => 
+          (v.cbsNodeId && n.id === v.cbsNodeId) ||
           n.id === v.cbsId || 
           n.code === v.cbsId || 
           n.id === v.itemCode || 
@@ -519,10 +530,12 @@ export class EvmEngineService {
     const initialBudget = Number(proj?.initialBudget || proj?.baseBudget || 0);
     const hasValidBudget = initialBudget > 0;
 
-    // 1. Check approved Contract Revisions directly on Project
+    // 1. Check approved Contract Revisions directly on Project (excluding PRICE_ADJUSTMENT so تعدیل stays isolated)
     const projRevisions = Array.isArray(proj?.revisions) ? proj.revisions : [];
     const approvedProjRevs = projRevisions.filter(
-      (r: any) => !r.status || r.status === 'APPROVED'
+      (r: any) =>
+        (!r.status || r.status === 'APPROVED') &&
+        String(r.type || '').trim().toUpperCase() !== 'PRICE_ADJUSTMENT'
     );
     const syncedVariationIds = new Set<string>(
       approvedProjRevs.map((r: any) => String(r.sourceVariationId || '')).filter(Boolean)
@@ -532,12 +545,12 @@ export class EvmEngineService {
       0
     );
 
-    // 2. Check approved Variation Orders in Technical Office (avoiding empty-array truthy bug)
+    // 2. Check ONLY Final-Frozen Variation Orders in Technical Office (never count Step-1 unfrozen APPROVED_BY_EMPLOYER!)
     const variations = loadNonEmptyArray<any>('hamyar_variations', 'hamyar_variation_orders').filter(Boolean);
     const projVariations = variations.filter(v =>
       String(v.projectId ?? '').trim() === String(projectId).trim() &&
       !syncedVariationIds.has(String(v.id ?? '')) &&
-      (v.status === WorkflowStatus.APPROVED_BY_EMPLOYER || v.status === 'APPROVED_BY_EMPLOYER' || v.status === 'APPROVED' || v.isFinalFrozen)
+      isVariationOrderApproved(v)
     );
     const unsyncedVariationsSum = projVariations.reduce((sum, v) => {
       const delta = Number(v.totalAmountDelta ?? v.amountDifference ?? v.amountDelta ?? 0);
@@ -573,9 +586,16 @@ export class EvmEngineService {
     let contractRevisionsSum = 0;
     projContracts.forEach(c => {
       if (Array.isArray(c.revisions)) {
-        c.revisions.filter((r: any) => r && r.status === 'APPROVED').forEach((r: any) => {
-          contractRevisionsSum += Number(r.amountDifference || 0);
-        });
+        c.revisions
+          .filter(
+            (r: any) =>
+              r &&
+              r.status === 'APPROVED' &&
+              String(r.type || '').trim().toUpperCase() !== 'PRICE_ADJUSTMENT'
+          )
+          .forEach((r: any) => {
+            contractRevisionsSum += Number(r.amountDifference || 0);
+          });
       }
     });
 
@@ -589,16 +609,21 @@ export class EvmEngineService {
     const adjustments = loadNonEmptyArray<any>('hamyar_adjustments').filter(Boolean);
     const adjustmentAmount = adjustments
       .filter(a =>
+        a &&
+        !isDocumentArchived(a) &&
         String(a.projectId ?? '').trim() === String(projectId).trim() &&
-        (a.status === WorkflowStatus.APPROVED_BY_EMPLOYER || a.status === 'APPROVED_BY_EMPLOYER' || a.status === 'APPROVED' || a.isFinalFrozen)
+        isAdjustmentRecordApproved(a)
       )
-      .reduce((sum, a) => sum + Number(a.employerApprovedAmount ?? a.netAdjustmentAmount ?? a.totalAdjustmentAmount ?? a.amount ?? 0), 0);
+      .reduce((sum, a) => sum + resolveAdjustmentNetAmount(a), 0);
 
-    // Contract-type specific ceiling thresholds
-    const isArticle29Applicable = contractType === 'FEHREST_BAHA' || contractType === 'CBS';
+    // Contract-type specific ceiling thresholds (aligned with contractLegalMetricsService)
+    const isArticle29Applicable = contractType === 'FEHREST_BAHA';
+    const maxVarCeilingPct = resolveContractVariationCeilingPercent(proj);
     const absVarPct = Math.abs(variationPercent);
-    const isNear25Ceiling = isArticle29Applicable && absVarPct >= 20 && absVarPct <= 25;
-    const isOver25Ceiling = isArticle29Applicable && absVarPct > 25;
+    const hasPercentageCeiling = maxVarCeilingPct > 0 && contractType !== 'COST_PLUS';
+    const isNear25Ceiling =
+      hasPercentageCeiling && absVarPct >= maxVarCeilingPct * 0.8 && absVarPct <= maxVarCeilingPct;
+    const isOver25Ceiling = hasPercentageCeiling && absVarPct > maxVarCeilingPct;
 
     const costPlusFeePercent = Number(
       (proj as any)?.costPlusTerms?.baseManagementFeePercent ??
@@ -610,11 +635,11 @@ export class EvmEngineService {
 
     const ceilingThresholdLabel =
       contractType === 'FEHREST_BAHA'
-        ? 'سقف قانونی ±۲۵٪ ماده ۲۹ نشریه ۴۳۱۱'
+        ? `سقف قانونی ±${maxVarCeilingPct}٪ ماده ۲۹ نشریه ۴۳۱۱`
         : contractType === 'CBS'
-        ? 'نسبت تغییرات احجام و گره‌های CBS (سقف ۲۵٪)'
+        ? `سقف تغییرات محدوده EPC (ماده ۲۲ نشریه ۵۴۹۰: ±${maxVarCeilingPct}٪)`
         : contractType === 'LUMP_SUM'
-        ? 'مبلغ مقطوع پیمان سرجمع و تغییرات مایلستونی'
+        ? `سقف تغییرات پیمان سرجمع (بخشنامه ۶۴۰۵: ±${maxVarCeilingPct}٪)`
         : `سقف اعتبار هزینه (GMP) + حق‌الزحمه ${costPlusFeePercent}٪`;
 
     // 4. Delay / EOT Claims
@@ -683,6 +708,11 @@ export class EvmEngineService {
   public static fetchACFromApprovedStatements(projectId: string): {
     totalAC: number;
     baseAC: number;
+    statementsAC?: number;
+    unbilledMaterialsAC?: number;
+    materialsConsumedAC?: number;
+    materialsInventoryValue?: number;
+    unbilledMaterialsVoucherCount?: number;
     directCostAC: number;
     managementFeeAC: number;
     adjustmentAmount: number;
@@ -701,9 +731,16 @@ export class EvmEngineService {
       return Array.isArray(arr) ? arr : [];
     }
 
-    const allMinutes = loadFromStorage<any[]>(MINUTES_STORAGE_KEY, []).filter(Boolean);
-    const allMetres = loadFromStorage<any[]>(METRES_STORAGE_KEY, []).filter(Boolean);
+    const allMinutes = loadFromStorage<any[]>(MINUTES_STORAGE_KEY, []).filter(
+      (m) => m && !isDocumentArchived(m)
+    );
+    const allMetres = loadFromStorage<any[]>(METRES_STORAGE_KEY, []).filter(
+      (m) => m && !isDocumentArchived(m)
+    );
     const allEstimates = loadFromStorage<any[]>(ESTIMATES_STORAGE_KEY, []).filter(Boolean);
+    const allVariations = loadNonEmptyArray<any>('hamyar_variations', 'hamyar_variation_orders').filter(
+      (v) => v && !isDocumentArchived(v)
+    );
     const allCbsNodes = loadFromStorage<any[]>(CBS_NODES_STORAGE_KEY, []).filter(Boolean);
     const allProjects = loadFromStorage<Project[]>(PROJECTS_STORAGE_KEY, []).filter(Boolean);
 
@@ -713,18 +750,43 @@ export class EvmEngineService {
     const projContractType = String(currentProject?.contractType || 'FEHREST_BAHA').toUpperCase();
 
     const seenIds = new Set<string>();
+    const seenProjNumKeys = new Set<string>();
     const allCombinedStatements: Array<{ statement: any; defaultType: 'TRADITIONAL' | 'CBS' }> = [];
+
+    const normalizeStmtNumForDedup = (raw: any): string => {
+      const str = String(raw || '')
+        .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+        .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+        .trim();
+      const digits = str.replace(/[^0-9]/g, '');
+      const parsed = digits ? parseInt(digits, 10) : NaN;
+      return Number.isFinite(parsed) && parsed > 0 ? String(parsed) : str;
+    };
 
     const addStatements = (list: any[], type: 'TRADITIONAL' | 'CBS') => {
       if (Array.isArray(list)) {
         list.forEach((s) => {
-          if (s && s.id && !seenIds.has(String(s.id))) {
-            seenIds.add(String(s.id));
-            allCombinedStatements.push({ statement: s, defaultType: type });
-          } else if (s && !s.id) {
-            const tempId = `stmt_${Math.random()}`;
-            allCombinedStatements.push({ statement: { ...s, id: tempId }, defaultType: type });
-          }
+          if (!s) return;
+          const sid = s.id ? String(s.id) : '';
+          if (sid && seenIds.has(sid)) return;
+          const sProj = String(s.projectId || s.project_id || s.projId || s.project || '').trim();
+          const sNum = normalizeStmtNumForDedup(s.number);
+          const statusUp = String(s.status || '').trim().toUpperCase();
+          const isCountableForNumDedup =
+            !isDocumentArchived(s) &&
+            s.isSuperseded !== true &&
+            statusUp !== WorkflowStatus.REJECTED &&
+            statusUp !== 'REJECTED' &&
+            Boolean(sProj && sNum);
+          const projNumKey = isCountableForNumDedup ? `${sProj}::${sNum}` : '';
+          if (projNumKey && seenProjNumKeys.has(projNumKey)) return;
+
+          if (sid) seenIds.add(sid);
+          if (projNumKey) seenProjNumKeys.add(projNumKey);
+          allCombinedStatements.push({
+            statement: sid ? s : { ...s, id: `stmt_${Math.random()}` },
+            defaultType: type,
+          });
         });
       }
     };
@@ -749,11 +811,25 @@ export class EvmEngineService {
     };
 
     const isStatementApproved = (s: any) => {
-      if (!s) return false;
-      const isFrozen = Boolean(s.isFinalFrozen || s.frozen || s.isFrozen || s.finalFrozen);
-      const statusRaw = s.status || s.workflowStatus || (s.workflowHistory?.length ? s.workflowHistory[s.workflowHistory.length - 1]?.toStatus : '');
+      if (!s || isDocumentArchived(s) || s.isSuperseded === true) return false;
+      if (isStatementEmployerApproved(s)) return true;
+
+      const statusRaw =
+        s.status ||
+        s.workflowStatus ||
+        (s.workflowHistory?.length ? s.workflowHistory[s.workflowHistory.length - 1]?.toStatus : '');
       const status = String(statusRaw || '').trim().toUpperCase();
       const statusFa = String(statusRaw || '').trim();
+
+      if (
+        status === WorkflowStatus.REJECTED ||
+        status === 'REJECTED' ||
+        status === WorkflowStatus.DRAFT ||
+        status === 'DRAFT' ||
+        statusFa.includes('رد شده')
+      ) {
+        return false;
+      }
 
       const isEmployerApprovedStatus =
         status === WorkflowStatus.APPROVED_BY_EMPLOYER ||
@@ -766,26 +842,23 @@ export class EvmEngineService {
         statusFa.includes('تایید نهایی') ||
         statusFa.includes('تایید کارفرما') ||
         statusFa.includes('مصوب کارفرما') ||
-        statusFa.includes('Frozen') ||
-        statusFa.includes('منجمد') ||
-        statusFa.includes('قطعی');
+        statusFa.includes('منجمد');
 
-      const hasEmployerApprovalEvent =
-        Array.isArray(s.workflowHistory) &&
-        s.workflowHistory.some(
-          (ev: any) =>
-            ev &&
-            (ev.toStatus === WorkflowStatus.APPROVED_BY_EMPLOYER ||
-              ev.toStatus === 'APPROVED_BY_EMPLOYER' ||
-              ev.toStatus === 'APPROVED' ||
-              ev.action === 'FINAL_APPROVE' ||
-              ev.action === 'APPROVE_BY_EMPLOYER' ||
-              (ev.action === 'APPROVE' && (ev.userRole === 'EMPLOYER' || ev.orgType === 'EMPLOYER' || String(ev.roleKey || '').includes('employer') || ev.toStatus === 'APPROVED_BY_EMPLOYER')) ||
-              (ev.comment && (ev.comment.includes('تایید نهایی') || ev.comment.includes('کارفرما'))))
-        );
+      if (isEmployerApprovedStatus) return true;
 
-      if (isFrozen || isEmployerApprovedStatus || hasEmployerApprovalEvent) {
-        return status !== WorkflowStatus.REJECTED && status !== 'REJECTED' && !statusFa.includes('رد شده');
+      // Only inspect the LATEST workflow transition (never stale historical comments or rejection notes mentioning 'کارفرما')
+      const lastEvent =
+        Array.isArray(s.workflowHistory) && s.workflowHistory.length > 0
+          ? s.workflowHistory[s.workflowHistory.length - 1]
+          : null;
+      if (
+        lastEvent &&
+        (lastEvent.toStatus === WorkflowStatus.APPROVED_BY_EMPLOYER ||
+          lastEvent.toStatus === 'APPROVED_BY_EMPLOYER' ||
+          lastEvent.action === 'FINAL_APPROVE' ||
+          lastEvent.action === 'APPROVE_BY_EMPLOYER')
+      ) {
+        return true;
       }
 
       return false;
@@ -806,7 +879,7 @@ export class EvmEngineService {
     );
 
     allCombinedStatements
-      .filter(({ statement: s }) => isProjectMatch(s) && isStatementApproved(s))
+      .filter(({ statement: s }) => !isDocumentArchived(s) && s?.isSuperseded !== true && isProjectMatch(s) && isStatementApproved(s))
       .forEach(({ statement: s, defaultType }) => {
         const isCbsStructure =
           defaultType === 'CBS' ||
@@ -828,7 +901,8 @@ export class EvmEngineService {
             allMinutes,
             allMetres,
             allEstimates,
-            currentProject
+            currentProject,
+            allVariations
           );
         }
 
@@ -856,7 +930,13 @@ export class EvmEngineService {
           'صورت‌وضعیت فهرست‌بها';
 
         // Check whether traditional statement represents cumulative work-to-date
+        const hasSnapshotPeriod = Boolean(
+          s.financialSnapshot &&
+            (Number.isFinite(Number(s.financialSnapshot.periodGross)) ||
+              Number.isFinite(Number(s.financialSnapshot.periodGrossAmount)))
+        );
         const hasExplicitPeriodField = Boolean(
+          hasSnapshotPeriod ||
           (s.periodAmount && Number(s.periodAmount) > 0) ||
           (s.currentPeriodAmount && Number(s.currentPeriodAmount) > 0) ||
           (s.netPeriodAmount && Number(s.netPeriodAmount) > 0) ||
@@ -872,8 +952,12 @@ export class EvmEngineService {
         }
 
         if (resolvedType === 'COST_PLUS') {
-          const explicitDirect = Number(s.directCostAmount ?? s.reimbursableCost ?? 0);
-          const explicitFee = Number(s.managementFeeAmount ?? s.feeAmount ?? 0);
+          const explicitDirect = Number(
+            s.financialSnapshot?.periodGrossAmount ?? s.directCostAmount ?? s.reimbursableCost ?? 0
+          );
+          const explicitFee = Number(
+            s.financialSnapshot?.managementFeeAmount ?? s.managementFeeAmount ?? s.feeAmount ?? 0
+          );
           if (explicitDirect > 0 || explicitFee > 0) {
             directCostAC += explicitDirect || Math.max(0, amount - explicitFee);
             managementFeeAC += explicitFee || Math.max(0, amount - explicitDirect);
@@ -907,20 +991,54 @@ export class EvmEngineService {
     const adjustments = loadNonEmptyArray<any>('hamyar_adjustments');
     const adjustmentAmount = adjustments
       .filter(a =>
-        String(a.projectId).trim() === String(projectId).trim() &&
-        (a.status === WorkflowStatus.APPROVED_BY_EMPLOYER || a.status === 'APPROVED_BY_EMPLOYER' || a.status === 'APPROVED' || a.isFinalFrozen)
+        a &&
+        !isDocumentArchived(a) &&
+        String(a.projectId ?? '').trim() === String(projectId).trim() &&
+        isAdjustmentRecordApproved(a)
       )
-      .reduce((sum, a) => sum + Number(a.employerApprovedAmount ?? a.netAdjustmentAmount ?? a.totalAdjustmentAmount ?? a.amount ?? 0), 0);
+      .reduce((sum, a) => sum + resolveAdjustmentNetAmount(a), 0);
+
+    const sortedSummary = [...statementsSummary].sort((a, b) => compareShamsiDates(b.date, a.date));
+    const latestApprovedStatementDate = sortedSummary[0]?.date || null;
+
+    // Integrate warehouse material consumption (net MIV - MRV) strictly AFTER the latest approved statement
+    // (or full project net MIV consumption if no statement is approved yet) to avoid double-counting billed work.
+    const mrsList = loadStorageSafeArray('hamyar_mrs');
+    const mivList = loadStorageSafeArray('hamyar_mivs');
+    const mrvList = loadStorageSafeArray('hamyar_mrvs');
+    const stocktakingList = loadStorageSafeArray('hamyar_stocktaking');
+    const catalogList = loadStorageSafeArray('hamyar_material_catalog');
+    const materialsAc = computeMaterialsActualCostForEvm({
+      projectId,
+      mrsList,
+      mivList,
+      mrvList,
+      stocktakingList,
+      catalogList,
+      estimates: allEstimates,
+      latestApprovedStatementDate,
+      approvedStatementsCount: approvedStatementIds.length,
+    });
+
+    const unbilledMaterialsAC = materialsAc.unbilledConsumedCost;
+    const totalAC = baseAC + unbilledMaterialsAC;
+    const baseDirectCost =
+      maxCumulativeTraditionalAC > 0 && incrementalAC === 0 ? baseAC : directCostAC;
 
     return {
-      totalAC: baseAC,
+      totalAC,
       baseAC,
-      directCostAC: maxCumulativeTraditionalAC > 0 && incrementalAC === 0 ? baseAC : directCostAC,
+      statementsAC: baseAC,
+      unbilledMaterialsAC,
+      materialsConsumedAC: materialsAc.totalNetConsumedCost,
+      materialsInventoryValue: materialsAc.totalInventoryValue,
+      unbilledMaterialsVoucherCount: materialsAc.unbilledVoucherCount,
+      directCostAC: baseDirectCost + unbilledMaterialsAC,
       managementFeeAC,
       adjustmentAmount,
       statementCount: approvedStatementIds.length,
       approvedStatementIds,
-      statementsSummary: statementsSummary.sort((a, b) => compareShamsiDates(b.date, a.date))
+      statementsSummary: sortedSummary,
     };
   }
 

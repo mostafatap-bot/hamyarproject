@@ -21,7 +21,12 @@ import {
   Link,
   ShieldCheck,
   FolderArchive,
-  BookOpen
+  BookOpen,
+  Landmark,
+  Receipt,
+  Scale,
+  Wallet,
+  TrendingUp
 } from 'lucide-react';
 import { Project, PriceList, EstimateItem, ProjectMinute, MetreRow, VariationOrder, MivRecord, MrsRecord, WorkflowStatus, Statement, AdjustmentRecord, CbsContract } from './types';
 
@@ -46,6 +51,7 @@ export const APP_MODULES = [
   { id: ModuleId.HR, label: 'منابع انسانی' },
   { id: ModuleId.COMMUNICATIONS, label: 'مکاتبات فنی و اداری' },
   { id: ModuleId.DCC_ARCHIVE, label: 'کنترل و بایگانی مدارک (DCC)' },
+  { id: ModuleId.FINANCE_ACCOUNTING, label: 'امور مالی و حسابداری' },
 ];
 
 export const NAV_ITEMS: NavItem[] = [
@@ -63,6 +69,19 @@ export const NAV_ITEMS: NavItem[] = [
       { id: 'planning', label: 'کنترل و برنامه‌ریزی', icon: <BarChart3 size={18} /> },
       { id: 'hse', label: 'ایمنی و بهداشت', icon: <ShieldAlert size={18} /> },
       { id: 'dcc-archive', label: 'کنترل و بایگانی مدارک (DCC)', icon: <FolderArchive size={18} /> },
+    ]
+  },
+  {
+    id: 'finance-accounting',
+    label: 'امور مالی و حسابداری',
+    icon: <Landmark size={20} />,
+    children: [
+      { id: 'finance-treasury', label: 'خزانه‌داری و پرداخت صورت‌وضعیت‌ها', icon: <Receipt size={18} /> },
+      { id: 'finance-bonds', label: 'پیش‌پرداخت، ضمانت‌نامه‌ها و سپرده‌ها', icon: <ShieldCheck size={18} /> },
+      { id: 'finance-tax', label: 'بیمه (ماده ۳۸)، مالیات و ارزش افزوده', icon: <Scale size={18} /> },
+      { id: 'finance-ledger', label: 'اسناد حسابداری و تراز آزمایشی', icon: <BookOpen size={18} /> },
+      { id: 'finance-costing', label: 'بهای تمام‌شده، تنخواه و هزینه‌ها', icon: <Wallet size={18} /> },
+      { id: 'finance-reports', label: 'سود و زیان و جریان نقدینگی پیمان', icon: <TrendingUp size={18} /> },
     ]
   },
   { 

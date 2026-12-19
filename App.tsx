@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, Suspense } from 'react';
 import { HashRouter as Router } from 'react-router-dom';
+import { AnimatePresence, MotionConfig, motion } from 'framer-motion';
 import Sidebar from './components/Sidebar';
 import Header from './components/Header';
 import MacOSDock from './components/MacOSDock';
@@ -9,53 +10,69 @@ import { SystemAdminService } from './services/systemAdminService';
 import { NotificationService } from './services/notificationService';
 import { DatabaseBackupService } from './services/databaseBackupService';
 import { GlobalCacheService } from './services/globalCacheService';
-import { hydrateAppBeforeWorkspace, isAppFullyHydrated, warmUpGlobalCache } from './services/appCacheBootstrap';
-import { initTheme, applyThemeMode, getSavedThemeModePreference } from './src/utils/theme';
+import {
+  hydrateAppBeforeWorkspace,
+  isAppCoreReady,
+  warmUpCoreCache,
+  startBackgroundCacheWarmup,
+  resetAppHydrationState,
+} from './services/appCacheBootstrap';
+import { initTheme, applyThemeMode, getSavedThemeMode, getSavedThemeModePreference, setSavedThemeMode } from './src/utils/theme';
 import { CentralNotificationPopup } from './components/CentralNotificationPopup';
+import { ContractOperationalGuard } from './components/contracts/ContractOperationalGuard';
 import { Notification } from './types';
 import { ModuleId } from './systemAdminTypes';
-import { getAppModules } from './src/utils/appModuleLoader';
+import { getAppModules, preloadAppModuleByTab } from './src/utils/appModuleLoader';
+import {
+  MODAL_CONTENT_VARIANTS,
+  MODAL_OVERLAY_VARIANTS,
+  TAB_CONTENT_VARIANTS,
+  SPRING_UNIFIED,
+} from './components/ui/MotionPrimitives';
+import { Button } from './components/ui/Button';
+import { AppToaster, appToast } from './components/ui/AppToaster';
 
 function ModuleLoadingFallback() {
   return (
-    <div className="flex flex-col items-center justify-center min-h-[380px] gap-3 text-stone-500 dark:text-slate-400">
-      <div className="w-12 h-12 rounded-2xl bg-white dark:bg-[#1c1c1e] border border-stone-200/70 dark:border-white/10 shadow-sm flex items-center justify-center text-[#007aff]">
-        <Loader2 size={24} className="animate-spin transform-gpu" />
+    <div className="flex flex-col items-center justify-center min-h-[360px] gap-3 text-muted-foreground">
+      <div className="w-10 h-10 rounded-xl bg-card border border-border flex items-center justify-center text-foreground">
+        <Loader2 size={18} strokeWidth={1.75} className="animate-spin transform-gpu" />
       </div>
-      <span className="text-xs font-bold">در حال بارگذاری بخش...</span>
+      <span className="text-xs font-medium">در حال بارگذاری بخش...</span>
     </div>
   );
 }
 
 function ModuleAccessDenied({ onBack }: { onBack: () => void }) {
   return (
-    <div className="flex flex-col items-center justify-center min-h-[460px] bg-white dark:bg-slate-900 rounded-3xl border border-rose-200/70 dark:border-rose-900/40 shadow-sm p-10 text-center animate-fadeIn">
-      <div className="w-20 h-20 bg-rose-50 dark:bg-rose-950/50 rounded-3xl flex items-center justify-center mb-5 text-rose-600 dark:text-rose-400 border border-rose-200/70 dark:border-rose-800/50">
-        <ShieldAlert size={40} />
+    <div className="flex flex-col items-center justify-center min-h-[440px] bg-card rounded-xl border border-border p-6 md:p-10 text-center">
+      <div className="w-12 h-12 bg-destructive/10 rounded-xl flex items-center justify-center mb-4 text-destructive border border-destructive/20">
+        <ShieldAlert size={24} strokeWidth={1.75} />
       </div>
-      <h2 className="font-black text-xl md:text-2xl text-stone-800 dark:text-white">عدم دسترسی به این ماژول</h2>
-      <p className="text-stone-500 dark:text-slate-400 text-xs md:text-sm mt-2 max-w-md leading-relaxed font-bold">
+      <h2 className="font-semibold text-lg text-foreground tracking-tight">عدم دسترسی به این ماژول</h2>
+      <p className="text-muted-foreground text-xs md:text-sm mt-2 max-w-md leading-relaxed">
         مجوز مشاهده این بخش در ماتریس دسترسی حساب کاربری شما غیرفعال شده است. در صورت نیاز با مدیر پروژه یا سرپرست کارگاه سازمان خود هماهنگ نمایید.
       </p>
-      <button
+      <Button
+        variant="primary"
         onClick={onBack}
-        className="mt-6 px-6 py-2.5 bg-amber-500 hover:bg-amber-600 text-stone-950 rounded-xl text-xs font-black shadow-md transition-all cursor-pointer"
+        className="mt-6"
       >
         بازگشت به داشبورد
-      </button>
+      </Button>
     </div>
   );
 }
 
 function ComingSoon({ title, icon: Icon, desc }: { title: string, icon: any, desc: string }) {
   return (
-    <div className="flex flex-col items-center justify-center min-h-[500px] bg-white dark:bg-slate-900 rounded-3xl border border-stone-200/70 dark:border-slate-800 shadow-sm text-stone-400 dark:text-slate-500 p-12 text-center animate-fadeIn">
-      <div className="w-24 h-24 bg-stone-50 dark:bg-slate-800/80 rounded-3xl flex items-center justify-center mb-6 text-amber-500 dark:text-amber-400 border border-stone-100 dark:border-slate-700 shadow-xs">
-        <Icon size={48} strokeWidth={1.75} />
+    <div className="flex flex-col items-center justify-center min-h-[460px] bg-card rounded-xl border border-border text-muted-foreground p-6 md:p-10 text-center">
+      <div className="w-14 h-14 bg-muted rounded-xl flex items-center justify-center mb-5 text-foreground border border-border">
+        <Icon size={26} strokeWidth={1.75} />
       </div>
-      <h2 className="font-black text-2xl md:text-3xl text-stone-800 dark:text-white tracking-tight">{title}</h2>
-      <p className="text-stone-500 dark:text-slate-400 text-sm md:text-base mt-3 max-w-sm leading-relaxed font-bold">{desc}</p>
-      <div className="mt-8 px-6 py-2 bg-amber-500/10 dark:bg-amber-400/10 text-amber-600 dark:text-amber-400 rounded-full text-[11px] font-black uppercase tracking-widest border border-amber-500/20 dark:border-amber-400/20">
+      <h2 className="font-semibold text-xl text-foreground tracking-tight">{title}</h2>
+      <p className="text-muted-foreground text-xs md:text-sm mt-2 max-w-sm leading-relaxed">{desc}</p>
+      <div className="mt-6 px-3 py-1 bg-muted text-muted-foreground rounded-md text-[11px] font-medium border border-border">
         در حال توسعه و پیاده‌سازی
       </div>
     </div>
@@ -79,23 +96,23 @@ class ErrorBoundary extends React.Component<{ children: React.ReactNode }, { has
   render() {
     if (this.state.hasError) {
       return (
-        <div className="flex flex-col items-center justify-center min-h-[400px] p-8 text-center bg-white dark:bg-slate-900 rounded-2xl border border-red-200 dark:border-red-900/50 shadow-sm my-6">
-          <div className="w-16 h-16 bg-red-100 dark:bg-red-950/60 rounded-2xl flex items-center justify-center text-red-600 dark:text-red-400 mb-4">
-            <ShieldAlert size={32} />
+        <div className="flex flex-col items-center justify-center min-h-[380px] p-6 md:p-8 text-center bg-card rounded-xl border border-destructive/30 my-6">
+          <div className="w-12 h-12 bg-destructive/10 rounded-xl flex items-center justify-center text-destructive mb-4 border border-destructive/20">
+            <ShieldAlert size={24} strokeWidth={1.75} />
           </div>
-          <h3 className="text-lg font-black text-stone-800 dark:text-white mb-2">خطایی در بارگذاری این بخش رخ داده است</h3>
-          <p className="text-xs text-stone-500 dark:text-slate-400 max-w-md mb-6 leading-relaxed">
+          <h3 className="text-base font-semibold text-foreground mb-1.5 tracking-tight">خطایی در بارگذاری این بخش رخ داده است</h3>
+          <p className="text-xs text-muted-foreground max-w-md mb-6 leading-relaxed">
             سیستم با یک خطای غیرمنتظره مواجه شد. می‌توانید با بارگذاری مجدد یا بازگشت به داشبورد ادامه دهید.
           </p>
-          <button
+          <Button
+            variant="primary"
             onClick={() => {
               this.setState({ hasError: false, error: null });
               window.location.reload();
             }}
-            className="px-5 py-2.5 bg-amber-500 hover:bg-amber-400 text-stone-950 font-black rounded-xl text-xs transition-all shadow-md shadow-amber-500/20 cursor-pointer"
           >
             تلاش مجدد و بارگذاری صفحه
-          </button>
+          </Button>
         </div>
       );
     }
@@ -124,14 +141,41 @@ export default function App() {
     }
   }, [isSidebarOpen]);
 
+  // Global Efferd shortcuts: 'd' for dark/light mode, Cmd/Ctrl+B for sidebar toggle
+  useEffect(() => {
+    const handleGlobalKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        setIsSidebarOpen((prev) => !prev);
+        return;
+      }
+
+      if (!isEditable && !e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'd') {
+        e.preventDefault();
+        const nextMode = getSavedThemeMode() === 'dark' ? 'light' : 'dark';
+        setSavedThemeMode(nextMode);
+      }
+    };
+    window.addEventListener('keydown', handleGlobalKey);
+    return () => window.removeEventListener('keydown', handleGlobalKey);
+  }, []);
+
   const [userRole, setUserRole] = useState<string>('USER');
   const [isCentralNotificationOpen, setIsCentralNotificationOpen] = useState(false);
   const [prefillPersonnelIdForUsers, setPrefillPersonnelIdForUsers] = useState<string | undefined>(undefined);
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
-  const [areModulesReady, setAreModulesReady] = useState(() => isAppFullyHydrated());
-  const [modulesLoadPercent, setModulesLoadPercent] = useState(() => (isAppFullyHydrated() ? 100 : 0));
-  const [hydrationStageText, setHydrationStageText] = useState('در حال بارگذاری کامل تمامی بخش‌ها و داده‌های سامانه');
+  const [areModulesReady, setAreModulesReady] = useState(() => isAppCoreReady('dashboard'));
+  const [modulesLoadPercent, setModulesLoadPercent] = useState(() => (isAppCoreReady('dashboard') ? 100 : 0));
+  const [hydrationStageText, setHydrationStageText] = useState('در حال آماده‌سازی سریع میز کار سامانه');
   const mainScrollRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -203,7 +247,10 @@ export default function App() {
     let targetMainTab = resolved.tab || 'technical-office';
     let targetSubTab = resolved.subTab || 'minutes';
 
-    if (mod === 'COMMUNICATIONS_MEETINGS' || mod === 'MEETINGS') {
+    if (mod === 'PROJECTS' || mod === 'CONTRACTS') {
+      targetMainTab = 'projects';
+      targetSubTab = (notification as any).targetModuleTab || resolved.subTab || 'registry';
+    } else if (mod === 'COMMUNICATIONS_MEETINGS' || mod === 'MEETINGS') {
       targetMainTab = 'communications-meetings';
       targetSubTab = 'meetings';
     } else if (mod === 'COMMUNICATIONS_CHATS' || mod === 'CHATS') {
@@ -235,6 +282,7 @@ export default function App() {
     const newUrl = `${window.location.pathname}?tab=${targetSubTab}&recordId=${notification.recordId}&projectId=${notification.projectId || ''}`;
     window.history.pushState({}, '', newUrl);
 
+    preloadAppModuleByTab(targetMainTab);
     setActiveTab(targetMainTab);
 
     setTimeout(() => {
@@ -281,6 +329,7 @@ export default function App() {
       ]);
     } finally {
       DatabaseBackupService.setAuthToken(null);
+      resetAppHydrationState();
       GlobalCacheService.clearAll();
       sessionStorage.clear();
       localStorage.removeItem('hamyar_session');
@@ -295,6 +344,9 @@ export default function App() {
       setModulesLoadPercent(0);
       setUserRole('USER');
       setActiveTab('dashboard');
+      if (!skipSync) {
+        appToast.info('خروج از حساب کاربری انجام شد', 'کلیه تغییرات شما با موفقیت ذخیره گردید.');
+      }
     }
   };
 
@@ -317,6 +369,7 @@ export default function App() {
         : (e?.detail?.reason || 'نشست کاربری شما پایان یافت.');
       localStorage.setItem('login_error', msg);
       DatabaseBackupService.setAuthToken(null);
+      resetAppHydrationState();
       GlobalCacheService.clearAll();
       sessionStorage.clear();
       localStorage.removeItem('hamyar_session');
@@ -415,10 +468,9 @@ export default function App() {
     // REQUIREMENT 3: If user closes the browser or enters URL afresh,
     // sessionStorage is empty, so do not auto-login and strictly display login page!
     const session = sessionStorage.getItem('hamyar_session');
-    const authToken = DatabaseBackupService.getAuthToken();
     const mustChangePass = sessionStorage.getItem('hamyar_must_change_password') === 'true';
 
-    if (session !== 'true' || !authToken || mustChangePass) {
+    if (session !== 'true' || mustChangePass) {
       DatabaseBackupService.setAuthToken(null);
       sessionStorage.removeItem('hamyar_session');
       sessionStorage.removeItem('hamyar_session_token');
@@ -462,11 +514,11 @@ export default function App() {
     setIsAuthenticated(true);
     setUserRole(role);
 
-    if (!isAppFullyHydrated()) {
+    if (!isAppCoreReady(activeTab)) {
       hydrateAppBeforeWorkspace((percent, label) => {
         setModulesLoadPercent(percent);
         if (label) setHydrationStageText(label);
-      }).then(() => {
+      }, activeTab).then(() => {
         setAreModulesReady(true);
       });
     } else {
@@ -488,9 +540,10 @@ export default function App() {
             if (role === 'SYSTEM_ADMIN' || role === 'ORG_ADMIN') {
               SystemAdminService.seedData();
             }
-            // Refresh warmed global cache silently after server pull completes
+            // Refresh core cache immediately and warm remaining caches gently in the background
             GlobalCacheService.markHydrated(false);
-            await warmUpGlobalCache();
+            await warmUpCoreCache();
+            startBackgroundCacheWarmup(700);
             return DatabaseBackupService.pollRealtime();
           })
           .catch(() => {});
@@ -513,14 +566,14 @@ export default function App() {
   const handleLogin = () => {
     const role = sessionStorage.getItem('user_role') || localStorage.getItem('user_role') || 'USER';
     setUserRole(role);
-    if (isAppFullyHydrated()) {
+    if (isAppCoreReady('dashboard')) {
       setAreModulesReady(true);
       setModulesLoadPercent(100);
     } else {
       hydrateAppBeforeWorkspace((percent, label) => {
         setModulesLoadPercent(percent);
         if (label) setHydrationStageText(label);
-      }).then(() => {
+      }, 'dashboard').then(() => {
         setAreModulesReady(true);
       });
     }
@@ -556,6 +609,27 @@ export default function App() {
     return canViewModule(moduleId) ? element : <ModuleAccessDenied onBack={() => setActiveTab('dashboard')} />;
   };
 
+  const navigateToContractsTab = (subTab: 'registry' | 'governance' = 'registry') => {
+    const newUrl = `${window.location.pathname}?tab=${subTab}`;
+    window.history.pushState({}, '', newUrl);
+    preloadAppModuleByTab('projects');
+    setActiveTab('projects');
+    setTimeout(() => {
+      window.dispatchEvent(
+        new CustomEvent('hamyar_open_document', { detail: { module: 'PROJECTS', tab: 'projects', subTab } })
+      );
+    }, 80);
+  };
+
+  const guardOperationalModule = (moduleId: string, moduleLabel: string, element: React.ReactNode) => {
+    return guardModule(
+      moduleId,
+      <ContractOperationalGuard moduleLabel={moduleLabel} onNavigateToContracts={navigateToContractsTab}>
+        {element}
+      </ContractOperationalGuard>
+    );
+  };
+
   const renderContent = () => {
     const {
       Dashboard,
@@ -571,6 +645,7 @@ export default function App() {
       Planning,
       Hse,
       DccArchive,
+      FinanceAccounting,
       Organizations,
       ProjectAssignments,
       OrgAdmins,
@@ -583,27 +658,42 @@ export default function App() {
       case 'dashboard': return <Dashboard onNavigate={(tab: string) => setActiveTab(tab)} />;
       case 'projects':
       case 'project-definition': return guardModule(ModuleId.PROJECT_DEFINITION, <Projects />);
-      case 'cbs-management': return guardModule(ModuleId.PROJECT_DEFINITION, <div className="theme-adaptive-module w-full min-h-full"><CbsManagement /></div>);
-      case 'cbs-contracts': return guardModule(ModuleId.PROJECT_DEFINITION, <div className="theme-adaptive-module w-full min-h-full"><CbsContracts /></div>);
-      case 'technical-office': return guardModule(ModuleId.TECHNICAL_OFFICE, <div className="theme-adaptive-module w-full min-h-full"><TechnicalOffice /></div>);
-      case 'cbs-statements': return guardModule(ModuleId.CBS_STATEMENTS, <div className="theme-adaptive-module w-full min-h-full"><CbsStatements /></div>);
-      case 'materials': return guardModule(ModuleId.TECHNICAL_OFFICE, <div className="theme-adaptive-module w-full min-h-full"><Materials /></div>);
+      case 'cbs-management': return guardOperationalModule(ModuleId.PROJECT_DEFINITION, 'ساختار شکست هزینه (CBS)', <div className="theme-adaptive-module w-full min-h-full"><CbsManagement /></div>);
+      case 'cbs-contracts': return guardOperationalModule(ModuleId.PROJECT_DEFINITION, 'قراردادهای CBS', <div className="theme-adaptive-module w-full min-h-full"><CbsContracts /></div>);
+      case 'technical-office': return guardOperationalModule(ModuleId.TECHNICAL_OFFICE, 'دفتر فنی و متره', <div className="theme-adaptive-module w-full min-h-full"><TechnicalOffice /></div>);
+      case 'cbs-statements': return guardOperationalModule(ModuleId.CBS_STATEMENTS, 'صورت‌وضعیت‌های CBS', <div className="theme-adaptive-module w-full min-h-full"><CbsStatements /></div>);
+      case 'materials': return guardOperationalModule(ModuleId.TECHNICAL_OFFICE, 'مدیریت مصالح کارگاهی', <div className="theme-adaptive-module w-full min-h-full"><Materials /></div>);
       case 'communications':
       case 'communications-secretariat':
       case 'communications-letters':
       case 'communications-meetings':
       case 'communications-chats':
-        return guardModule(
+        return guardOperationalModule(
           ModuleId.COMMUNICATIONS,
+          'مکاتبات و دبیرخانه پروژه',
           <div className="theme-adaptive-module w-full min-h-full">
             <Communications activeSubTab={activeTab} onSubTabChange={setActiveTab} />
           </div>
         );
-      case 'execution': return guardModule(ModuleId.EXECUTION, <div className="theme-adaptive-module w-full min-h-full"><Execution /></div>);
-      case 'quality-control': return guardModule(ModuleId.QUALITY_CONTROL, <div className="theme-adaptive-module w-full min-h-full"><QualityControl /></div>);
-      case 'planning': return guardModule(ModuleId.PLANNING, <div className="theme-adaptive-module w-full min-h-full"><Planning /></div>);
-      case 'hse': return guardModule(ModuleId.HSE, <div className="theme-adaptive-module w-full min-h-full"><Hse /></div>);
-      case 'dcc-archive': return guardModule(ModuleId.DCC_ARCHIVE, <div className="theme-adaptive-module w-full min-h-full"><DccArchive /></div>);
+      case 'execution': return guardOperationalModule(ModuleId.EXECUTION, 'امور اجرایی و گزارش روزانه', <div className="theme-adaptive-module w-full min-h-full"><Execution /></div>);
+      case 'quality-control': return guardOperationalModule(ModuleId.QUALITY_CONTROL, 'کنترل کیفیت (QC)', <div className="theme-adaptive-module w-full min-h-full"><QualityControl /></div>);
+      case 'planning': return guardOperationalModule(ModuleId.PLANNING, 'برنامه‌ریزی و کنترل پروژه', <div className="theme-adaptive-module w-full min-h-full"><Planning /></div>);
+      case 'hse': return guardOperationalModule(ModuleId.HSE, 'ایمنی، بهداشت و محیط‌زیست (HSE)', <div className="theme-adaptive-module w-full min-h-full"><Hse /></div>);
+      case 'dcc-archive': return guardOperationalModule(ModuleId.DCC_ARCHIVE, 'کنترل مدارک مهندسی (DCC)', <div className="theme-adaptive-module w-full min-h-full"><DccArchive /></div>);
+      case 'finance-accounting':
+      case 'finance-treasury':
+      case 'finance-bonds':
+      case 'finance-tax':
+      case 'finance-ledger':
+      case 'finance-costing':
+      case 'finance-reports':
+        return guardOperationalModule(
+          ModuleId.FINANCE_ACCOUNTING,
+          'امور مالی و حسابداری',
+          <div className="theme-adaptive-module w-full min-h-full">
+            <FinanceAccounting activeSubTab={activeTab} onSubTabChange={setActiveTab} />
+          </div>
+        );
       case 'hr':
       case 'hr-personnel':
       case 'org-users':
@@ -628,170 +718,210 @@ export default function App() {
   };
 
   if (!isAuthenticated) {
-    return <Login onLogin={handleLogin} />;
+    return (
+      <MotionConfig reducedMotion="user" transition={SPRING_UNIFIED}>
+        <Login onLogin={handleLogin} />
+        <AppToaster />
+      </MotionConfig>
+    );
   }
 
   if (!areModulesReady) {
     return (
-      <div
-        className="h-screen w-screen flex flex-col items-center justify-center bg-[#f5f5f7] dark:bg-[#0e0e11] text-stone-900 dark:text-slate-100 font-['Vazirmatn'] p-6 select-none"
-        dir="rtl"
-      >
-        <div className="w-full max-w-sm bg-white dark:bg-[#1c1c1e] rounded-3xl border border-stone-200/80 dark:border-white/10 shadow-xl p-8 flex flex-col items-center text-center gap-4">
-          <div className="w-14 h-14 rounded-2xl bg-[#007aff]/10 border border-[#007aff]/20 flex items-center justify-center text-[#007aff]">
-            <Loader2 size={30} className="animate-spin transform-gpu" />
-          </div>
-          <div className="space-y-1">
-            <h2 className="text-base font-black text-stone-900 dark:text-white">
-              لطفاً منتظر بمانید...
-            </h2>
-            <p className="text-xs font-medium text-stone-500 dark:text-slate-400">
-              {hydrationStageText}
-            </p>
-          </div>
-          <div className="w-full space-y-1.5 pt-1">
-            <div className="w-full h-2 bg-stone-100 dark:bg-white/10 rounded-full overflow-hidden">
-              <div
-                className="h-full bg-gradient-to-l from-[#0a84ff] to-[#007aff] rounded-full transition-all duration-200 ease-out"
-                style={{ width: `${Math.max(10, modulesLoadPercent)}%` }}
-              />
+      <MotionConfig reducedMotion="user" transition={SPRING_UNIFIED}>
+        <div
+          className="relative h-screen w-screen flex flex-col items-center justify-center bg-sidebar text-foreground font-sans p-4 md:p-6 select-none overflow-hidden"
+          dir="rtl"
+        >
+          <motion.div
+            initial={{ opacity: 0, scale: 0.98, y: 6 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            transition={SPRING_UNIFIED}
+            className="relative z-10 w-full max-w-sm bg-card rounded-xl border border-border p-6 md:p-8 flex flex-col items-center text-center gap-4"
+          >
+            <div className="w-11 h-11 rounded-xl bg-muted border border-border flex items-center justify-center text-foreground">
+              <Loader2 size={20} strokeWidth={1.75} className="animate-spin transform-gpu" />
             </div>
-            <div className="text-[11px] font-mono font-bold text-[#007aff]">
-              {modulesLoadPercent.toLocaleString('fa-IR')}٪
+            <div className="space-y-1">
+              <h2 className="text-sm font-semibold text-foreground tracking-tight">
+                در حال آماده‌سازی محیط کار...
+              </h2>
+              <p className="text-xs text-muted-foreground">
+                {hydrationStageText}
+              </p>
             </div>
-          </div>
+            <div className="w-full space-y-1.5 pt-1">
+              <div className="w-full h-1.5 bg-muted rounded-full overflow-hidden">
+                <motion.div
+                  className="h-full bg-primary rounded-full"
+                  initial={{ width: '10%' }}
+                  animate={{ width: `${Math.max(10, modulesLoadPercent)}%` }}
+                  transition={{ duration: 0.22, ease: 'easeOut' }}
+                />
+              </div>
+              <div className="text-[11px] font-mono font-medium text-muted-foreground tabular-nums">
+                {modulesLoadPercent.toLocaleString('fa-IR')}٪
+              </div>
+            </div>
+          </motion.div>
         </div>
-      </div>
+        <AppToaster />
+      </MotionConfig>
     );
   }
 
   return (
-    <Router>
-      <div className="flex h-screen bg-[#f2f2f7] dark:bg-[#0e0e11] text-stone-900 dark:text-slate-100 font-['Vazirmatn'] overflow-hidden selection:bg-amber-400/30 selection:text-stone-900 transition-colors duration-300" dir="rtl">
-        <Sidebar 
-          activeTab={activeTab} 
-          onTabChange={(id) => { 
-            setActiveTab(id); 
-            if (window.innerWidth < 1024) {
-              setIsSidebarOpen(false); 
-            }
-          }} 
-          isOpen={isSidebarOpen} 
-          onClose={() => setIsSidebarOpen(false)}
-          onLogout={requestLogout}
-          userRole={userRole}
-        />
-        <div className="flex-1 flex flex-col min-w-0 h-full relative">
-          <Header 
-            activeTab={activeTab} 
-            onMenuClick={() => setIsSidebarOpen(prev => !prev)} 
-            onTabChange={setActiveTab} 
-            onOpenNotificationCenter={() => setIsCentralNotificationOpen(prev => !prev)}
-          />
-          <main ref={mainScrollRef} className="flex-1 overflow-y-auto pb-24 relative bg-[#f5f5f7]/80 dark:bg-[#121215]/90">
-            <div className="p-4 md:p-7 min-h-full">
-              <div className="max-w-[1700px] mx-auto min-h-full">
-                <ErrorBoundary>
-                  <Suspense fallback={<ModuleLoadingFallback />}>
-                    {renderContent()}
-                  </Suspense>
-                </ErrorBoundary>
-              </div>
-            </div>
-          </main>
-          <MacOSDock
-            activeTab={activeTab}
-            onTabChange={(tabId) => setActiveTab(tabId)}
-            onOpenSpotlight={() => window.dispatchEvent(new Event('open-macos-spotlight'))}
-          />
-        </div>
-      </div>
-
-      <CentralNotificationPopup 
-        isOpen={isCentralNotificationOpen}
-        onClose={() => setIsCentralNotificationOpen(false)}
-        onNavigateToTab={(tab) => {
-          setActiveTab(tab);
-        }}
-        onNavigateToDocument={handleNavigateToDocument}
-      />
-
-      {/* Logout Confirmation Modal */}
-      {showLogoutConfirm && (
+    <MotionConfig reducedMotion="user" transition={SPRING_UNIFIED}>
+      <Router>
         <div
-          role="dialog"
-          aria-modal="true"
-          data-modal="true"
-          className="fixed inset-0 z-[120] flex items-center justify-center p-4"
+          className="relative flex h-screen supports-[height:100dvh]:h-[100dvh] bg-sidebar text-foreground font-sans overflow-hidden selection:bg-primary selection:text-primary-foreground transition-colors duration-200"
           dir="rtl"
         >
-          <div
-            className="absolute inset-0 bg-black/50 backdrop-blur-sm"
-            onClick={() => {
-              if (!isLoggingOut) setShowLogoutConfirm(false);
+          <Sidebar
+            activeTab={activeTab}
+            onTabChange={(id) => {
+              setActiveTab(id);
+              if (window.innerWidth < 1024) {
+                setIsSidebarOpen(false);
+              }
             }}
+            isOpen={isSidebarOpen}
+            onClose={() => setIsSidebarOpen(false)}
+            onToggle={() => setIsSidebarOpen((prev) => !prev)}
+            onLogout={requestLogout}
+            userRole={userRole}
           />
-          <div className="relative w-full max-w-sm bg-white dark:bg-[#1c1c1e] rounded-[22px] shadow-2xl border border-stone-200/80 dark:border-white/15 p-6 animate-scaleIn">
-            <div className="flex items-start justify-between gap-3 mb-4">
-              <div className="flex items-center gap-3">
-                <div className="w-11 h-11 rounded-2xl bg-rose-500/12 text-rose-600 dark:text-rose-400 flex items-center justify-center border border-rose-500/20 shrink-0">
-                  <LogOut size={20} />
-                </div>
-                <div>
-                  <h3 className="text-base font-bold text-stone-900 dark:text-white">
-                    خروج از حساب کاربری
-                  </h3>
-                  <p className="text-[11px] text-stone-500 dark:text-slate-400 mt-0.5">
-                    تأیید پایان نشست کاربری فعلی
-                  </p>
+          <div className="relative flex-1 flex flex-col min-w-0 h-full lg:h-[calc(100%-1rem)] lg:my-2 lg:ml-2 lg:rounded-xl lg:border lg:border-border bg-background overflow-hidden">
+            <Header
+              activeTab={activeTab}
+              isSidebarOpen={isSidebarOpen}
+              onMenuClick={() => setIsSidebarOpen((prev) => !prev)}
+              onTabChange={setActiveTab}
+              onOpenNotificationCenter={() => setIsCentralNotificationOpen((prev) => !prev)}
+              onLogout={requestLogout}
+            />
+            <main
+              ref={mainScrollRef}
+              className="flex-1 overflow-y-auto overflow-x-hidden pb-16 md:pb-24 relative bg-background"
+            >
+              <div className="p-4 md:p-5 min-h-full">
+                <div className="max-w-[1680px] mx-auto min-h-full">
+                  <ErrorBoundary>
+                    <Suspense fallback={<ModuleLoadingFallback />}>
+                      <AnimatePresence mode="wait" initial={false}>
+                        <motion.div
+                          key={activeTab}
+                          variants={TAB_CONTENT_VARIANTS}
+                          initial="hidden"
+                          animate="visible"
+                          exit="exit"
+                          className="min-h-full"
+                        >
+                          {renderContent()}
+                        </motion.div>
+                      </AnimatePresence>
+                    </Suspense>
+                  </ErrorBoundary>
                 </div>
               </div>
-              {!isLoggingOut && (
-                <button
-                  type="button"
-                  onClick={() => setShowLogoutConfirm(false)}
-                  className="p-1.5 rounded-lg text-stone-400 hover:bg-stone-100 dark:hover:bg-white/10 transition-colors cursor-pointer"
-                >
-                  <X size={16} />
-                </button>
-              )}
-            </div>
-
-            <p className="text-xs sm:text-sm text-stone-600 dark:text-slate-300 leading-relaxed mb-5">
-              آیا مطمئن هستید که می‌خواهید از حساب کاربری خود خارج شوید؟ کلیه تغییرات ثبت‌شده پیش از خروج به صورت خودکار ذخیره می‌شوند.
-            </p>
-
-            <div className="flex items-center gap-2.5">
-              <button
-                type="button"
-                disabled={isLoggingOut}
-                onClick={() => setShowLogoutConfirm(false)}
-                className="flex-1 py-2.5 px-4 rounded-xl text-xs font-bold bg-stone-100 hover:bg-stone-200 dark:bg-white/10 dark:hover:bg-white/15 text-stone-700 dark:text-slate-200 transition-colors disabled:opacity-50 cursor-pointer"
-              >
-                انصراف
-              </button>
-              <button
-                type="button"
-                disabled={isLoggingOut}
-                onClick={() => handleLogout(false)}
-                className="flex-1 py-2.5 px-4 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white shadow-md shadow-rose-500/20 flex items-center justify-center gap-2 transition-colors disabled:opacity-80 cursor-pointer"
-              >
-                {isLoggingOut ? (
-                  <>
-                    <Loader2 size={15} className="animate-spin transform-gpu shrink-0" />
-                    <span>در حال خروج...</span>
-                  </>
-                ) : (
-                  <>
-                    <LogOut size={15} />
-                    <span>بله، خروج</span>
-                  </>
-                )}
-              </button>
-            </div>
+            </main>
+            <MacOSDock
+              activeTab={activeTab}
+              onTabChange={(tabId) => setActiveTab(tabId)}
+              onOpenSpotlight={() => window.dispatchEvent(new Event('open-macos-spotlight'))}
+            />
           </div>
         </div>
-      )}
-    </Router>
+
+        <CentralNotificationPopup
+          isOpen={isCentralNotificationOpen}
+          onClose={() => setIsCentralNotificationOpen(false)}
+          onNavigateToTab={(tab) => {
+            setActiveTab(tab);
+          }}
+          onNavigateToDocument={handleNavigateToDocument}
+        />
+
+        {/* Logout Confirmation Modal */}
+        <AnimatePresence>
+          {showLogoutConfirm && (
+            <motion.div
+              role="dialog"
+              aria-modal="true"
+              data-modal="true"
+              variants={MODAL_OVERLAY_VARIANTS}
+              initial="hidden"
+              animate="visible"
+              exit="exit"
+              onClick={() => {
+                if (!isLoggingOut) setShowLogoutConfirm(false);
+              }}
+              className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/50 backdrop-blur-[2px]"
+              dir="rtl"
+            >
+              <motion.div
+                variants={MODAL_CONTENT_VARIANTS}
+                initial="hidden"
+                animate="visible"
+                exit="exit"
+                onClick={(e) => e.stopPropagation()}
+                className="relative w-full max-w-sm bg-card text-card-foreground rounded-xl shadow-lg border border-border p-5 md:p-6"
+              >
+                <div className="flex items-start justify-between gap-3 mb-4">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-lg bg-destructive/10 text-destructive flex items-center justify-center border border-destructive/20 shrink-0">
+                      <LogOut size={17} strokeWidth={1.75} />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-semibold text-foreground tracking-tight">
+                        خروج از حساب کاربری
+                      </h3>
+                      <p className="text-[11px] text-muted-foreground mt-0.5">
+                        تأیید پایان نشست کاربری فعلی
+                      </p>
+                    </div>
+                  </div>
+                  {!isLoggingOut && (
+                    <button
+                      type="button"
+                      onClick={() => setShowLogoutConfirm(false)}
+                      className="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors cursor-pointer"
+                    >
+                      <X size={15} strokeWidth={1.75} />
+                    </button>
+                  )}
+                </div>
+
+                <p className="text-xs sm:text-[13px] text-muted-foreground leading-relaxed mb-5">
+                  آیا مطمئن هستید که می‌خواهید از حساب کاربری خود خارج شوید؟ کلیه تغییرات ثبت‌شده پیش از خروج به صورت خودکار ذخیره می‌شوند.
+                </p>
+
+                <div className="flex items-center gap-2.5">
+                  <Button
+                    variant="outline"
+                    disabled={isLoggingOut}
+                    onClick={() => setShowLogoutConfirm(false)}
+                    className="flex-1"
+                  >
+                    انصراف
+                  </Button>
+                  <Button
+                    variant="destructive"
+                    isLoading={isLoggingOut}
+                    loadingText="در حال خروج..."
+                    leftIcon={<LogOut size={14} strokeWidth={1.75} />}
+                    onClick={() => handleLogout(false)}
+                    className="flex-1"
+                  >
+                    بله، خروج
+                  </Button>
+                </div>
+              </motion.div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+        <AppToaster />
+      </Router>
+    </MotionConfig>
   );
 }

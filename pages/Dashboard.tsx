@@ -12,13 +12,32 @@ import {
 } from 'lucide-react';
 import { 
   AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, 
-  CartesianGrid, BarChart, Bar, Legend, RadarChart, PolarGrid, 
-  PolarAngleAxis, PolarRadiusAxis, Radar, PieChart, Pie, Cell 
+  CartesianGrid, BarChart, Bar, LineChart, Line, LabelList, PieChart, Pie, Cell 
 } from 'recharts';
+import { AnimatePresence, motion } from 'framer-motion';
+import {
+  Button,
+  Badge,
+  Delta,
+  Card,
+  CardHeader,
+  CardTitle,
+  CardDescription,
+  CardContent,
+  CardFooter,
+  MODAL_OVERLAY_VARIANTS,
+  MODAL_CONTENT_VARIANTS,
+  TAB_CONTENT_VARIANTS,
+  appToast,
+} from '../components/ui';
 import { MOCK_PROJECTS } from '../constants';
 import { Project, Statement, ProjectMinute, MetreRow, EstimateItem, WorkPermit, DailyReport, PlanningActivity, PlanningProgressReport } from '../types';
 import { SystemAdminService } from '../services/systemAdminService';
 import { EvmEngineService } from '../services/evmEngineService';
+import {
+  computeProjectApprovedStatementSpend,
+  isDocumentArchived,
+} from '../services/financialCalculationEngine';
 import { HseService } from '../services/hseService';
 import { DccService } from '../services/dccService';
 import {
@@ -50,9 +69,8 @@ export default function Dashboard({ onNavigate }: DashboardProps) {
   const [copySuccess, setCopySuccess] = useState(false);
   const [selectedMilestone, setSelectedMilestone] = useState<string | null>(null);
   const [activeDrilldown, setActiveDrilldown] = useState<DrilldownType>(null);
-  const [chartViewMode, setChartViewMode] = useState<'SCURVE' | 'HEALTH_RADAR' | 'MANPOWER_BAR'>('SCURVE');
-  const [searchFilter, setSearchFilter] = useState('');
-  const [activeQuickTab, setActiveQuickTab] = useState<'ALL' | 'TECHNICAL' | 'QUALITY' | 'HSE' | 'EXECUTION' | 'COMMUNICATIONS'>('ALL');
+  const [sCurveSeriesFilter, setSCurveSeriesFilter] = useState<'ALL' | 'PROGRESS' | 'FINANCIAL'>('ALL');
+  const [tableTab, setTableTab] = useState<'MILESTONES' | 'STATEMENTS'>('MILESTONES');
 
   // Load state from localStorage with safe fallback
   const loadData = <T,>(key: string, defaultValue: T): T => {
@@ -379,17 +397,17 @@ export default function Dashboard({ onNavigate }: DashboardProps) {
   // Project Organization Logos
   const dashLogos = useMemo(() => SystemAdminService.getProjectOrgLogos(currentProject), [currentProject]);
 
-  // Helper for standard project calculated spent
+  // Helper for standard project calculated spent (unified with Technical Office Statements & payment holds)
   const getStandardCalculatedSpent = () => {
-    const projectMetres = metres.filter(m => String(m.projectId) === String(selectedProjectId));
-    let totalRaw = 0;
-    projectMetres.forEach((m) => {
-      const up = (m.itemType === "STARRED" || m.itemType === "INVOICE") && m.unitPrice ? m.unitPrice : getUnitPrice(m.itemCode || "");
-      const lineRaw = (m.partialTotal || 0) * up;
-      const coeff = getMultipliers(m.itemCode || "", m.itemType, m.independentCoefficient);
-      totalRaw += lineRaw * coeff;
-    });
-    return totalRaw;
+    return computeProjectApprovedStatementSpend({
+      project: currentProject,
+      projectId: String(selectedProjectId || ""),
+      statements,
+      minutes,
+      metres,
+      estimates,
+      variations,
+    }).payableTotal;
   };
 
   // Financial & Progress Calculations
@@ -400,7 +418,9 @@ export default function Dashboard({ onNavigate }: DashboardProps) {
 
   if (isCBS) {
     const projectNodes = cbsNodes.filter((n: any) => String(n.projectId) === String(selectedProjectId));
-    const projectStatements = cbsStatements.filter((s: any) => String(s.projectId) === String(selectedProjectId));
+    const projectStatements = cbsStatements.filter(
+      (s: any) => String(s.projectId) === String(selectedProjectId) && !isDocumentArchived(s),
+    );
     const countableStmts = projectStatements.filter((s: any) => {
       const st = String(s.status || "").toUpperCase();
       return st !== "DRAFT" && st !== "REJECTED";
@@ -663,8 +683,8 @@ export default function Dashboard({ onNavigate }: DashboardProps) {
 
     // Fallback: Statement-based S-Curve
     const projectStatements = isCBS 
-      ? cbsStatements.filter(s => String(s.projectId) === String(selectedProjectId))
-      : statements.filter(s => String(s.projectId) === String(selectedProjectId));
+      ? cbsStatements.filter(s => String(s.projectId) === String(selectedProjectId) && !isDocumentArchived(s))
+      : statements.filter(s => String(s.projectId) === String(selectedProjectId) && !isDocumentArchived(s));
 
     if (projectStatements.length >= 2) {
       const sortedStmts = [...projectStatements].sort((a, b) => {
@@ -728,10 +748,10 @@ export default function Dashboard({ onNavigate }: DashboardProps) {
 
   const buildExecutiveReportParts = () => {
     const approvedStatementsCount = isCBS
-      ? cbsStatements.filter((s) => String(s.projectId) === String(selectedProjectId)).length
-      : statements.filter((s) => String(s.projectId) === String(selectedProjectId)).length;
+      ? cbsStatements.filter((s) => String(s.projectId) === String(selectedProjectId) && !isDocumentArchived(s)).length
+      : statements.filter((s) => String(s.projectId) === String(selectedProjectId) && !isDocumentArchived(s)).length;
     const activeMinutesCount = minutes.filter(
-      (m) => String(m.projectId) === String(selectedProjectId),
+      (m) => String(m.projectId) === String(selectedProjectId) && !isDocumentArchived(m),
     ).length;
 
     const kpiSectionHtml = `
@@ -886,1096 +906,1091 @@ export default function Dashboard({ onNavigate }: DashboardProps) {
 
     navigator.clipboard.writeText(summaryText).then(() => {
       setCopySuccess(true);
+      appToast.success('خلاصه متنی گزارش مدیریتی در کلیپ‌بورد کپی شد.');
       setTimeout(() => setCopySuccess(false), 2500);
-    }).catch(() => {});
+    }).catch(() => {
+      appToast.error('امکان کپی خودکار در این مرورگر وجود ندارد.');
+    });
   };
 
   const budgetUtilizationPercent = calculatedBudget > 0 ? Math.min(100, Math.round((calculatedSpent / calculatedBudget) * 100)) : 0;
+  const progressGap = Number((calculatedProgress - plannedProgress).toFixed(1));
+
+  // Live DCC Archive summary (recomputed when dccRefreshTick updates)
+  const dccSummary = useMemo(() => {
+    void dccRefreshTick;
+    const visDocs = DccService.getVisibleDocuments(selectedProjectId, currentUser);
+    const visTrns = DccService.getVisibleTransmittals(selectedProjectId, currentUser, visDocs);
+    return DccService.getKpis(visDocs, selectedProjectId, visTrns);
+  }, [selectedProjectId, currentUser, dccRefreshTick]);
+
+  // Financial composition donut data (Monochrome Efferd palette)
+  const financialDonutData = useMemo(() => {
+    if (calculatedBudget <= 0) {
+      return [
+        { name: 'اعتبار تعریف‌نشده', value: 100, amount: 0, fill: 'var(--chart-5)' },
+      ];
+    }
+    const spentPct = Math.min(100, Math.max(0, Math.round((calculatedSpent / calculatedBudget) * 100)));
+    const plannedGapAmount = Math.max(0, plannedValue - calculatedSpent);
+    const plannedGapPct = Math.min(100 - spentPct, Math.max(0, Math.round((plannedGapAmount / calculatedBudget) * 100)));
+    const remainingPct = Math.max(0, 100 - spentPct - plannedGapPct);
+    const remainingAmount = Math.max(0, calculatedBudget - Math.max(calculatedSpent, plannedValue));
+
+    return [
+      { name: 'کارکرد مصوب', value: spentPct, amount: calculatedSpent, fill: 'var(--chart-1)' },
+      { name: 'فاصله تا برنامه', value: plannedGapPct, amount: plannedGapAmount, fill: 'var(--chart-3)' },
+      { name: 'مانده اعتبار پیمان', value: remainingPct, amount: remainingAmount, fill: 'var(--chart-5)' },
+    ].filter((item) => item.value > 0);
+  }, [calculatedBudget, calculatedSpent, plannedValue]);
+
+  const avgHealthScore = useMemo(() => {
+    if (healthRadarData.length === 0) return 0;
+    const sum = healthRadarData.reduce((acc, item) => acc + (Number(item.value) || 0), 0);
+    return Math.round(sum / healthRadarData.length);
+  }, [healthRadarData]);
+
+  const projectStatementsList = useMemo(() => {
+    const list = isCBS
+      ? cbsStatements.filter((s) => String(s.projectId) === String(selectedProjectId) && !isDocumentArchived(s))
+      : statements.filter((s) => String(s.projectId) === String(selectedProjectId) && !isDocumentArchived(s));
+    return [...list].slice(-6).reverse();
+  }, [isCBS, cbsStatements, statements, selectedProjectId]);
+
+  const operationalDisciplines: Array<{
+    id: Exclude<DrilldownType, null>;
+    moduleTab: string;
+    title: string;
+    subtitle: string;
+    metric: string;
+    statusTone: 'positive' | 'neutral' | 'negative';
+    icon: React.ReactNode;
+  }> = [
+    {
+      id: 'EXECUTION',
+      moduleTab: 'daily-reports',
+      title: 'عملیات اجرایی کارگاه',
+      subtitle: `${projectReports.length.toLocaleString('fa-IR')} گزارش روزانه`,
+      metric: `${laborCount.toLocaleString('fa-IR')} نفر`,
+      statusTone: unresolvedProblemsCount === 0 ? 'positive' : 'negative',
+      icon: <HardHat size={15} strokeWidth={1.5} />,
+    },
+    {
+      id: 'FINANCIAL',
+      moduleTab: isCBS ? 'cbs-statements' : 'statements',
+      title: 'دفتر فنی و مالی',
+      subtitle: `${projectStatementsList.length.toLocaleString('fa-IR')} صورت‌وضعیت ثبت‌شده`,
+      metric: `${budgetUtilizationPercent.toLocaleString('fa-IR')}٪`,
+      statusTone: cpi >= 1 ? 'positive' : cpi > 0 ? 'negative' : 'neutral',
+      icon: <Wallet size={15} strokeWidth={1.5} />,
+    },
+    {
+      id: 'QC',
+      moduleTab: 'qc',
+      title: 'کنترل کیفیت (QC)',
+      subtitle: `${projectQcInspections.length.toLocaleString('fa-IR')} بازرسی · ${openNcrsCount.toLocaleString('fa-IR')} NCR باز`,
+      metric: `${qcApprovalRate.toLocaleString('fa-IR')}٪`,
+      statusTone: openNcrsCount === 0 ? 'positive' : 'negative',
+      icon: <ClipboardCheck size={15} strokeWidth={1.5} />,
+    },
+    {
+      id: 'HSE',
+      moduleTab: 'hse',
+      title: 'ایمنی و بهداشت (HSE)',
+      subtitle: `${allProjectPermits.length.toLocaleString('fa-IR')} مجوز PTW · ${projectIncidents.length.toLocaleString('fa-IR')} حادثه`,
+      metric: hasHseActivity ? `${safetyScore.toLocaleString('fa-IR')}/۱۰۰` : '—',
+      statusTone: projectIncidents.length === 0 ? 'positive' : 'negative',
+      icon: <Shield size={15} strokeWidth={1.5} />,
+    },
+    {
+      id: 'MATERIALS',
+      moduleTab: 'materials',
+      title: 'تدارکات و مصالح',
+      subtitle: `${projectMrs.length.toLocaleString('fa-IR')} تقاضای MRS · ${projectMiv.length.toLocaleString('fa-IR')} رسید MIV`,
+      metric: `${pendingMrsCount.toLocaleString('fa-IR')} باز`,
+      statusTone: pendingMrsCount === 0 ? 'positive' : 'neutral',
+      icon: <Layers size={15} strokeWidth={1.5} />,
+    },
+    {
+      id: 'COMMUNICATIONS',
+      moduleTab: 'communications',
+      title: 'مکاتبات و تاخیرات',
+      subtitle: `${projectLetters.length.toLocaleString('fa-IR')} مکاتبه · ${projectDelayClaims.length.toLocaleString('fa-IR')} ادعا`,
+      metric: `${pendingLettersCount.toLocaleString('fa-IR')} منتظر`,
+      statusTone: pendingLettersCount === 0 ? 'positive' : 'neutral',
+      icon: <MessageSquare size={15} strokeWidth={1.5} />,
+    },
+  ];
+
+  const chartTooltipStyle: React.CSSProperties = {
+    backgroundColor: 'hsl(var(--popover))',
+    border: '1px solid hsl(var(--border))',
+    borderRadius: '0.5rem',
+    color: 'hsl(var(--popover-foreground))',
+    fontSize: '12px',
+    direction: 'rtl',
+    textAlign: 'right',
+    boxShadow: '0 4px 12px rgba(0, 0, 0, 0.08)',
+  };
 
   return (
-    <div className="space-y-8 animate-fadeIn pb-16 text-right font-['Vazirmatn']" dir="rtl">
-      
-      {/* 1. Executive Command Center Header */}
-      <div className="bg-white dark:bg-slate-900 text-stone-900 dark:text-white p-6 md:p-8 rounded-[2rem] border border-stone-200/90 dark:border-slate-800 shadow-sm relative overflow-hidden">
-        {/* Subtle decorative background accent */}
-        <div className="absolute top-0 right-0 w-96 h-96 bg-amber-400/5 rounded-full blur-3xl pointer-events-none -translate-y-1/2 translate-x-1/2"></div>
-        <div className="absolute bottom-0 left-0 w-72 h-72 bg-emerald-400/5 rounded-full blur-2xl pointer-events-none translate-y-1/3 -translate-x-1/3"></div>
-
-        <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
-          
-          {/* Project Title & Selector */}
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center gap-2.5 text-xs text-amber-700 dark:text-amber-400 font-bold">
-              <span className="flex items-center gap-1 bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 px-3 py-1 rounded-xl border border-amber-200 dark:border-amber-800/60">
-                <Sparkles size={14} className="text-amber-600 dark:text-amber-400 animate-pulse" />
-                داشبورد جامع مدیریت و کنترل پروژه
-              </span>
-              <span className="text-stone-300 dark:text-slate-600">·</span>
-              <span className="text-stone-500 dark:text-slate-400">نسخه فرماندهی اجرایی (Executive Command)</span>
-            </div>
-
-            <div className="flex flex-col sm:flex-row sm:items-center gap-4">
-              <h1 className="text-2xl md:text-3xl font-black text-stone-900 dark:text-white tracking-tight">
-                {currentProject.title}
-              </h1>
-
-              {/* Project Switcher Select */}
-              <div className="flex items-center gap-2 bg-stone-50 dark:bg-slate-800 hover:bg-stone-100 dark:hover:bg-slate-700 border border-stone-200/90 dark:border-slate-700 rounded-2xl px-3 py-1.5 shadow-sm transition-colors">
-                <Building2 size={16} className="text-amber-600 dark:text-amber-400 flex-shrink-0" />
-                <select
-                  value={selectedProjectId}
-                  onChange={(e) => handleProjectChange(e.target.value)}
-                  className="bg-transparent text-xs font-black text-stone-800 dark:text-white outline-none cursor-pointer pr-1 pl-4"
-                >
-                  {accessibleProjects.length === 0 ? (
-                    <option value="" className="bg-white dark:bg-slate-800 text-stone-900 dark:text-white">پروژه‌ای یافت نشد</option>
-                  ) : (
-                    accessibleProjects.map((p) => (
-                      <option key={p.id} value={p.id} className="bg-white dark:bg-slate-800 text-stone-900 dark:text-white font-bold">
-                        {p.title} ({p.contractNumber || 'پروژه'})
-                      </option>
-                    ))
-                  )}
-                </select>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-4 text-xs text-stone-600 dark:text-slate-300 font-medium pt-1">
-              <span className="flex items-center gap-1.5 text-stone-700 dark:text-slate-300">
-                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-                پیمانکار: <strong className="text-stone-900 dark:text-white font-black">{currentProject.contractorName || 'تعیین نشده'}</strong>
-              </span>
-              <span className="text-stone-300 dark:text-slate-700">|</span>
-              <span>مشاور: <strong className="text-stone-900 dark:text-white font-black">{currentProject.consultantName || 'تعیین نشده'}</strong></span>
-              <span className="text-stone-300 dark:text-slate-700">|</span>
-              <span>کارفرما: <strong className="text-stone-900 dark:text-white font-black">{currentProject.employerName || 'تعیین نشده'}</strong></span>
-            </div>
+    <div className="space-y-4 pb-12 text-right font-['Vazirmatn']" dir="rtl">
+      {/* Top Executive Toolbar */}
+      <div className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4 lg:flex-row lg:items-center lg:justify-between">
+        <div className="min-w-0 space-y-1.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="truncate text-lg font-semibold tracking-tight text-foreground">
+              {currentProject.title}
+            </h1>
+            {currentProject.contractNumber && (
+              <Badge variant="outline" className="font-mono text-[11px]" dir="ltr">
+                {currentProject.contractNumber}
+              </Badge>
+            )}
+            <Badge variant="secondary" className="text-[11px]">
+              {contractTypeShortLabel}
+            </Badge>
           </div>
-
-          {/* Quick Action Commands & Print / Export */}
-          <div className="flex flex-wrap items-center gap-2.5 self-start lg:self-center">
-            <button
-              onClick={handleOpenReportModal}
-              disabled={reportGenerating}
-              className="flex items-center gap-2 px-5 py-2.5 bg-amber-500 hover:bg-amber-400 text-stone-950 font-black rounded-xl text-xs transition-all shadow-md shadow-amber-500/15 active:scale-95 cursor-pointer"
-            >
-              <Printer size={16} />
-              <span>چاپ گزارش مدیریتی</span>
-            </button>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+            <span>
+              کارفرما: <strong className="font-medium text-foreground">{currentProject.employerName || '---'}</strong>
+            </span>
+            <span className="text-border">|</span>
+            <span>
+              مشاور: <strong className="font-medium text-foreground">{currentProject.consultantName || '---'}</strong>
+            </span>
+            <span className="text-border">|</span>
+            <span>
+              پیمانکار: <strong className="font-medium text-foreground">{currentProject.contractorName || '---'}</strong>
+            </span>
+            <span className="text-border">|</span>
+            <span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
+              SPI:{' '}
+              <strong className={spi >= 1 ? 'text-emerald-600 dark:text-emerald-400' : spi > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-foreground'}>
+                {spi > 0 ? spi.toFixed(2) : '—'}
+              </strong>
+            </span>
+            <span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
+              CPI:{' '}
+              <strong className={cpi >= 1 ? 'text-emerald-600 dark:text-emerald-400' : cpi > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-foreground'}>
+                {cpi > 0 ? cpi.toFixed(2) : '—'}
+              </strong>
+            </span>
           </div>
         </div>
 
-        {/* Contract Key Metrics Ribbon */}
-        <div className="mt-6 pt-5 border-t border-stone-200/80 dark:border-slate-800 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 text-xs">
-          <div className="bg-stone-50/90 dark:bg-slate-800/90 p-3 rounded-xl border border-stone-200/80 dark:border-slate-700/80">
-            <span className="text-stone-500 dark:text-slate-400 block text-[11px] mb-0.5 font-bold">شماره پیمان</span>
-            <span className="font-mono font-black text-stone-900 dark:text-white text-sm">{currentProject.contractNumber || '---'}</span>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {/* Compact Project Switcher */}
+          <div className="flex items-center gap-1.5 rounded-lg border border-input bg-background px-2.5 h-8 text-xs">
+            <Building2 size={14} strokeWidth={1.5} className="text-muted-foreground shrink-0" />
+            <select
+              value={selectedProjectId}
+              onChange={(e) => handleProjectChange(e.target.value)}
+              className="max-w-[210px] truncate bg-transparent text-xs font-medium text-foreground outline-none cursor-pointer"
+              aria-label="انتخاب پروژه فعال"
+            >
+              {accessibleProjects.length === 0 ? (
+                <option value="" className="bg-popover text-popover-foreground">پروژه‌ای یافت نشد</option>
+              ) : (
+                accessibleProjects.map((p) => (
+                  <option key={p.id} value={p.id} className="bg-popover text-popover-foreground">
+                    {p.title}
+                  </option>
+                ))
+              )}
+            </select>
           </div>
 
-          <div className="bg-stone-50/90 dark:bg-slate-800/90 p-3 rounded-xl border border-stone-200/80 dark:border-slate-700/80">
-            <span className="text-stone-500 dark:text-slate-400 block text-[11px] mb-0.5 font-bold">ساختار قرارداد</span>
-            <span className="font-black text-amber-700 dark:text-amber-400 text-xs">
-              {contractTypeLabel}
-            </span>
-          </div>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            leftIcon={<FolderArchive size={14} strokeWidth={1.5} />}
+            onClick={() => navigateToModule('dcc')}
+          >
+            آرشیو فنی (DCC)
+          </Button>
 
-          <div className="bg-stone-50/90 dark:bg-slate-800/90 p-3 rounded-xl border border-stone-200/80 dark:border-slate-700/80">
-            <span className="text-stone-500 dark:text-slate-400 block text-[11px] mb-0.5 font-bold">تاریخ شروع و تحویل زمین</span>
-            <span className="font-black text-stone-800 dark:text-slate-200 text-xs">{currentProject.startDate || '---'}</span>
-          </div>
-
-          <div className="bg-stone-50/90 dark:bg-slate-800/90 p-3 rounded-xl border border-stone-200/80 dark:border-slate-700/80">
-            <span className="text-stone-500 dark:text-slate-400 block text-[11px] mb-0.5 font-bold">مبلغ اولیه پیمان</span>
-            <span className="font-black text-emerald-700 dark:text-emerald-400 text-xs">{formatCurrency(calculatedBudget)}</span>
-          </div>
-
-          <div className="bg-stone-50/90 dark:bg-slate-800/90 p-3 rounded-xl border border-stone-200/80 dark:border-slate-700/80">
-            <span className="text-stone-500 dark:text-slate-400 block text-[11px] mb-0.5 font-bold">شاخص عملکرد زمانی (SPI)</span>
-            <span className={`font-mono font-black text-xs flex items-center gap-1 ${spi >= 1 ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'}`}>
-              {spi.toFixed(2)} {spi >= 1 ? '▲ نرمال' : '▼ تاخیر'}
-            </span>
-          </div>
-
-          <div className="bg-stone-50/90 dark:bg-slate-800/90 p-3 rounded-xl border border-stone-200/80 dark:border-slate-700/80">
-            <span className="text-stone-500 dark:text-slate-400 block text-[11px] mb-0.5 font-bold">شاخص عملکرد هزینه (CPI)</span>
-            <span className={`font-mono font-black text-xs flex items-center gap-1 ${cpi >= 1 ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-700 dark:text-red-400'}`}>
-              {cpi.toFixed(2)} {cpi >= 1 ? '▲ بهینه' : '▼ مازاد'}
-            </span>
-          </div>
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            isLoading={reportGenerating}
+            leftIcon={<Printer size={14} strokeWidth={1.5} />}
+            onClick={handleOpenReportModal}
+          >
+            گزارش مدیریتی
+          </Button>
         </div>
       </div>
 
-      {/* 2. Top Executive Bento Grid (Clickable Cards with Action & Drilldown) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-4">
-        
-        {/* Metric 1: Physical Progress */}
-        <div 
+      {/* Row 1: 4 Monochrome KPI Stat Cards (Efferd Stats pattern) */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        {/* KPI 1: Physical Progress */}
+        <Card
           onClick={() => setActiveDrilldown('PROGRESS')}
-          className="bg-white dark:bg-stone-900 rounded-[1.5rem] p-5 border border-stone-200/80 dark:border-stone-800 shadow-sm hover:shadow-md transition-all cursor-pointer group hover:border-emerald-500/50 flex flex-col justify-between relative overflow-hidden"
+          className="cursor-pointer transition-colors hover:border-foreground/25"
         >
-          <div className="flex items-center justify-between mb-3">
-            <span className="text-[11px] font-black text-stone-500 dark:text-stone-400">پیشرفت فیزیکی</span>
-            <span className="p-2 bg-emerald-50 dark:bg-emerald-950/40 rounded-xl text-emerald-600 dark:text-emerald-400 group-hover:scale-110 transition-transform">
-              <TrendingUp size={16} />
-            </span>
-          </div>
-
-          <div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-3xl font-black text-stone-900 dark:text-stone-100 tracking-tight font-mono">
-                {calculatedProgress.toLocaleString("fa-IR")}٪
+          <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
+            <CardDescription className="text-xs font-medium text-muted-foreground">
+              پیشرفت واقعی فیزیکی
+            </CardDescription>
+            <TrendingUp size={15} strokeWidth={1.5} className="text-muted-foreground" />
+          </CardHeader>
+          <CardContent className="space-y-2">
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="text-2xl font-semibold tracking-tight tabular-nums text-foreground">
+                {calculatedProgress.toLocaleString('fa-IR')}٪
               </span>
-              <span className="text-[10px] font-bold text-stone-400">برنامه‌ای: {plannedProgress}٪</span>
+              <Delta
+                value={`${progressGap >= 0 ? '+' : ''}${progressGap.toLocaleString('fa-IR')}٪`}
+                direction={progressGap > 0 ? 'up' : progressGap < 0 ? 'down' : 'neutral'}
+                variant="badge"
+              />
             </div>
-
-            <div className="w-full bg-stone-100 dark:bg-stone-800 h-2 rounded-full mt-3 overflow-hidden">
-              <div 
-                className="bg-emerald-500 h-full rounded-full transition-all duration-1000"
-                style={{ width: `${calculatedProgress}%` }}
-              ></div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+              <div
+                className="h-full rounded-full bg-foreground transition-all duration-300"
+                style={{ width: `${Math.min(100, Math.max(0, calculatedProgress))}%` }}
+              />
             </div>
-          </div>
+            <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+              <span>برنامه‌ای: {plannedProgress.toLocaleString('fa-IR')}٪</span>
+              <span className="font-mono tabular-nums">SPI {spi > 0 ? spi.toFixed(2) : '—'}</span>
+            </div>
+          </CardContent>
+        </Card>
 
-          <div className="mt-3 pt-2.5 border-t border-stone-100 dark:border-stone-800/80 flex items-center justify-between text-[10px] font-bold">
-            <span className={calculatedProgress >= plannedProgress ? "text-emerald-600" : "text-amber-600"}>
-              {calculatedProgress >= plannedProgress ? "مطابق برنامه زمان‌بندی" : "انحراف جزئی از برنامه"}
-            </span>
-            <ChevronLeft size={14} className="text-stone-400 group-hover:-translate-x-1 transition-transform" />
-          </div>
-        </div>
-
-        {/* Metric 2: Financial Utilization & Spent */}
-        <div 
+        {/* KPI 2: Financial Absorption */}
+        <Card
           onClick={() => setActiveDrilldown('FINANCIAL')}
-          className="bg-white dark:bg-stone-900 rounded-[1.5rem] p-5 border border-stone-200/80 dark:border-stone-800 shadow-sm hover:shadow-md transition-all cursor-pointer group hover:border-amber-500/50 flex flex-col justify-between"
+          className="cursor-pointer transition-colors hover:border-foreground/25"
         >
-          <div className="flex items-center justify-between mb-3">
-            <span className="text-[11px] font-black text-stone-500 dark:text-stone-400">جذب مالی و کارکرد</span>
-            <span className="p-2 bg-amber-50 dark:bg-amber-950/40 rounded-xl text-amber-600 dark:text-amber-400 group-hover:scale-110 transition-transform">
-              <Wallet size={16} />
-            </span>
-          </div>
-
-          <div>
-            <div className="text-lg font-black text-stone-900 dark:text-stone-100 leading-tight">
-              {formatCurrency(calculatedSpent)}
-            </div>
-            <div className="text-[10px] font-bold text-stone-400 dark:text-stone-500 mt-1">
-              جذب {budgetUtilizationPercent.toLocaleString("fa-IR")}٪ از کل بودجه
-            </div>
-          </div>
-
-          <div className="mt-3 pt-2.5 border-t border-stone-100 dark:border-stone-800/80 flex items-center justify-between text-[10px] font-bold">
-            <span className="text-amber-600">صورت‌وضعیت‌های تایید شده</span>
-            <ChevronLeft size={14} className="text-stone-400 group-hover:-translate-x-1 transition-transform" />
-          </div>
-        </div>
-
-        {/* Metric 3: Quality Control & Lab */}
-        <div 
-          onClick={() => setActiveDrilldown('QC')}
-          className="bg-white dark:bg-stone-900 rounded-[1.5rem] p-5 border border-stone-200/80 dark:border-stone-800 shadow-sm hover:shadow-md transition-all cursor-pointer group hover:border-blue-500/50 flex flex-col justify-between"
-        >
-          <div className="flex items-center justify-between mb-3">
-            <span className="text-[11px] font-black text-stone-500 dark:text-stone-400">کنترل کیفیت و RFI</span>
-            <span className="p-2 bg-blue-50 dark:bg-blue-950/40 rounded-xl text-blue-600 dark:text-blue-400 group-hover:scale-110 transition-transform">
-              <ClipboardCheck size={16} />
-            </span>
-          </div>
-
-          <div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-3xl font-black text-stone-900 dark:text-stone-100 tracking-tight font-mono">
-                {qcApprovalRate}٪
+          <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
+            <CardDescription className="text-xs font-medium text-muted-foreground">
+              کارکرد و جذب اعتبارات
+            </CardDescription>
+            <Wallet size={15} strokeWidth={1.5} className="text-muted-foreground" />
+          </CardHeader>
+          <CardContent className="space-y-2">
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="text-2xl font-semibold tracking-tight tabular-nums text-foreground">
+                {budgetUtilizationPercent.toLocaleString('fa-IR')}٪
               </span>
-              <span className="text-[10px] font-bold text-stone-400">تایید RFI</span>
+              <Delta
+                value={
+                  cpi > 0
+                    ? `${cpi >= 1 ? '+' : ''}${Number(((cpi - 1) * 100).toFixed(1)).toLocaleString('fa-IR')}٪`
+                    : '—'
+                }
+                direction={cpi > 1 ? 'up' : cpi > 0 && cpi < 1 ? 'down' : 'neutral'}
+                variant="badge"
+              />
             </div>
-            <div className="text-[10px] font-bold mt-1 text-stone-500 flex items-center gap-1.5">
-              <span>{projectQcInspections.length} درخواست بازرسی</span>
-              <span>·</span>
-              <span className={openNcrsCount > 0 ? "text-red-500 font-black" : "text-emerald-500"}>
-                {openNcrsCount} NCR باز
-              </span>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+              <div
+                className="h-full rounded-full bg-foreground transition-all duration-300"
+                style={{ width: `${Math.min(100, Math.max(0, budgetUtilizationPercent))}%` }}
+              />
             </div>
-          </div>
+            <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+              <span className="truncate">{formatCurrency(calculatedSpent)}</span>
+              <span className="shrink-0 font-mono tabular-nums">CPI {cpi > 0 ? cpi.toFixed(2) : '—'}</span>
+            </div>
+          </CardContent>
+        </Card>
 
-          <div className="mt-3 pt-2.5 border-t border-stone-100 dark:border-stone-800/80 flex items-center justify-between text-[10px] font-bold">
-            <span className={openNcrsCount > 0 ? "text-red-500" : "text-blue-600"}>
-              {openNcrsCount > 0 ? "نیازمند رسیدگی به NCR" : "کیفیت اجرایی تایید شده"}
-            </span>
-            <ChevronLeft size={14} className="text-stone-400 group-hover:-translate-x-1 transition-transform" />
-          </div>
-        </div>
-
-        {/* Metric 4: Safety & HSE */}
-        <div 
+        {/* KPI 3: HSE Safety Score */}
+        <Card
           onClick={() => setActiveDrilldown('HSE')}
-          className="bg-white dark:bg-stone-900 rounded-[1.5rem] p-5 border border-stone-200/80 dark:border-stone-800 shadow-sm hover:shadow-md transition-all cursor-pointer group hover:border-red-500/50 flex flex-col justify-between"
+          className="cursor-pointer transition-colors hover:border-foreground/25"
         >
-          <div className="flex items-center justify-between mb-3">
-            <span className="text-[11px] font-black text-stone-500 dark:text-stone-400">شاخص ایمنی HSE</span>
-            <span className="p-2 bg-red-50 dark:bg-red-950/40 rounded-xl text-red-600 dark:text-red-400 group-hover:scale-110 transition-transform">
-              <Shield size={16} />
-            </span>
-          </div>
-
-          <div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-3xl font-black text-stone-900 dark:text-stone-100 tracking-tight font-mono">
-                {safetyScore}
+          <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
+            <CardDescription className="text-xs font-medium text-muted-foreground">
+              امتیاز ایمنی و بهداشت (HSE)
+            </CardDescription>
+            <Shield size={15} strokeWidth={1.5} className="text-muted-foreground" />
+          </CardHeader>
+          <CardContent className="space-y-2">
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="text-2xl font-semibold tracking-tight tabular-nums text-foreground">
+                {hasHseActivity ? `${safetyScore.toLocaleString('fa-IR')}/۱۰۰` : '—'}
               </span>
-              <span className="text-[10px] font-bold text-stone-400">از ۱۰۰</span>
+              <Badge variant={projectIncidents.length === 0 ? 'success' : 'destructive'}>
+                {projectIncidents.length === 0 ? 'بدون حادثه' : `${projectIncidents.length.toLocaleString('fa-IR')} حادثه`}
+              </Badge>
             </div>
-            <div className="text-[10px] font-bold mt-1 text-stone-500">
-              {allProjectPermits.length} مجوز کار صادرشده
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+              <div
+                className="h-full rounded-full bg-foreground transition-all duration-300"
+                style={{ width: `${hasHseActivity ? Math.min(100, Math.max(0, safetyScore)) : 0}%` }}
+              />
             </div>
-          </div>
+            <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+              <span>{allProjectPermits.length.toLocaleString('fa-IR')} مجوز کار PTW</span>
+              <span>{liveHseStats.openHseNcrCount.toLocaleString('fa-IR')} عدم‌انطباق ایمنی</span>
+            </div>
+          </CardContent>
+        </Card>
 
-          <div className="mt-3 pt-2.5 border-t border-stone-100 dark:border-stone-800/80 flex items-center justify-between text-[10px] font-bold">
-            <span className="text-emerald-600">بدون حادثه بحرانی</span>
-            <ChevronLeft size={14} className="text-stone-400 group-hover:-translate-x-1 transition-transform" />
-          </div>
-        </div>
-
-        {/* Metric 5: Active Workforce & Site */}
-        <div 
-          onClick={() => setActiveDrilldown('EXECUTION')}
-          className="bg-white dark:bg-stone-900 rounded-[1.5rem] p-5 border border-stone-200/80 dark:border-stone-800 shadow-sm hover:shadow-md transition-all cursor-pointer group hover:border-indigo-500/50 flex flex-col justify-between"
+        {/* KPI 4: QC Approval & Workforce */}
+        <Card
+          onClick={() => setActiveDrilldown('QC')}
+          className="cursor-pointer transition-colors hover:border-foreground/25"
         >
-          <div className="flex items-center justify-between mb-3">
-            <span className="text-[11px] font-black text-stone-500 dark:text-stone-400">نیروی کار حاضر</span>
-            <span className="p-2 bg-indigo-50 dark:bg-indigo-950/40 rounded-xl text-indigo-600 dark:text-indigo-400 group-hover:scale-110 transition-transform">
-              <Users size={16} />
-            </span>
-          </div>
-
-          <div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-3xl font-black text-stone-900 dark:text-stone-100 tracking-tight font-mono">
-                {laborCount}
+          <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
+            <CardDescription className="text-xs font-medium text-muted-foreground">
+              تایید کنترل کیفیت و نیروی کارگاه
+            </CardDescription>
+            <ClipboardCheck size={15} strokeWidth={1.5} className="text-muted-foreground" />
+          </CardHeader>
+          <CardContent className="space-y-2">
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="text-2xl font-semibold tracking-tight tabular-nums text-foreground">
+                {qcApprovalRate.toLocaleString('fa-IR')}٪
               </span>
-              <span className="text-[10px] font-bold text-stone-400">نفر فعال</span>
+              <Badge variant={openNcrsCount === 0 ? 'outline' : 'warning'}>
+                {openNcrsCount === 0 ? '۰ NCR باز' : `${openNcrsCount.toLocaleString('fa-IR')} NCR باز`}
+              </Badge>
             </div>
-            <div className="text-[10px] font-bold mt-1 text-stone-500">
-              {activeMachineryCount} دستگاه ماشین‌آلات
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+              <div
+                className="h-full rounded-full bg-foreground transition-all duration-300"
+                style={{ width: `${Math.min(100, Math.max(0, qcApprovalRate))}%` }}
+              />
             </div>
-          </div>
-
-          <div className="mt-3 pt-2.5 border-t border-stone-100 dark:border-stone-800/80 flex items-center justify-between text-[10px] font-bold">
-            <span className="text-indigo-600">{weatherLabel}</span>
-            <ChevronLeft size={14} className="text-stone-400 group-hover:-translate-x-1 transition-transform" />
-          </div>
-        </div>
-
-        {/* Metric 6: Logistics & Materials */}
-        <div 
-          onClick={() => setActiveDrilldown('MATERIALS')}
-          className="bg-white dark:bg-stone-900 rounded-[1.5rem] p-5 border border-stone-200/80 dark:border-stone-800 shadow-sm hover:shadow-md transition-all cursor-pointer group hover:border-violet-500/50 flex flex-col justify-between"
-        >
-          <div className="flex items-center justify-between mb-3">
-            <span className="text-[11px] font-black text-stone-500 dark:text-stone-400">تدارکات و انبار</span>
-            <span className="p-2 bg-violet-50 dark:bg-violet-950/40 rounded-xl text-violet-600 dark:text-violet-400 group-hover:scale-110 transition-transform">
-              <Layers size={16} />
-            </span>
-          </div>
-
-          <div>
-            <div className="flex items-baseline gap-2">
-              <span className="text-3xl font-black text-stone-900 dark:text-stone-100 tracking-tight font-mono">
-                {projectMrs.length}
-              </span>
-              <span className="text-[10px] font-bold text-stone-400">تقاضای MRS</span>
+            <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+              <span>{projectQcInspections.length.toLocaleString('fa-IR')} بازرسی فنی</span>
+              <span>{laborCount.toLocaleString('fa-IR')} نفر · {activeMachineryCount.toLocaleString('fa-IR')} ماشین‌آلات</span>
             </div>
-            <div className="text-[10px] font-bold mt-1 text-stone-500">
-              {projectMiv.length} رسید ورود MIV
-            </div>
-          </div>
-
-          <div className="mt-3 pt-2.5 border-t border-stone-100 dark:border-stone-800/80 flex items-center justify-between text-[10px] font-bold">
-            <span className={pendingMrsCount > 0 ? "text-amber-600" : "text-emerald-600"}>
-              {pendingMrsCount > 0 ? `${pendingMrsCount} تقاضا در گردش` : "تدارکات به روز"}
-            </span>
-            <ChevronLeft size={14} className="text-stone-400 group-hover:-translate-x-1 transition-transform" />
-          </div>
-        </div>
-
+          </CardContent>
+        </Card>
       </div>
 
-      {/* 3. Central Interactive Chart & Project Health Analytics Deck */}
-      {/* Compact DCC & Contractual Document Governance Strip */}
-      {(() => {
-        void dccRefreshTick;
-        const visDocs = DccService.getVisibleDocuments(selectedProjectId, currentUser);
-        const visTrns = DccService.getVisibleTransmittals(selectedProjectId, currentUser, visDocs);
-        const dccSummary = DccService.getKpis(visDocs, selectedProjectId, visTrns);
-        return (
-          <div className="bg-white dark:bg-stone-900 rounded-2xl border border-stone-200/80 dark:border-stone-800 px-5 py-3.5 shadow-xs flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="w-9 h-9 rounded-xl bg-stone-900 dark:bg-amber-500/20 text-amber-400 flex items-center justify-center shrink-0">
-                <FolderArchive size={18} />
+      {/* Row 2: S-Curve AreaChart (3 cols) + Financial Composition Donut (1 col) */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-4">
+        {/* S-Curve Monochrome AreaChart */}
+        <Card className="lg:col-span-3 flex flex-col">
+          <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-border pb-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <CardTitle>منحنی تجمعی پیشرفت پروژه (S-Curve)</CardTitle>
+                <Delta
+                  value={`${progressGap >= 0 ? '+' : ''}${progressGap.toLocaleString('fa-IR')}٪`}
+                  direction={progressGap > 0 ? 'up' : progressGap < 0 ? 'down' : 'neutral'}
+                  variant="badge"
+                />
               </div>
-              <div className="min-w-0">
-                <div className="text-xs font-black text-stone-900 dark:text-white">
-                  وضعیت بایگانی و کنترل مدارک مهندسی (DCC)
-                </div>
-                <div className="text-[11px] font-bold text-stone-500 dark:text-stone-400 flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-0.5 tabular-nums">
-                  <span>کل اسناد مجاز: <strong className="text-stone-900 dark:text-white">{dccSummary.totalCount.toLocaleString('fa-IR')}</strong></span>
-                  <span>·</span>
-                  <span>معتبر اجرا (IFC): <strong className="text-emerald-600 dark:text-emerald-400">{dccSummary.ifcCount.toLocaleString('fa-IR')}</strong></span>
-                  <span>·</span>
-                  <span className={dccSummary.overdueSlaCount > 0 ? 'text-rose-600 dark:text-rose-400 font-black' : ''}>
-                    تاخیر ماده ۲۰: {dccSummary.overdueSlaCount.toLocaleString('fa-IR')} مورد
-                  </span>
-                  <span>·</span>
-                  <span>آمادگی تحویل موقت (ماده ۳۹): <strong className="text-sky-600 dark:text-sky-400">{dccSummary.asBuiltReadinessPercent.toLocaleString('fa-IR')}٪</strong></span>
-                </div>
+              <CardDescription>
+                مقایسه تجمعی پیشرفت برنامه‌ای، واقعی فیزیکی و جذب مالی پیمان در دوره‌های گزارش‌دهی
+              </CardDescription>
+            </div>
+            <div className="flex items-center gap-2">
+              <select
+                value={sCurveSeriesFilter}
+                onChange={(e) => setSCurveSeriesFilter(e.target.value as 'ALL' | 'PROGRESS' | 'FINANCIAL')}
+                className="h-8 rounded-lg border border-input bg-background px-2.5 text-xs font-medium text-foreground outline-none cursor-pointer"
+                aria-label="فیلتر سری‌های منحنی S-Curve"
+              >
+                <option value="ALL" className="bg-popover text-popover-foreground">نمایش جامع (برنامه، واقعی، مالی)</option>
+                <option value="PROGRESS" className="bg-popover text-popover-foreground">فقط فیزیکی (برنامه و واقعی)</option>
+                <option value="FINANCIAL" className="bg-popover text-popover-foreground">فقط مالی و برنامه‌ای</option>
+              </select>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => navigateToModule('planning')}
+              >
+                برنامه‌ریزی
+              </Button>
+            </div>
+          </CardHeader>
+          <CardContent className="flex-1 pt-4">
+            {sCurveData.length === 0 ? (
+              <div className="flex h-[260px] flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-muted/30 p-6 text-center">
+                <Activity size={24} strokeWidth={1.5} className="text-muted-foreground" />
+                <p className="text-sm font-medium text-foreground">داده‌ای برای ترسیم منحنی S-Curve ثبت نشده است</p>
+                <p className="text-xs text-muted-foreground">
+                  با ثبت فعالیت‌های زمان‌بندی یا حداقل دو صورت‌وضعیت، منحنی پیشرفت به‌صورت خودکار محاسبه می‌شود.
+                </p>
               </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => navigateToModule('dcc-archive')}
-              className="px-3.5 py-2 rounded-xl bg-stone-100 dark:bg-stone-800 hover:bg-stone-200 dark:hover:bg-stone-700 text-stone-800 dark:text-stone-100 text-xs font-black flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-            >
-              <span>ورود به بایگانی DCC</span>
-              <ChevronLeft size={14} />
-            </button>
-          </div>
-        );
-      })()}
-
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        
-        {/* Main Analytics Deck (Col Span 2) */}
-        <div className="lg:col-span-2 bg-white dark:bg-stone-900 rounded-[2rem] p-6 md:p-8 border border-stone-200/80 dark:border-stone-800 shadow-sm flex flex-col justify-between">
-          
-          {/* Chart Header & Mode Selector Tabs */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
-            <div>
-              <h3 className="font-black text-lg text-stone-900 dark:text-stone-100 flex items-center gap-2">
-                <BarChart2 size={20} className="text-amber-500" />
-                <span>
-                  {chartViewMode === 'SCURVE' && "منحنی S پیشرفت پروژه و جذب مالی (S-Curve)"}
-                  {chartViewMode === 'HEALTH_RADAR' && "رادار سلامت و عملکرد ۶ بعدی پروژه"}
-                  {chartViewMode === 'MANPOWER_BAR' && "توزیع نیروها و ناوگان ماشین‌آلات در کارگاه"}
-                </span>
-              </h3>
-              <p className="text-xs text-stone-400 dark:text-stone-500 font-bold mt-1">
-                {chartViewMode === 'SCURVE' && "مقایسه هم‌زمان پیشرفت فیزیکی برنامه‌ای، واقعی کارگاهی و جذب مالی"}
-                {chartViewMode === 'HEALTH_RADAR' && "پایش کیفی، ایمنی، هزینه‌ای، زمانی، تدارکاتی و اسنادی در یک نگاه"}
-                {chartViewMode === 'MANPOWER_BAR' && "آمار نفرات و تجهیزات فعال حاضر در شیفت کاری امروز"}
-              </p>
-            </div>
-
-            {/* Switchable Visual Views */}
-            <div className="flex items-center gap-1 p-1 bg-stone-100 dark:bg-stone-800/80 rounded-xl border border-stone-200 dark:border-stone-700 self-start sm:self-center">
-              <button
-                onClick={() => setChartViewMode('SCURVE')}
-                className={`px-3 py-1.5 text-xs font-black rounded-lg transition-all ${
-                  chartViewMode === 'SCURVE' 
-                    ? 'bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 shadow-sm' 
-                    : 'text-stone-500 hover:text-stone-900 dark:hover:text-stone-200'
-                }`}
-              >
-                منحنی S
-              </button>
-              <button
-                onClick={() => setChartViewMode('HEALTH_RADAR')}
-                className={`px-3 py-1.5 text-xs font-black rounded-lg transition-all ${
-                  chartViewMode === 'HEALTH_RADAR' 
-                    ? 'bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 shadow-sm' 
-                    : 'text-stone-500 hover:text-stone-900 dark:hover:text-stone-200'
-                }`}
-              >
-                رادار سلامت
-              </button>
-              <button
-                onClick={() => setChartViewMode('MANPOWER_BAR')}
-                className={`px-3 py-1.5 text-xs font-black rounded-lg transition-all ${
-                  chartViewMode === 'MANPOWER_BAR' 
-                    ? 'bg-white dark:bg-stone-900 text-stone-900 dark:text-stone-100 shadow-sm' 
-                    : 'text-stone-500 hover:text-stone-900 dark:hover:text-stone-200'
-                }`}
-              >
-                توزیع منابع
-              </button>
-            </div>
-          </div>
-
-          {/* Chart Canvas */}
-          <div className="h-80 w-full dir-ltr">
-            {chartViewMode === 'SCURVE' && (
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={sCurveData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
-                  <defs>
-                    <linearGradient id="colorActual" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#10b981" stopOpacity={0.3}/>
-                      <stop offset="95%" stopColor="#10b981" stopOpacity={0.0}/>
-                    </linearGradient>
-                    <linearGradient id="colorFinancial" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#f59e0b" stopOpacity={0.25}/>
-                      <stop offset="95%" stopColor="#f59e0b" stopOpacity={0.0}/>
-                    </linearGradient>
-                    <linearGradient id="colorPlanned" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#64748b" stopOpacity={0.1}/>
-                      <stop offset="95%" stopColor="#64748b" stopOpacity={0.0}/>
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" className="dark:stroke-stone-800" />
-                  <XAxis dataKey="name" stroke="#94a3b8" fontSize={11} fontWeight="bold" tickLine={false} axisLine={false} />
-                  <YAxis stroke="#94a3b8" fontSize={11} fontWeight="bold" tickLine={false} axisLine={false} tickFormatter={(v) => `${v}%`} />
-                  <Tooltip 
-                    contentStyle={{ 
-                      backgroundColor: '#0f172a', 
-                      borderRadius: '1rem', 
-                      color: '#fff', 
-                      border: 'none', 
-                      fontSize: '11px', 
-                      fontWeight: 'bold',
-                      textAlign: 'right',
-                      direction: 'rtl'
-                    }}
-                    formatter={(value: any, name: any) => [
-                      `${value}%`, 
-                      name === 'actual' ? 'پیشرفت واقعی فیزیکی' : name === 'financial' ? 'جذب مالی و صورت‌وضعیت' : 'پیشرفت برنامه‌ای'
-                    ]}
-                  />
-                  <Area type="monotone" name="actual" dataKey="actual" stroke="#10b981" strokeWidth={3.5} fillOpacity={1} fill="url(#colorActual)" connectNulls={true} />
-                  <Area type="monotone" name="financial" dataKey="financial" stroke="#f59e0b" strokeWidth={2.5} fillOpacity={1} fill="url(#colorFinancial)" connectNulls={true} />
-                  <Area type="monotone" name="planned" dataKey="planned" stroke="#94a3b8" strokeWidth={2} strokeDasharray="5 5" fillOpacity={1} fill="url(#colorPlanned)" connectNulls={true} />
-                </AreaChart>
-              </ResponsiveContainer>
+            ) : (
+              <div className="h-[260px] w-full" dir="ltr">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={sCurveData} margin={{ top: 10, right: 12, left: -12, bottom: 0 }}>
+                    <defs>
+                      <linearGradient id="efferdActualGrad" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor="var(--chart-1)" stopOpacity={0.28} />
+                        <stop offset="95%" stopColor="var(--chart-1)" stopOpacity={0.02} />
+                      </linearGradient>
+                      <linearGradient id="efferdFinancialGrad" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor="var(--chart-2)" stopOpacity={0.22} />
+                        <stop offset="95%" stopColor="var(--chart-2)" stopOpacity={0.02} />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid stroke="hsl(var(--border))" strokeDasharray="3 3" vertical={false} />
+                    <XAxis
+                      dataKey="name"
+                      tick={{ fill: 'hsl(var(--muted-foreground))', fontSize: 11 }}
+                      axisLine={false}
+                      tickLine={false}
+                      tickMargin={8}
+                    />
+                    <YAxis
+                      domain={[0, 100]}
+                      tick={{ fill: 'hsl(var(--muted-foreground))', fontSize: 11 }}
+                      axisLine={false}
+                      tickLine={false}
+                      tickFormatter={(v) => `${v}%`}
+                    />
+                    <Tooltip
+                      contentStyle={chartTooltipStyle}
+                      formatter={(val: any, name: string) => [`${Number(val ?? 0).toLocaleString('fa-IR')}٪`, name]}
+                    />
+                    <Area
+                      type="natural"
+                      dataKey="planned"
+                      name="برنامه‌ای"
+                      stroke="var(--chart-3)"
+                      strokeWidth={1.75}
+                      strokeDasharray="4 4"
+                      fill="none"
+                      dot={false}
+                    />
+                    {(sCurveSeriesFilter === 'ALL' || sCurveSeriesFilter === 'PROGRESS') && (
+                      <Area
+                        type="natural"
+                        dataKey="actual"
+                        name="پیشرفت واقعی"
+                        stroke="var(--chart-1)"
+                        strokeWidth={2}
+                        fill="url(#efferdActualGrad)"
+                        dot={{ r: 2.5, fill: 'var(--chart-1)', strokeWidth: 0 }}
+                        activeDot={{ r: 4 }}
+                        connectNulls
+                      />
+                    )}
+                    {(sCurveSeriesFilter === 'ALL' || sCurveSeriesFilter === 'FINANCIAL') && (
+                      <Area
+                        type="natural"
+                        dataKey="financial"
+                        name="جذب مالی"
+                        stroke="var(--chart-2)"
+                        strokeWidth={1.75}
+                        fill="url(#efferdFinancialGrad)"
+                        dot={false}
+                        connectNulls
+                      />
+                    )}
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
             )}
+          </CardContent>
+          <CardFooter className="justify-between border-t border-border py-2.5 text-xs text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-4">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="size-2 rounded-full" style={{ backgroundColor: 'var(--chart-1)' }} />
+                پیشرفت واقعی
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="size-2 rounded-full" style={{ backgroundColor: 'var(--chart-3)' }} />
+                برنامه مبنا
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="size-2 rounded-full" style={{ backgroundColor: 'var(--chart-2)' }} />
+                جذب مالی
+              </span>
+            </div>
+            <span className="font-mono tabular-nums">
+              {sCurveData.length.toLocaleString('fa-IR')} دوره
+            </span>
+          </CardFooter>
+        </Card>
 
-            {chartViewMode === 'HEALTH_RADAR' && (
+        {/* Financial Composition Monochrome Donut */}
+        <Card className="lg:col-span-1 flex flex-col">
+          <CardHeader className="border-b border-border pb-3">
+            <div className="flex items-center justify-between gap-2">
+              <CardTitle>ترکیب اعتبار پیمان</CardTitle>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                onClick={() => setActiveDrilldown('FINANCIAL')}
+                title="جزئیات مالی"
+              >
+                <ArrowUpLeft size={14} strokeWidth={1.5} />
+              </Button>
+            </div>
+            <CardDescription className="truncate">
+              مبلغ پیمان: {formatCurrency(calculatedBudget)}
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-1 flex-col justify-between pt-4">
+            <div className="h-[180px] w-full" dir="ltr">
               <ResponsiveContainer width="100%" height="100%">
-                <RadarChart cx="50%" cy="50%" outerRadius="75%" data={healthRadarData}>
-                  <PolarGrid stroke="#e2e8f0" className="dark:stroke-stone-800" />
-                  <PolarAngleAxis dataKey="subject" stroke="#64748b" fontSize={11} fontWeight="bold" />
-                  <PolarRadiusAxis angle={30} domain={[0, 100]} stroke="#94a3b8" fontSize={9} />
-                  <Radar name="سلامت پروژه" dataKey="value" stroke="#f59e0b" fill="#f59e0b" fillOpacity={0.4} />
-                  <Tooltip 
-                    contentStyle={{ 
-                      backgroundColor: '#0f172a', 
-                      borderRadius: '1rem', 
-                      color: '#fff', 
-                      border: 'none', 
-                      fontSize: '11px', 
-                      fontWeight: 'bold',
-                      textAlign: 'right',
-                      direction: 'rtl'
-                    }}
-                    formatter={(value: any) => [`${value} از ۱۰۰`, 'امتیاز شاخص']}
+                <PieChart>
+                  <Tooltip
+                    contentStyle={chartTooltipStyle}
+                    formatter={(val: any, name: string) => [`${Number(val ?? 0).toLocaleString('fa-IR')}٪`, name]}
                   />
-                </RadarChart>
-              </ResponsiveContainer>
-            )}
-
-            {chartViewMode === 'MANPOWER_BAR' && (
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={resourceBreakdownData} margin={{ top: 20, right: 20, left: -20, bottom: 0 }}>
-                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" className="dark:stroke-stone-800" />
-                  <XAxis dataKey="category" stroke="#94a3b8" fontSize={11} fontWeight="bold" tickLine={false} axisLine={false} />
-                  <YAxis stroke="#94a3b8" fontSize={11} fontWeight="bold" tickLine={false} axisLine={false} />
-                  <Tooltip 
-                    contentStyle={{ 
-                      backgroundColor: '#0f172a', 
-                      borderRadius: '1rem', 
-                      color: '#fff', 
-                      border: 'none', 
-                      fontSize: '11px', 
-                      fontWeight: 'bold',
-                      textAlign: 'right',
-                      direction: 'rtl'
-                    }}
-                    formatter={(value: any) => [`${value} نفر / دستگاه`, 'تعداد']}
-                  />
-                  <Bar dataKey="count" radius={[8, 8, 0, 0]}>
-                    {resourceBreakdownData.map((entry, index) => (
-                      <Cell key={`cell-${index}`} fill={entry.color} />
+                  <Pie
+                    data={financialDonutData}
+                    dataKey="value"
+                    nameKey="name"
+                    cx="50%"
+                    cy="50%"
+                    innerRadius={44}
+                    outerRadius={74}
+                    paddingAngle={2}
+                    cornerRadius={5}
+                    stroke="none"
+                  >
+                    {financialDonutData.map((entry, idx) => (
+                      <Cell key={idx} fill={entry.fill} />
                     ))}
+                    <LabelList
+                      dataKey="value"
+                      position="inside"
+                      fill="hsl(var(--primary-foreground))"
+                      fontSize={10}
+                      formatter={(val: any) => (Number(val) >= 12 ? `${val}%` : '')}
+                    />
+                  </Pie>
+                </PieChart>
+              </ResponsiveContainer>
+            </div>
+
+            <div className="mt-3 space-y-2 border-t border-border pt-3">
+              {financialDonutData.map((item, idx) => (
+                <div key={idx} className="flex items-center justify-between gap-2 text-xs">
+                  <span className="flex items-center gap-2 truncate text-muted-foreground">
+                    <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: item.fill }} />
+                    <span className="truncate">{item.name}</span>
+                  </span>
+                  <span className="shrink-0 font-mono font-medium tabular-nums text-foreground">
+                    {item.value.toLocaleString('fa-IR')}٪
+                  </span>
+                </div>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Row 3: Pill BarChart (Workforce & Machinery) + LineChart (6-Dimension Health) */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-4">
+        {/* Monochrome Pill BarChart */}
+        <Card className="lg:col-span-2 flex flex-col">
+          <CardHeader className="flex flex-row items-center justify-between border-b border-border pb-3">
+            <div className="space-y-1">
+              <CardTitle>ترکیب نیروی انسانی و ماشین‌آلات کارگاه</CardTitle>
+              <CardDescription>
+                بر اساس آخرین گزارش روزانه ثبت‌شده در سامانه
+              </CardDescription>
+            </div>
+            <Badge variant="outline" className="font-mono tabular-nums">
+              {(laborCount + activeMachineryCount).toLocaleString('fa-IR')} واحد فعال
+            </Badge>
+          </CardHeader>
+          <CardContent className="pt-4">
+            <div className="h-[220px] w-full" dir="ltr">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={resourceBreakdownData} margin={{ top: 20, right: 8, left: -16, bottom: 0 }} barSize={32}>
+                  <CartesianGrid stroke="hsl(var(--border))" strokeDasharray="3 3" vertical={false} />
+                  <XAxis
+                    dataKey="category"
+                    tick={{ fill: 'hsl(var(--muted-foreground))', fontSize: 11 }}
+                    axisLine={false}
+                    tickLine={false}
+                    tickMargin={8}
+                  />
+                  <YAxis
+                    allowDecimals={false}
+                    tick={{ fill: 'hsl(var(--muted-foreground))', fontSize: 11 }}
+                    axisLine={false}
+                    tickLine={false}
+                  />
+                  <Tooltip
+                    contentStyle={chartTooltipStyle}
+                    cursor={{ fill: 'hsl(var(--muted) / 0.4)' }}
+                    formatter={(val: any) => [`${Number(val ?? 0).toLocaleString('fa-IR')}`, 'تعداد فعال']}
+                  />
+                  <Bar
+                    dataKey="count"
+                    fill="var(--chart-1)"
+                    radius={[6, 6, 6, 6]}
+                    background={{ fill: 'hsl(var(--muted))', radius: 6 }}
+                  >
+                    <LabelList
+                      dataKey="count"
+                      position="top"
+                      fill="hsl(var(--foreground))"
+                      fontSize={11}
+                      formatter={(val: any) => Number(val ?? 0).toLocaleString('fa-IR')}
+                    />
                   </Bar>
                 </BarChart>
               </ResponsiveContainer>
-            )}
-          </div>
-
-          {/* Chart Legends & Status */}
-          <div className="mt-4 pt-4 border-t border-stone-100 dark:border-stone-800 flex flex-wrap items-center justify-between gap-4 text-xs font-bold text-stone-600 dark:text-stone-300">
-            <div className="flex items-center gap-4">
-              <span className="flex items-center gap-1.5">
-                <span className="w-3 h-3 rounded-full bg-emerald-500"></span>
-                <span>پیشرفت واقعی کارگاه</span>
-              </span>
-              <span className="flex items-center gap-1.5">
-                <span className="w-3 h-3 rounded-full bg-amber-500"></span>
-                <span>پیشرفت مالی / صورت‌وضعیت</span>
-              </span>
-              <span className="flex items-center gap-1.5">
-                <span className="w-3 h-3 rounded-full bg-slate-400"></span>
-                <span>پیشرفت برنامه‌ای (Baseline)</span>
-              </span>
             </div>
+          </CardContent>
+        </Card>
 
-            <button
-              onClick={() => setActiveDrilldown('PROGRESS')}
-              className="text-amber-600 dark:text-amber-400 hover:underline flex items-center gap-1 font-black text-xs"
-            >
-              <span>مشاهده جزئیات کنترل پروژه</span>
-              <ChevronLeft size={14} />
-            </button>
-          </div>
-        </div>
-
-        {/* Right Side Site Telemetry & Active Status Cards */}
-        <div className="space-y-4">
-          
-          {/* Site Environment & Weather Card */}
-          <div className="bg-white dark:bg-stone-900 rounded-[2rem] p-6 border border-stone-200/80 dark:border-stone-800 shadow-sm flex items-center justify-between">
-            <div>
-              <span className="text-[11px] font-black text-stone-400 dark:text-stone-500 block mb-1">اقلیم و شرایط کارگاه</span>
-              <div className="text-3xl font-black text-stone-900 dark:text-stone-100 flex items-center gap-2 font-mono">
-                <span>{tempLabel}</span>
-              </div>
-              <p className="text-xs font-bold text-stone-600 dark:text-stone-300 mt-1.5 flex items-center gap-1.5">
-                <Wind size={13} className="text-stone-400 flex-shrink-0" />
-                <span>{weatherLabel}</span>
-              </p>
-              <span className="text-[10px] text-stone-400 block mt-0.5">{windLabel}</span>
+        {/* Monochrome LineChart: 6-Dimension Project Health */}
+        <Card className="lg:col-span-2 flex flex-col">
+          <CardHeader className="flex flex-row items-center justify-between border-b border-border pb-3">
+            <div className="space-y-1">
+              <CardTitle>پایش سلامت شش‌گانه عملکرد پروژه</CardTitle>
+              <CardDescription>
+                ارزیابی هم‌زمان HSE، کنترل کیفیت، پیشرفت، هزینه، تدارکات و مکاتبات
+              </CardDescription>
             </div>
-
-            <div className="p-4 bg-amber-500/10 text-amber-500 rounded-2xl flex-shrink-0">
-              <CloudSun size={36} />
+            <Badge variant={avgHealthScore >= 75 ? 'success' : avgHealthScore >= 50 ? 'secondary' : 'warning'} className="font-mono tabular-nums">
+              میانگین {avgHealthScore.toLocaleString('fa-IR')}٪
+            </Badge>
+          </CardHeader>
+          <CardContent className="pt-4">
+            <div className="h-[220px] w-full" dir="ltr">
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={healthRadarData} margin={{ top: 20, right: 18, left: -12, bottom: 0 }}>
+                  <CartesianGrid stroke="hsl(var(--border))" strokeDasharray="3 3" vertical={false} />
+                  <XAxis
+                    dataKey="subject"
+                    tick={{ fill: 'hsl(var(--muted-foreground))', fontSize: 10 }}
+                    axisLine={false}
+                    tickLine={false}
+                    tickMargin={8}
+                  />
+                  <YAxis
+                    domain={[0, 100]}
+                    tick={{ fill: 'hsl(var(--muted-foreground))', fontSize: 11 }}
+                    axisLine={false}
+                    tickLine={false}
+                    tickFormatter={(v) => `${v}%`}
+                  />
+                  <Tooltip
+                    contentStyle={chartTooltipStyle}
+                    formatter={(val: any) => [`${Number(val ?? 0).toLocaleString('fa-IR')}٪`, 'امتیاز شاخص']}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="value"
+                    stroke="var(--chart-1)"
+                    strokeWidth={2}
+                    dot={{ r: 3.5, fill: 'var(--chart-1)', stroke: 'hsl(var(--card))', strokeWidth: 1.5 }}
+                    activeDot={{ r: 5 }}
+                  >
+                    <LabelList
+                      dataKey="value"
+                      position="top"
+                      offset={8}
+                      fill="hsl(var(--foreground))"
+                      fontSize={10}
+                      formatter={(val: any) => `${Number(val ?? 0).toLocaleString('fa-IR')}٪`}
+                    />
+                  </Line>
+                </LineChart>
+              </ResponsiveContainer>
             </div>
-          </div>
-
-          {/* Quick Module Access & Active Alerts */}
-          <div className="bg-white dark:bg-stone-900 rounded-[2rem] p-6 border border-stone-200/80 dark:border-stone-800 shadow-sm space-y-3">
-            <div className="flex items-center justify-between mb-2">
-              <h4 className="text-xs font-black text-stone-900 dark:text-stone-100 flex items-center gap-1.5">
-                <Activity size={16} className="text-amber-500" />
-                <span>اقدامات فوری و نیازمند توجه</span>
-              </h4>
-              <span className="px-2 py-0.5 bg-amber-500/15 text-amber-600 dark:text-amber-400 text-[10px] font-black rounded-lg">
-                {(openNcrsCount + pendingMrsCount + pendingLettersCount + unresolvedProblemsCount)} مورد
-              </span>
-            </div>
-
-            {/* Alert Item 1: Open NCRs */}
-            <div 
-              onClick={() => setActiveDrilldown('QC')}
-              className="p-3 bg-red-50/70 dark:bg-red-950/20 rounded-xl border border-red-200/60 dark:border-red-900/40 flex items-center justify-between cursor-pointer hover:bg-red-100/60 transition-colors"
-            >
-              <div className="flex items-center gap-2.5">
-                <AlertTriangle size={16} className="text-red-600 flex-shrink-0" />
-                <div>
-                  <span className="text-xs font-black text-red-900 dark:text-red-200 block">عدم انطباق‌های کیفی (NCR)</span>
-                  <span className="text-[10px] font-medium text-red-700 dark:text-red-400">{openNcrsCount} مورد در انتظار رفع نقص یا پاسخ</span>
-                </div>
-              </div>
-              <ChevronLeft size={15} className="text-red-500" />
-            </div>
-
-            {/* Alert Item 2: Pending MRS */}
-            <div 
-              onClick={() => setActiveDrilldown('MATERIALS')}
-              className="p-3 bg-amber-50/70 dark:bg-amber-950/20 rounded-xl border border-amber-200/60 dark:border-amber-900/40 flex items-center justify-between cursor-pointer hover:bg-amber-100/60 transition-colors"
-            >
-              <div className="flex items-center gap-2.5">
-                <Layers size={16} className="text-amber-600 flex-shrink-0" />
-                <div>
-                  <span className="text-xs font-black text-amber-900 dark:text-amber-200 block">تقاضای خرید مصالح (MRS)</span>
-                  <span className="text-[10px] font-medium text-amber-700 dark:text-amber-400">{pendingMrsCount} مورد در صف بررسی و استعلام</span>
-                </div>
-              </div>
-              <ChevronLeft size={15} className="text-amber-500" />
-            </div>
-
-            {/* Alert Item 3: Secretariat Letters */}
-            <div 
-              onClick={() => setActiveDrilldown('COMMUNICATIONS')}
-              className="p-3 bg-blue-50/70 dark:bg-blue-950/20 rounded-xl border border-blue-200/60 dark:border-blue-900/40 flex items-center justify-between cursor-pointer hover:bg-blue-100/60 transition-colors"
-            >
-              <div className="flex items-center gap-2.5">
-                <FileText size={16} className="text-blue-600 flex-shrink-0" />
-                <div>
-                  <span className="text-xs font-black text-blue-900 dark:text-blue-200 block">مکاتبات بدون پاسخ</span>
-                  <span className="text-[10px] font-medium text-blue-700 dark:text-blue-400">{pendingLettersCount} نامه نیازمند اقدام در دبیرخانه</span>
-                </div>
-              </div>
-              <ChevronLeft size={15} className="text-blue-500" />
-            </div>
-          </div>
-
-        </div>
+          </CardContent>
+        </Card>
       </div>
 
-      {/* 4. Multi-Discipline Subsystem Modules Detailed Matrix */}
-      <div className="bg-white dark:bg-stone-900 rounded-[2rem] p-6 md:p-8 border border-stone-200/80 dark:border-stone-800 shadow-sm space-y-6">
-        
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-stone-100 dark:border-stone-800 pb-5">
-          <div>
-            <h3 className="font-black text-xl text-stone-900 dark:text-stone-100">
-              ماتریس داده‌ها و بخش‌های تخصصی پروژه
-            </h3>
-            <p className="text-xs text-stone-400 dark:text-stone-500 font-bold mt-1">
-              دسترسی سریع به جزئیات ثبت‌شده در ماژول‌های فنی، کیفی، ایمنی، مالی و اداری
-            </p>
-          </div>
+      {/* Row 4: Operational Disciplines (1 col) + Milestones/Statements Table (2 cols) + Status/DCC/Weather Feed (1 col) */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-4">
+        {/* Column 1: 6 Operational Disciplines (TeamOnDuty style) */}
+        <Card className="lg:col-span-1 flex flex-col">
+          <CardHeader className="border-b border-border pb-3">
+            <CardTitle>واحدهای اجرایی پروژه</CardTitle>
+            <CardDescription>مشاهده جزئیات تحلیلی هر بخش</CardDescription>
+          </CardHeader>
+          <CardContent className="divide-y divide-border p-0 flex-1">
+            {operationalDisciplines.map((disc) => (
+              <div
+                key={disc.id}
+                onClick={() => setActiveDrilldown(disc.id)}
+                className="group flex items-center justify-between gap-2.5 px-4 py-2.5 transition-colors hover:bg-muted/50 cursor-pointer"
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/40 text-foreground">
+                    {disc.icon}
+                  </div>
+                  <div className="min-w-0">
+                    <p className="truncate text-xs font-medium text-foreground">{disc.title}</p>
+                    <p className="truncate text-[11px] text-muted-foreground">{disc.subtitle}</p>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <span
+                    className={`font-mono text-xs font-medium tabular-nums ${
+                      disc.statusTone === 'positive'
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : disc.statusTone === 'negative'
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-foreground'
+                    }`}
+                  >
+                    {disc.metric}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      navigateToModule(disc.moduleTab);
+                    }}
+                    className="flex size-6 items-center justify-center rounded-md text-muted-foreground opacity-60 transition-opacity hover:bg-accent hover:text-foreground group-hover:opacity-100"
+                    title={`ورود به بخش ${disc.title}`}
+                  >
+                    <ArrowUpLeft size={13} strokeWidth={1.5} />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
 
-          {/* Quick Section Filter */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            {[
-              { id: 'ALL', label: 'همه بخش‌ها' },
-              { id: 'TECHNICAL', label: 'دفتر فنی و مالی' },
-              { id: 'QUALITY', label: 'کنترل کیفیت' },
-              { id: 'HSE', label: 'ایمنی و HSE' },
-              { id: 'EXECUTION', label: 'اجرا و کارگاه' },
-              { id: 'COMMUNICATIONS', label: 'مکاتبات و ادعاها' }
-            ].map(tab => (
+        {/* Column 2-3: Milestones & Statements Table (RecentConversations style) */}
+        <Card className="lg:col-span-2 flex flex-col">
+          <CardHeader className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between border-b border-border pb-3">
+            <div>
+              <CardTitle>
+                {tableTab === 'MILESTONES' ? 'فعالیت‌های کلیدی برنامه زمان‌بندی' : 'آخرین صورت‌وضعیت‌های ثبت‌شده'}
+              </CardTitle>
+              <CardDescription>
+                {tableTab === 'MILESTONES'
+                  ? 'کلیک روی هر ردیف جهت مشاهده بازه زمانی و وزن فعالیت'
+                  : 'فهرست جدیدترین صورت‌وضعیت‌های مالی و کارکرد پروژه'}
+              </CardDescription>
+            </div>
+            <div className="inline-flex rounded-lg border border-border bg-muted/40 p-0.5 self-start sm:self-auto">
               <button
-                key={tab.id}
-                onClick={() => setActiveQuickTab(tab.id as any)}
-                className={`px-3 py-1.5 text-xs font-bold rounded-xl transition-all ${
-                  activeQuickTab === tab.id
-                    ? 'bg-amber-500 text-stone-950 font-black shadow-sm'
-                    : 'bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300 hover:bg-stone-200 dark:hover:bg-stone-700'
+                type="button"
+                onClick={() => setTableTab('MILESTONES')}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                  tableTab === 'MILESTONES'
+                    ? 'bg-background text-foreground shadow-2xs'
+                    : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
-                {tab.label}
+                فعالیت‌ها ({projPlanningActivities.length.toLocaleString('fa-IR')})
               </button>
-            ))}
-          </div>
-        </div>
+              <button
+                type="button"
+                onClick={() => setTableTab('STATEMENTS')}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                  tableTab === 'STATEMENTS'
+                    ? 'bg-background text-foreground shadow-2xs'
+                    : 'text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                صورت‌وضعیت‌ها ({projectStatementsList.length.toLocaleString('fa-IR')})
+              </button>
+            </div>
+          </CardHeader>
 
-        {/* Subsystem Cards Grid */}
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-          
-          {/* Card 1: Technical Office */}
-          {(activeQuickTab === 'ALL' || activeQuickTab === 'TECHNICAL') && (
-            <div className="bg-stone-50 dark:bg-stone-800/50 rounded-2xl p-5 border border-stone-200/70 dark:border-stone-700/60 flex flex-col justify-between space-y-4">
-              <div>
-                <div className="flex items-center justify-between mb-3">
-                  <div className="flex items-center gap-2">
-                    <div className="p-2 bg-amber-500/10 text-amber-600 dark:text-amber-400 rounded-xl">
-                      <FileSignature size={18} />
-                    </div>
-                    <div>
-                      <h4 className="text-sm font-black text-stone-900 dark:text-stone-100">دفتر فنی و صورت‌وضعیت‌ها</h4>
-                      <span className="text-[10px] text-stone-400 font-bold">برآورد، ریزمتره و صورت‌جلسات</span>
-                    </div>
-                  </div>
-                  <span className="text-xs font-black text-amber-600">
-                    {statements.filter(s => String(s.projectId) === String(selectedProjectId)).length + cbsStatements.filter(s => String(s.projectId) === String(selectedProjectId)).length} ص.وضعیت
+          <CardContent className="flex-1 p-0 overflow-x-auto">
+            {tableTab === 'MILESTONES' ? (
+              projPlanningActivities.length === 0 ? (
+                <div className="flex h-52 flex-col items-center justify-center gap-2 p-6 text-center">
+                  <Calendar size={22} strokeWidth={1.5} className="text-muted-foreground" />
+                  <p className="text-xs font-medium text-foreground">هنوز فعالیتی در برنامه زمان‌بندی ثبت نشده است</p>
+                  <Button type="button" variant="outline" size="sm" onClick={() => navigateToModule('planning')}>
+                    تعریف برنامه زمان‌بندی
+                  </Button>
+                </div>
+              ) : (
+                <table className="w-full text-right text-xs">
+                  <thead>
+                    <tr className="border-b border-border bg-muted/30 text-muted-foreground">
+                      <th className="px-4 py-2.5 font-medium">شرح فعالیت</th>
+                      <th className="px-3 py-2.5 font-medium text-center">وزن</th>
+                      <th className="px-3 py-2.5 font-medium text-center">پیشرفت</th>
+                      <th className="px-4 py-2.5 font-medium text-left">وضعیت</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {projPlanningActivities.slice(0, 6).map((act) => {
+                      const prog = Number(act.actualProgress ?? 0);
+                      const isSelected = selectedMilestone === act.id;
+                      return (
+                        <React.Fragment key={act.id}>
+                          <tr
+                            onClick={() => setSelectedMilestone(isSelected ? null : act.id)}
+                            className="cursor-pointer transition-colors hover:bg-muted/40"
+                          >
+                            <td className="px-4 py-2.5 font-medium text-foreground max-w-[240px] truncate">
+                              {act.code ? `${act.code} · ` : ''}
+                              {act.title}
+                            </td>
+                            <td className="px-3 py-2.5 text-center font-mono tabular-nums text-muted-foreground">
+                              {Number(act.weightPercent || 0).toLocaleString('fa-IR')}٪
+                            </td>
+                            <td className="px-3 py-2.5">
+                              <div className="flex items-center justify-center gap-2">
+                                <div className="h-1.5 w-16 overflow-hidden rounded-full bg-muted">
+                                  <div
+                                    className="h-full rounded-full bg-foreground"
+                                    style={{ width: `${Math.min(100, Math.max(0, prog))}%` }}
+                                  />
+                                </div>
+                                <span className="font-mono tabular-nums text-foreground">
+                                  {prog.toLocaleString('fa-IR')}٪
+                                </span>
+                              </div>
+                            </td>
+                            <td className="px-4 py-2.5 text-left">
+                              <Badge variant={prog >= 100 ? 'success' : prog > 0 ? 'secondary' : 'outline'}>
+                                {prog >= 100 ? 'تکمیل‌شده' : prog > 0 ? 'در حال اجرا' : 'شروع‌نشده'}
+                              </Badge>
+                            </td>
+                          </tr>
+                          {isSelected && (
+                            <tr className="bg-muted/25">
+                              <td colSpan={4} className="px-4 py-2 text-[11px] text-muted-foreground">
+                                شروع برنامه‌ای: <strong className="text-foreground">{act.baselineStartDate || '---'}</strong> · پایان برنامه‌ای:{' '}
+                                <strong className="text-foreground">{act.baselineEndDate || '---'}</strong> · وزن فعالیت:{' '}
+                                <strong className="text-foreground">{Number(act.weightPercent || 0).toLocaleString('fa-IR')}٪</strong>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )
+            ) : projectStatementsList.length === 0 ? (
+              <div className="flex h-52 flex-col items-center justify-center gap-2 p-6 text-center">
+                <FileText size={22} strokeWidth={1.5} className="text-muted-foreground" />
+                <p className="text-xs font-medium text-foreground">صورت‌وضعیتی برای این پروژه ثبت نشده است</p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => navigateToModule(isCBS ? 'cbs-statements' : 'statements')}
+                >
+                  ثبت صورت‌وضعیت جدید
+                </Button>
+              </div>
+            ) : (
+              <table className="w-full text-right text-xs">
+                <thead>
+                  <tr className="border-b border-border bg-muted/30 text-muted-foreground">
+                    <th className="px-4 py-2.5 font-medium">شماره / عنوان</th>
+                    <th className="px-3 py-2.5 font-medium">تاریخ</th>
+                    <th className="px-3 py-2.5 font-medium text-left">مبلغ کارکرد</th>
+                    <th className="px-4 py-2.5 font-medium text-left">وضعیت</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {projectStatementsList.map((stmt: any, idx: number) => {
+                    const amount = Number(
+                      stmt.finalTotalAmount ??
+                        stmt.totalAmount ??
+                        stmt.cumulativeAmount ??
+                        stmt.grossAmount ??
+                        0,
+                    );
+                    const statusRaw = String(stmt.status || stmt.workflowStatus || '').toUpperCase();
+                    const isApproved = statusRaw.includes('APPROV') || statusRaw === 'FINAL';
+                    return (
+                      <tr
+                        key={stmt.id || idx}
+                        onClick={() => setActiveDrilldown('FINANCIAL')}
+                        className="cursor-pointer transition-colors hover:bg-muted/40"
+                      >
+                        <td className="px-4 py-2.5 font-medium text-foreground">
+                          {stmt.title || `صورت‌وضعیت شماره ${stmt.number || idx + 1}`}
+                        </td>
+                        <td className="px-3 py-2.5 font-mono tabular-nums text-muted-foreground">
+                          {stmt.date || stmt.periodEndDate || '---'}
+                        </td>
+                        <td className="px-3 py-2.5 text-left font-mono tabular-nums text-foreground">
+                          {formatCurrency(amount)}
+                        </td>
+                        <td className="px-4 py-2.5 text-left">
+                          <Badge variant={isApproved ? 'success' : 'secondary'}>
+                            {isApproved ? 'مصوب' : 'در جریان'}
+                          </Badge>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </CardContent>
+
+          <CardFooter className="border-t border-border p-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              fullWidth
+              rightIcon={<ArrowUpLeft size={14} strokeWidth={1.5} />}
+              onClick={() =>
+                navigateToModule(
+                  tableTab === 'MILESTONES' ? 'planning' : isCBS ? 'cbs-statements' : 'statements',
+                )
+              }
+            >
+              {tableTab === 'MILESTONES' ? 'مشاهده کامل برنامه زمان‌بندی و کنترل پروژه' : 'مشاهده کامل دفتر فنی و صورت‌وضعیت‌ها'}
+            </Button>
+          </CardFooter>
+        </Card>
+
+        {/* Column 4: Alerts, DCC Archive & Site Weather Feed (SupportActivity style) */}
+        <Card className="lg:col-span-1 flex flex-col">
+          <CardHeader className="border-b border-border pb-3">
+            <CardTitle>پایش کارگاه و آرشیو فنی</CardTitle>
+            <CardDescription>آخرین وضعیت اقلیم، مدارک و هشدارها</CardDescription>
+          </CardHeader>
+          <CardContent className="divide-y divide-border p-0 flex-1">
+            {/* Weather & Site Condition */}
+            <div className="flex items-start gap-2.5 px-4 py-3">
+              <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/40 text-foreground">
+                <CloudSun size={15} strokeWidth={1.5} />
+              </div>
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-foreground">{weatherLabel}</span>
+                  <span className="font-mono text-xs font-medium tabular-nums text-foreground" dir="ltr">
+                    {tempLabel}
                   </span>
                 </div>
-
-                <div className="space-y-2 text-xs font-bold text-stone-600 dark:text-stone-300">
-                  <div className="flex justify-between py-1 border-b border-stone-200/50 dark:border-stone-700/40">
-                    <span>آیتم‌های برآورد اولیه:</span>
-                    <span className="font-mono text-stone-900 dark:text-stone-100">
-                      {estimates.filter(e => String(e.projectId) === String(selectedProjectId)).length} ردیف
-                    </span>
-                  </div>
-                  <div className="flex justify-between py-1 border-b border-stone-200/50 dark:border-stone-700/40">
-                    <span>صورت‌جلسات کارکرد:</span>
-                    <span className="font-mono text-stone-900 dark:text-stone-100">
-                      {minutes.filter(m => String(m.projectId) === String(selectedProjectId)).length} صورت‌جلسه
-                    </span>
-                  </div>
-                  <div className="flex justify-between py-1">
-                    <span>تغییر مقادیر ۲۵٪ (Variations):</span>
-                    <span className="font-mono text-stone-900 dark:text-stone-100">
-                      {variations.filter(v => String(v.projectId) === String(selectedProjectId)).length} ابلاغیه
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2 pt-2">
-                <button
-                  onClick={() => navigateToModule('technical-office')}
-                  className="flex-1 py-2 px-3 bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-300 text-xs font-black rounded-xl transition-colors text-center"
-                >
-                  ورود به دفتر فنی
-                </button>
-                <button
-                  onClick={() => setActiveDrilldown('FINANCIAL')}
-                  className="p-2 bg-stone-200 dark:bg-stone-700 hover:bg-stone-300 rounded-xl text-stone-700 dark:text-stone-200"
-                  title="مشاهده ریز اطلاعات"
-                >
-                  <Eye size={15} />
-                </button>
+                <p className="truncate text-[11px] text-muted-foreground">{windLabel}</p>
               </div>
             </div>
-          )}
 
-          {/* Card 2: Quality Control */}
-          {(activeQuickTab === 'ALL' || activeQuickTab === 'QUALITY') && (
-            <div className="bg-stone-50 dark:bg-stone-800/50 rounded-2xl p-5 border border-stone-200/70 dark:border-stone-700/60 flex flex-col justify-between space-y-4">
-              <div>
-                <div className="flex items-center justify-between mb-3">
-                  <div className="flex items-center gap-2">
-                    <div className="p-2 bg-blue-500/10 text-blue-600 dark:text-blue-400 rounded-xl">
-                      <ClipboardCheck size={18} />
-                    </div>
-                    <div>
-                      <h4 className="text-sm font-black text-stone-900 dark:text-stone-100">کنترل کیفیت و آزمایشگاه</h4>
-                      <span className="text-[10px] text-stone-400 font-bold">RFI، آزمایش‌های مقاومت و NCR</span>
-                    </div>
-                  </div>
-                  <span className="text-xs font-black text-blue-600">{qcApprovalRate}٪ قبولی</span>
-                </div>
-
-                <div className="space-y-2 text-xs font-bold text-stone-600 dark:text-stone-300">
-                  <div className="flex justify-between py-1 border-b border-stone-200/50 dark:border-stone-700/40">
-                    <span>درخواست‌های بازرسی RFI:</span>
-                    <span className="font-mono text-stone-900 dark:text-stone-100">{projectQcInspections.length} مورد</span>
-                  </div>
-                  <div className="flex justify-between py-1 border-b border-stone-200/50 dark:border-stone-700/40">
-                    <span>آزمایش‌های بتن و خاک:</span>
-                    <span className="font-mono text-stone-900 dark:text-stone-100">{projectLabTests.length} نتیجه ثبت‌شده</span>
-                  </div>
-                  <div className="flex justify-between py-1">
-                    <span>گزارش عدم انطباق (NCR):</span>
-                    <span className={`font-mono ${openNcrsCount > 0 ? "text-red-500 font-black" : "text-stone-900 dark:text-stone-100"}`}>
-                      {projectNcrs.length} کل ({openNcrsCount} باز)
-                    </span>
-                  </div>
-                </div>
+            {/* DCC Archive Status */}
+            <div
+              onClick={() => navigateToModule('dcc')}
+              className="flex items-start gap-2.5 px-4 py-3 transition-colors hover:bg-muted/50 cursor-pointer"
+            >
+              <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/40 text-foreground">
+                <FolderArchive size={15} strokeWidth={1.5} />
               </div>
-
-              <div className="flex items-center gap-2 pt-2">
-                <button
-                  onClick={() => navigateToModule('quality-control')}
-                  className="flex-1 py-2 px-3 bg-blue-500/15 hover:bg-blue-500/25 text-blue-800 dark:text-blue-300 text-xs font-black rounded-xl transition-colors text-center"
-                >
-                  ورود به کنترل کیفیت
-                </button>
-                <button
-                  onClick={() => setActiveDrilldown('QC')}
-                  className="p-2 bg-stone-200 dark:bg-stone-700 hover:bg-stone-300 rounded-xl text-stone-700 dark:text-stone-200"
-                  title="مشاهده ریز اطلاعات"
-                >
-                  <Eye size={15} />
-                </button>
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-foreground">آرشیو مدارک مهندسی (DCC)</span>
+                  <Badge variant="outline" className="font-mono text-[10px]">
+                    {dccSummary.totalCount.toLocaleString('fa-IR')} سند
+                  </Badge>
+                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  {dccSummary.ifcCount.toLocaleString('fa-IR')} نقشه IFC · آمادگی ازبیلت{' '}
+                  {dccSummary.asBuiltReadinessPercent.toLocaleString('fa-IR')}٪
+                </p>
+                {dccSummary.overdueSlaCount > 0 && (
+                  <p className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                    {dccSummary.overdueSlaCount.toLocaleString('fa-IR')} مدرک دارای تاخیر SLA
+                  </p>
+                )}
               </div>
             </div>
-          )}
 
-          {/* Card 3: HSE */}
-          {(activeQuickTab === 'ALL' || activeQuickTab === 'HSE') && (
-            <div className="bg-stone-50 dark:bg-stone-800/50 rounded-2xl p-5 border border-stone-200/70 dark:border-stone-700/60 flex flex-col justify-between space-y-4">
-              <div>
-                <div className="flex items-center justify-between mb-3">
-                  <div className="flex items-center gap-2">
-                    <div className="p-2 bg-red-500/10 text-red-600 dark:text-red-400 rounded-xl">
-                      <Shield size={18} />
-                    </div>
-                    <div>
-                      <h4 className="text-sm font-black text-stone-900 dark:text-stone-100">ایمنی، بهداشت و محیط زیست</h4>
-                      <span className="text-[10px] text-stone-400 font-bold">مجوزهای کار PTW و گزارش حوادث</span>
-                    </div>
-                  </div>
-                  <span className="text-xs font-black text-red-600">نمره {safetyScore}/۱۰۰</span>
-                </div>
-
-                <div className="space-y-2 text-xs font-bold text-stone-600 dark:text-stone-300">
-                  <div className="flex justify-between py-1 border-b border-stone-200/50 dark:border-stone-700/40">
-                    <span>مجوزهای کار گرم و ارتفاع:</span>
-                    <span className="font-mono text-stone-900 dark:text-stone-100">{allProjectPermits.length} مجوز</span>
-                  </div>
-                  <div className="flex justify-between py-1 border-b border-stone-200/50 dark:border-stone-700/40">
-                    <span>حوادث و شبه‌حوادث:</span>
-                    <span className="font-mono text-emerald-600 font-black">
-                      {projectIncidents.length === 0 ? "صفر (ایمن)" : `${projectIncidents.length} مورد`}
-                    </span>
-                  </div>
-                  <div className="flex justify-between py-1">
-                    <span>انطباق چک‌لیست‌های زیست‌محیطی:</span>
-                    <span className="font-mono text-stone-900 dark:text-stone-100">{allProjectPermits.length > 0 ? 'تایید شده' : 'ثبت نشده'}</span>
-                  </div>
-                </div>
+            {/* Site Obstacles & Open NCRs */}
+            <div
+              onClick={() => setActiveDrilldown(openNcrsCount > 0 ? 'QC' : 'EXECUTION')}
+              className="flex items-start gap-2.5 px-4 py-3 transition-colors hover:bg-muted/50 cursor-pointer"
+            >
+              <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/40 text-foreground">
+                <AlertTriangle size={15} strokeWidth={1.5} />
               </div>
-
-              <div className="flex items-center gap-2 pt-2">
-                <button
-                  onClick={() => navigateToModule('hse')}
-                  className="flex-1 py-2 px-3 bg-red-500/15 hover:bg-red-500/25 text-red-800 dark:text-red-300 text-xs font-black rounded-xl transition-colors text-center"
-                >
-                  ورود به ماژول HSE
-                </button>
-                <button
-                  onClick={() => setActiveDrilldown('HSE')}
-                  className="p-2 bg-stone-200 dark:bg-stone-700 hover:bg-stone-300 rounded-xl text-stone-700 dark:text-stone-200"
-                  title="مشاهده ریز اطلاعات"
-                >
-                  <Eye size={15} />
-                </button>
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-foreground">موانع و عدم‌انطباق‌ها</span>
+                  <Badge variant={unresolvedProblemsCount + openNcrsCount === 0 ? 'success' : 'warning'}>
+                    {(unresolvedProblemsCount + openNcrsCount).toLocaleString('fa-IR')} مورد
+                  </Badge>
+                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  {unresolvedProblemsCount.toLocaleString('fa-IR')} مانع کارگاهی · {openNcrsCount.toLocaleString('fa-IR')} عدم‌انطباق باز QC
+                </p>
               </div>
             </div>
-          )}
 
-          {/* Card 4: Execution & Daily Reports */}
-          {(activeQuickTab === 'ALL' || activeQuickTab === 'EXECUTION') && (
-            <div className="bg-stone-50 dark:bg-stone-800/50 rounded-2xl p-5 border border-stone-200/70 dark:border-stone-700/60 flex flex-col justify-between space-y-4">
-              <div>
-                <div className="flex items-center justify-between mb-3">
-                  <div className="flex items-center gap-2">
-                    <div className="p-2 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 rounded-xl">
-                      <HardHat size={18} />
-                    </div>
-                    <div>
-                      <h4 className="text-sm font-black text-stone-900 dark:text-stone-100">عملیات اجرایی و کارگاه</h4>
-                      <span className="text-[10px] text-stone-400 font-bold">گزارش روزانه، ماشین‌آلات و موانع</span>
-                    </div>
-                  </div>
-                  <span className="text-xs font-black text-indigo-600">{projectReports.length} گزارش</span>
-                </div>
-
-                <div className="space-y-2 text-xs font-bold text-stone-600 dark:text-stone-300">
-                  <div className="flex justify-between py-1 border-b border-stone-200/50 dark:border-stone-700/40">
-                    <span>آخرین گزارش کارگاه:</span>
-                    <span className="font-mono text-stone-900 dark:text-stone-100">{latestReport?.date || 'ثبت نشده'}</span>
-                  </div>
-                  <div className="flex justify-between py-1 border-b border-stone-200/50 dark:border-stone-700/40">
-                    <span>نیروهای انسانی حاضر:</span>
-                    <span className="font-mono text-stone-900 dark:text-stone-100">{laborCount} نفر</span>
-                  </div>
-                  <div className="flex justify-between py-1">
-                    <span>موانع اجرایی نیازمند حل:</span>
-                    <span className={`font-mono ${unresolvedProblemsCount > 0 ? "text-amber-600 font-black" : "text-emerald-600 font-black"}`}>
-                      {unresolvedProblemsCount === 0 ? "بدون مانع بحرانی" : `${unresolvedProblemsCount} مانع فعال`}
-                    </span>
-                  </div>
-                </div>
+            {/* Claims & Extension Requests */}
+            <div
+              onClick={() => navigateToModule('delay-claims')}
+              className="flex items-start gap-2.5 px-4 py-3 transition-colors hover:bg-muted/50 cursor-pointer"
+            >
+              <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/40 text-foreground">
+                <Clock size={15} strokeWidth={1.5} />
               </div>
-
-              <div className="flex items-center gap-2 pt-2">
-                <button
-                  onClick={() => navigateToModule('execution')}
-                  className="flex-1 py-2 px-3 bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-800 dark:text-indigo-300 text-xs font-black rounded-xl transition-colors text-center"
-                >
-                  ورود به بخش اجرا
-                </button>
-                <button
-                  onClick={() => setActiveDrilldown('EXECUTION')}
-                  className="p-2 bg-stone-200 dark:bg-stone-700 hover:bg-stone-300 rounded-xl text-stone-700 dark:text-stone-200"
-                  title="مشاهده ریز اطلاعات"
-                >
-                  <Eye size={15} />
-                </button>
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-foreground">پرونده تاخیرات و تمدید</span>
+                  <span className="font-mono text-xs font-medium tabular-nums text-foreground">
+                    {totalRequestedExtensionDays.toLocaleString('fa-IR')} روز
+                  </span>
+                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  {projectDelayClaims.length.toLocaleString('fa-IR')} پرونده تاخیر · {projectMeetings.length.toLocaleString('fa-IR')} صورت‌جلسه مصوب
+                </p>
               </div>
             </div>
-          )}
 
-          {/* Card 5: Materials & Logistics */}
-          {(activeQuickTab === 'ALL' || activeQuickTab === 'TECHNICAL') && (
-            <div className="bg-stone-50 dark:bg-stone-800/50 rounded-2xl p-5 border border-stone-200/70 dark:border-stone-700/60 flex flex-col justify-between space-y-4">
-              <div>
-                <div className="flex items-center justify-between mb-3">
-                  <div className="flex items-center gap-2">
-                    <div className="p-2 bg-violet-500/10 text-violet-600 dark:text-violet-400 rounded-xl">
-                      <Layers size={18} />
-                    </div>
-                    <div>
-                      <h4 className="text-sm font-black text-stone-900 dark:text-stone-100">تدارکات و زنجیره مصالح</h4>
-                      <span className="text-[10px] text-stone-400 font-bold">تقاضای خرید MRS و انبار MIV</span>
-                    </div>
-                  </div>
-                  <span className="text-xs font-black text-violet-600">{projectMiv.length} ورود به انبار</span>
-                </div>
-
-                <div className="space-y-2 text-xs font-bold text-stone-600 dark:text-stone-300">
-                  <div className="flex justify-between py-1 border-b border-stone-200/50 dark:border-stone-700/40">
-                    <span>درخواست‌های خرید MRS:</span>
-                    <span className="font-mono text-stone-900 dark:text-stone-100">{projectMrs.length} تقاضا</span>
-                  </div>
-                  <div className="flex justify-between py-1 border-b border-stone-200/50 dark:border-stone-700/40">
-                    <span>تقاضاهای در انتظار اقدام:</span>
-                    <span className={`font-mono ${pendingMrsCount > 0 ? "text-amber-600 font-black" : "text-stone-900 dark:text-stone-100"}`}>
-                      {pendingMrsCount} تقاضا
-                    </span>
-                  </div>
-                  <div className="flex justify-between py-1">
-                    <span>رسیدهای انبارداری MIV:</span>
-                    <span className="font-mono text-stone-900 dark:text-stone-100">{projectMiv.length} رسید</span>
-                  </div>
-                </div>
+            {/* Procurement Summary */}
+            <div
+              onClick={() => setActiveDrilldown('MATERIALS')}
+              className="flex items-start gap-2.5 px-4 py-3 transition-colors hover:bg-muted/50 cursor-pointer"
+            >
+              <div className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/40 text-foreground">
+                <Truck size={15} strokeWidth={1.5} />
               </div>
-
-              <div className="flex items-center gap-2 pt-2">
-                <button
-                  onClick={() => navigateToModule('materials')}
-                  className="flex-1 py-2 px-3 bg-violet-500/15 hover:bg-violet-500/25 text-violet-800 dark:text-violet-300 text-xs font-black rounded-xl transition-colors text-center"
-                >
-                  ورود به تدارکات مصالح
-                </button>
-                <button
-                  onClick={() => setActiveDrilldown('MATERIALS')}
-                  className="p-2 bg-stone-200 dark:bg-stone-700 hover:bg-stone-300 rounded-xl text-stone-700 dark:text-stone-200"
-                  title="مشاهده ریز اطلاعات"
-                >
-                  <Eye size={15} />
-                </button>
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-foreground">زنجیره تامین و انبار</span>
+                  <span className="font-mono text-xs font-medium tabular-nums text-foreground">
+                    {projectMiv.length.toLocaleString('fa-IR')} MIV
+                  </span>
+                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  {projectMrs.length.toLocaleString('fa-IR')} تقاضای خرید ({pendingMrsCount.toLocaleString('fa-IR')} در جریان)
+                </p>
               </div>
             </div>
-          )}
-
-          {/* Card 6: Communications, Secretariat & Claims */}
-          {(activeQuickTab === 'ALL' || activeQuickTab === 'COMMUNICATIONS') && (
-            <div className="bg-stone-50 dark:bg-stone-800/50 rounded-2xl p-5 border border-stone-200/70 dark:border-stone-700/60 flex flex-col justify-between space-y-4">
-              <div>
-                <div className="flex items-center justify-between mb-3">
-                  <div className="flex items-center gap-2">
-                    <div className="p-2 bg-pink-500/10 text-pink-600 dark:text-pink-400 rounded-xl">
-                      <MessageSquare size={18} />
-                    </div>
-                    <div>
-                      <h4 className="text-sm font-black text-stone-900 dark:text-stone-100">مکاتبات، جلسات و ادعاها</h4>
-                      <span className="text-[10px] text-stone-400 font-bold">دبیرخانه، صورتجلسات و لوایح تاخیرات</span>
-                    </div>
-                  </div>
-                  <span className="text-xs font-black text-pink-600">{projectMeetings.length} جلسه</span>
-                </div>
-
-                <div className="space-y-2 text-xs font-bold text-stone-600 dark:text-stone-300">
-                  <div className="flex justify-between py-1 border-b border-stone-200/50 dark:border-stone-700/40">
-                    <span>نامه‌های ثبت‌شده در دبیرخانه:</span>
-                    <span className="font-mono text-stone-900 dark:text-stone-100">{projectLetters.length} نامه</span>
-                  </div>
-                  <div className="flex justify-between py-1 border-b border-stone-200/50 dark:border-stone-700/40">
-                    <span>ادعاهای تمدید مدت (تاخیرات):</span>
-                    <span className="font-mono text-amber-600 font-black">
-                      {projectDelayClaims.length} ادعا ({totalRequestedExtensionDays} روز)
-                    </span>
-                  </div>
-                  <div className="flex justify-between py-1">
-                    <span>ادعاهای خسارت مالی:</span>
-                    <span className="font-mono text-stone-900 dark:text-stone-100">{projectLossClaims.length} مورد</span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2 pt-2">
-                <button
-                  onClick={() => navigateToModule('communications')}
-                  className="flex-1 py-2 px-3 bg-pink-500/15 hover:bg-pink-500/25 text-pink-800 dark:text-pink-300 text-xs font-black rounded-xl transition-colors text-center"
-                >
-                  ورود به مکاتبات
-                </button>
-                <button
-                  onClick={() => setActiveDrilldown('COMMUNICATIONS')}
-                  className="p-2 bg-stone-200 dark:bg-stone-700 hover:bg-stone-300 rounded-xl text-stone-700 dark:text-stone-200"
-                  title="مشاهده ریز اطلاعات"
-                >
-                  <Eye size={15} />
-                </button>
-              </div>
-            </div>
-          )}
-
-        </div>
-
-      </div>
-
-      {/* 5. Interactive Gantt / Milestone Phase Bar Preview */}
-      <div className="bg-white dark:bg-stone-900 rounded-[2rem] p-6 md:p-8 border border-stone-200/80 dark:border-stone-800 shadow-sm space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div>
-            <h3 className="font-black text-lg text-stone-900 dark:text-stone-100">
-              جبهه‌های کاری و مایل‌استون‌های اصلی پروژه
-            </h3>
-            <p className="text-xs text-stone-400 dark:text-stone-500 font-bold mt-1">
-              پیشرفت فازهای عملیاتی بر اساس ساختار اجرایی قرارداد (جهت مشاهده جزئیات بر روی هر فاز کلیک فرمایید)
-            </p>
-          </div>
-
-          <button
-            onClick={() => navigateToModule('planning')}
-            className="text-xs font-black text-amber-600 hover:text-amber-700 flex items-center gap-1.5 self-start sm:self-center"
-          >
-            <span>ورود به زمان‌بندی و گانت چارت</span>
-            <ChevronLeft size={16} />
-          </button>
-        </div>
-
-        <div className="space-y-3 pt-2">
-          {projPlanningActivities.length === 0 ? (
-            <div className="p-8 text-center bg-stone-50/60 dark:bg-stone-800/40 border border-dashed border-stone-200 dark:border-stone-700 rounded-2xl">
-              <p className="text-xs font-bold text-stone-400 dark:text-stone-500">
-                هنوز هیچ فعالیت یا مایل‌استونی در برنامه زمان‌بندی این پروژه ثبت نشده است.
-              </p>
-            </div>
-          ) : (
-            projPlanningActivities.map((act) => {
-              const prog = Number(act.actualProgress) || 0;
-              const isSelected = selectedMilestone === act.id;
-              return (
-                <div
-                  key={act.id}
-                  onClick={() => setSelectedMilestone(isSelected ? null : act.id)}
-                  className={`p-4 rounded-2xl border transition-all cursor-pointer ${
-                    isSelected
-                      ? 'bg-amber-50/60 dark:bg-stone-800 border-amber-400 ring-2 ring-amber-500/20'
-                      : 'bg-stone-50/60 dark:bg-stone-800/40 border-stone-200/60 dark:border-stone-700/40 hover:bg-stone-100/60'
-                  }`}
-                >
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-2">
-                    <div className="flex items-center gap-2">
-                      <span className={`w-2.5 h-2.5 rounded-full ${prog >= 100 ? 'bg-emerald-500' : prog > 0 ? 'bg-amber-500' : 'bg-slate-400'}`}></span>
-                      <span className="text-xs font-black text-stone-900 dark:text-stone-100">
-                        {act.code ? `${act.code} - ` : ''}{act.title}
-                      </span>
-                    </div>
-                    <span className={`text-xs font-mono font-black px-2.5 py-0.5 rounded-lg ${
-                      prog >= 100
-                        ? 'text-emerald-600 bg-emerald-50 dark:bg-emerald-950/40'
-                        : prog > 0
-                        ? 'text-amber-600 bg-amber-50 dark:bg-amber-950/40'
-                        : 'text-stone-500 bg-stone-200/60 dark:bg-stone-800'
-                    }`}>
-                      {prog.toLocaleString('fa-IR')}٪ پیشرفت
-                    </span>
-                  </div>
-
-                  <div className="w-full bg-stone-200 dark:bg-stone-700 h-2 rounded-full overflow-hidden">
-                    <div
-                      className={`${prog >= 100 ? 'bg-emerald-500' : prog > 0 ? 'bg-amber-500' : 'bg-slate-400/40'} h-full rounded-full transition-all`}
-                      style={{ width: `${Math.min(100, Math.max(0, prog))}%` }}
-                    ></div>
-                  </div>
-
-                  {isSelected && (
-                    <p className="mt-3 pt-3 border-t border-stone-200/60 dark:border-stone-700/60 text-xs text-stone-600 dark:text-stone-300 font-bold animate-fadeIn">
-                      شروع برنامه‌ای: {act.baselineStartDate || '---'} | پایان برنامه‌ای: {act.baselineEndDate || '---'} | وزن فعالیت: {act.weightPercent || 0}٪
-                    </p>
-                  )}
-                </div>
-              );
-            })
-          )}
-        </div>
+          </CardContent>
+        </Card>
       </div>
 
       {/* 6. Universal Interactive Drilldown Modal */}
-      {activeDrilldown && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-fadeIn">
-          <div className="bg-white dark:bg-stone-900 rounded-[2rem] border border-stone-200 dark:border-stone-800 shadow-2xl w-full max-w-4xl max-h-[85vh] flex flex-col overflow-hidden animate-scaleUp">
-            
-            {/* Modal Header */}
-            <div className="p-6 border-b border-stone-200 dark:border-stone-800 flex items-center justify-between bg-stone-50 dark:bg-stone-850">
+      <AnimatePresence>
+        {activeDrilldown && (
+          <motion.div
+            variants={MODAL_OVERLAY_VARIANTS}
+            initial="hidden"
+            animate="visible"
+            exit="exit"
+            onClick={() => setActiveDrilldown(null)}
+            className="fixed inset-0 bg-black/45 dark:bg-black/65 backdrop-blur-[2px] z-50 flex items-center justify-center p-4"
+          >
+            <motion.div
+              variants={MODAL_CONTENT_VARIANTS}
+              initial="hidden"
+              animate="visible"
+              exit="exit"
+              onClick={(e) => e.stopPropagation()}
+              className="bg-card text-card-foreground rounded-xl border border-border shadow-xl w-full max-w-4xl max-h-[85vh] flex flex-col overflow-hidden"
+            >
+              
+              {/* Modal Header */}
+              <div className="p-5 border-b border-border flex items-center justify-between bg-muted/30">
               <div className="flex items-center gap-3">
-                <div className="p-2.5 bg-amber-500 text-stone-950 rounded-xl font-black">
-                  {activeDrilldown === 'PROGRESS' && <TrendingUp size={20} />}
-                  {activeDrilldown === 'FINANCIAL' && <Wallet size={20} />}
-                  {activeDrilldown === 'QC' && <ClipboardCheck size={20} />}
-                  {activeDrilldown === 'HSE' && <Shield size={20} />}
-                  {activeDrilldown === 'EXECUTION' && <HardHat size={20} />}
-                  {activeDrilldown === 'MATERIALS' && <Layers size={20} />}
-                  {activeDrilldown === 'COMMUNICATIONS' && <MessageSquare size={20} />}
+                <div className="p-2.5 bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 rounded-lg">
+                  {activeDrilldown === 'PROGRESS' && <TrendingUp size={18} strokeWidth={1.5} />}
+                  {activeDrilldown === 'FINANCIAL' && <Wallet size={18} strokeWidth={1.5} />}
+                  {activeDrilldown === 'QC' && <ClipboardCheck size={18} strokeWidth={1.5} />}
+                  {activeDrilldown === 'HSE' && <Shield size={18} strokeWidth={1.5} />}
+                  {activeDrilldown === 'EXECUTION' && <HardHat size={18} strokeWidth={1.5} />}
+                  {activeDrilldown === 'MATERIALS' && <Layers size={18} strokeWidth={1.5} />}
+                  {activeDrilldown === 'COMMUNICATIONS' && <MessageSquare size={18} strokeWidth={1.5} />}
                 </div>
                 <div>
-                  <h3 className="font-black text-lg text-stone-900 dark:text-stone-100">
+                  <h3 className="font-bold text-base md:text-lg text-zinc-900 dark:text-zinc-50 tracking-tight">
                     {activeDrilldown === 'PROGRESS' && "جزئیات تحلیل پیشرفت فیزیکی و EVM"}
                     {activeDrilldown === 'FINANCIAL' && "جزئیات جذب بودجه و صورت‌وضعیت‌ها"}
                     {activeDrilldown === 'QC' && "گزارش‌های بازرسی کیفیت (RFI) و عدم انطباق (NCR)"}
@@ -1984,40 +1999,43 @@ export default function Dashboard({ onNavigate }: DashboardProps) {
                     {activeDrilldown === 'MATERIALS' && "درخواست‌های خرید MRS و رسیدهای انبار MIV"}
                     {activeDrilldown === 'COMMUNICATIONS' && "مکاتبات دبیرخانه، جلسات و ادعاها"}
                   </h3>
-                  <span className="text-xs text-stone-400 font-bold">پروژه: {currentProject.title}</span>
+                  <span className="text-xs text-zinc-500 dark:text-zinc-400 font-normal">پروژه: {currentProject.title}</span>
                 </div>
               </div>
 
-              <button
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
                 onClick={() => setActiveDrilldown(null)}
-                className="p-2 text-stone-400 hover:text-stone-600 dark:hover:text-stone-200 rounded-xl hover:bg-stone-200 dark:hover:bg-stone-800 transition-colors"
+                aria-label="بستن"
               >
-                <X size={20} />
-              </button>
+                <X size={18} strokeWidth={1.5} />
+              </Button>
             </div>
 
             {/* Modal Body */}
-            <div className="p-6 overflow-y-auto space-y-4 text-xs font-bold">
+            <div className="p-6 overflow-y-auto space-y-4 text-xs font-medium tabular-nums">
               
               {/* Progress Detail */}
               {activeDrilldown === 'PROGRESS' && (
                 <div className="space-y-4">
-                  <div className="grid grid-cols-3 gap-4 text-center">
-                    <div className="p-4 bg-emerald-50 dark:bg-emerald-950/30 rounded-2xl border border-emerald-200/50">
-                      <span className="text-stone-500 block mb-1">پیشرفت واقعی</span>
-                      <span className="text-2xl font-black text-emerald-600">{calculatedProgress}٪</span>
+                  <div className="grid grid-cols-3 gap-3 text-center">
+                    <div className="p-4 bg-emerald-500/10 rounded-xl border border-emerald-500/20">
+                      <span className="text-zinc-500 dark:text-zinc-400 block mb-1">پیشرفت واقعی</span>
+                      <span className="text-2xl font-bold text-emerald-600 dark:text-emerald-400 font-mono">{calculatedProgress}٪</span>
                     </div>
-                    <div className="p-4 bg-stone-100 dark:bg-stone-800 rounded-2xl">
-                      <span className="text-stone-500 block mb-1">پیشرفت برنامه‌ای</span>
-                      <span className="text-2xl font-black text-stone-700 dark:text-stone-300">{plannedProgress}٪</span>
+                    <div className="p-4 bg-zinc-100/80 dark:bg-white/[0.04] rounded-xl border border-zinc-200/70 dark:border-white/[0.08]">
+                      <span className="text-zinc-500 dark:text-zinc-400 block mb-1">پیشرفت برنامه‌ای</span>
+                      <span className="text-2xl font-bold text-zinc-800 dark:text-zinc-100 font-mono">{plannedProgress}٪</span>
                     </div>
-                    <div className="p-4 bg-amber-50 dark:bg-amber-950/30 rounded-2xl border border-amber-200/50">
-                      <span className="text-stone-500 block mb-1">شاخص زمانی SPI</span>
-                      <span className="text-2xl font-black text-amber-600">{spi.toFixed(2)}</span>
+                    <div className="p-4 bg-amber-500/10 rounded-xl border border-amber-500/20">
+                      <span className="text-zinc-500 dark:text-zinc-400 block mb-1">شاخص زمانی SPI</span>
+                      <span className="text-2xl font-bold text-amber-600 dark:text-amber-400 font-mono">{spi.toFixed(2)}</span>
                     </div>
                   </div>
 
-                  <p className="text-stone-600 dark:text-stone-300 leading-relaxed">
+                  <p className="text-zinc-600 dark:text-zinc-300 leading-relaxed font-normal">
                     منحنی اس پروژه نشان‌دهنده تطابق قابل قبول بین جبهه‌های فعال کاری و برنامه زمان‌بندی مبنا (Baseline) است. کلیه فعالیت‌های مسیر بحرانی به موقع رصد می‌گردند.
                   </p>
                 </div>
@@ -2026,31 +2044,31 @@ export default function Dashboard({ onNavigate }: DashboardProps) {
               {/* Financial Detail */}
               {activeDrilldown === 'FINANCIAL' && (
                 <div className="space-y-4">
-                  <div className="grid grid-cols-3 gap-4 text-center">
-                    <div className="p-4 bg-stone-100 dark:bg-stone-800 rounded-2xl">
-                      <span className="text-stone-500 block mb-1">مبلغ کل پیمان</span>
-                      <span className="text-sm font-black text-stone-900 dark:text-stone-100">{formatCurrency(calculatedBudget)}</span>
+                  <div className="grid grid-cols-3 gap-3 text-center">
+                    <div className="p-4 bg-zinc-100/80 dark:bg-white/[0.04] rounded-xl border border-zinc-200/70 dark:border-white/[0.08]">
+                      <span className="text-zinc-500 dark:text-zinc-400 block mb-1">مبلغ کل پیمان</span>
+                      <span className="text-sm font-bold text-zinc-900 dark:text-zinc-50">{formatCurrency(calculatedBudget)}</span>
                     </div>
-                    <div className="p-4 bg-amber-50 dark:bg-amber-950/30 rounded-2xl border border-amber-200/50">
-                      <span className="text-stone-500 block mb-1">کارکرد تجمعی</span>
-                      <span className="text-sm font-black text-amber-600">{formatCurrency(calculatedSpent)}</span>
+                    <div className="p-4 bg-amber-500/10 rounded-xl border border-amber-500/20">
+                      <span className="text-zinc-500 dark:text-zinc-400 block mb-1">کارکرد تجمعی</span>
+                      <span className="text-sm font-bold text-amber-600 dark:text-amber-400">{formatCurrency(calculatedSpent)}</span>
                     </div>
-                    <div className="p-4 bg-emerald-50 dark:bg-emerald-950/30 rounded-2xl border border-emerald-200/50">
-                      <span className="text-stone-500 block mb-1">شاخص هزینه CPI</span>
-                      <span className="text-2xl font-black text-emerald-600">{cpi.toFixed(2)}</span>
+                    <div className="p-4 bg-emerald-500/10 rounded-xl border border-emerald-500/20">
+                      <span className="text-zinc-500 dark:text-zinc-400 block mb-1">شاخص هزینه CPI</span>
+                      <span className="text-2xl font-bold text-emerald-600 dark:text-emerald-400 font-mono">{cpi.toFixed(2)}</span>
                     </div>
                   </div>
 
-                  <div className="border border-stone-200 dark:border-stone-700 rounded-xl overflow-hidden">
+                  <div className="border border-zinc-200/80 dark:border-white/[0.08] rounded-xl overflow-hidden">
                     <table className="w-full text-right">
-                      <thead className="bg-stone-100 dark:bg-stone-800 text-stone-500">
+                      <thead className="bg-zinc-100/80 dark:bg-white/[0.04] text-zinc-500 dark:text-zinc-400">
                         <tr>
-                          <th className="p-2.5">شماره صورت‌وضعیت</th>
-                          <th className="p-2.5">نوع</th>
-                          <th className="p-2.5">وضعیت</th>
+                          <th className="p-2.5 font-semibold">شماره صورت‌وضعیت</th>
+                          <th className="p-2.5 font-semibold">نوع</th>
+                          <th className="p-2.5 font-semibold">وضعیت</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-stone-200 dark:divide-stone-700">
+                      <tbody className="divide-y divide-zinc-200/70 dark:divide-white/[0.07]">
                         {(isCBS ? cbsStatements : statements)
                           .filter(s => String(s.projectId) === String(selectedProjectId))
                           .map((st, i) => {
@@ -2064,10 +2082,10 @@ export default function Dashboard({ onNavigate }: DashboardProps) {
                                   ? 'پیش‌نویس'
                                   : 'در جریان رسیدگی';
                             return (
-                              <tr key={i}>
-                                <td className="p-2.5 font-bold">ص.و شماره {st.number || (i+1)}</td>
-                                <td className="p-2.5">{contractTypeShortLabel}</td>
-                                <td className={`p-2.5 font-black ${isCert ? 'text-emerald-600' : stUpper === 'REJECTED' ? 'text-rose-600' : 'text-amber-600'}`}>{statusText}</td>
+                              <tr key={i} className="hover:bg-zinc-50/70 dark:hover:bg-white/[0.02]">
+                                <td className="p-2.5 font-semibold text-zinc-900 dark:text-zinc-100">ص.و شماره {st.number || (i+1)}</td>
+                                <td className="p-2.5 text-zinc-600 dark:text-zinc-300">{contractTypeShortLabel}</td>
+                                <td className={`p-2.5 font-semibold ${isCert ? 'text-emerald-600 dark:text-emerald-400' : stUpper === 'REJECTED' ? 'text-rose-600 dark:text-rose-400' : 'text-amber-600 dark:text-amber-400'}`}>{statusText}</td>
                               </tr>
                             );
                           })}
@@ -2081,18 +2099,18 @@ export default function Dashboard({ onNavigate }: DashboardProps) {
               {activeDrilldown === 'QC' && (
                 <div className="space-y-4">
                   <div className="flex items-center justify-between">
-                    <span className="text-sm font-black text-stone-900 dark:text-stone-100">آخرین درخواست‌های بازرسی (RFI) و عدم انطباق</span>
-                    <span className="text-xs text-blue-600">{projectQcInspections.length} بازرسی ثبت شده</span>
+                    <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-50">آخرین درخواست‌های بازرسی (RFI) و عدم انطباق</span>
+                    <span className="text-xs text-sky-600 dark:text-sky-400 font-semibold">{projectQcInspections.length} بازرسی ثبت شده</span>
                   </div>
 
                   <div className="space-y-2">
                     {projectQcInspections.slice(0, 5).map((insp, i) => (
-                      <div key={i} className="p-3 bg-stone-50 dark:bg-stone-800 rounded-xl flex items-center justify-between">
+                      <div key={i} className="p-3 bg-zinc-50/80 dark:bg-white/[0.03] border border-zinc-200/70 dark:border-white/[0.07] rounded-xl flex items-center justify-between">
                         <div>
-                          <span className="font-black text-stone-900 dark:text-stone-100 block">{insp.rfiNumber || `RFI-${i+1}`}: {insp.title}</span>
-                          <span className="text-[10px] text-stone-400">{insp.location || 'کارگاه'} · {insp.discipline || 'سازه'}</span>
+                          <span className="font-semibold text-zinc-900 dark:text-zinc-100 block">{insp.rfiNumber || `RFI-${i+1}`}: {insp.title}</span>
+                          <span className="text-[10px] text-zinc-500 dark:text-zinc-400">{insp.location || 'کارگاه'} · {insp.discipline || 'سازه'}</span>
                         </div>
-                        <span className={`px-2.5 py-1 rounded-lg text-[10px] font-black ${insp.status === 'APPROVED' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>
+                        <span className={`px-2.5 py-1 rounded-md text-[10px] font-semibold ${insp.status === 'APPROVED' ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400' : 'bg-amber-500/15 text-amber-700 dark:text-amber-400'}`}>
                           {insp.status === 'APPROVED' ? 'تایید شده' : 'در دست بررسی'}
                         </span>
                       </div>
@@ -2104,17 +2122,17 @@ export default function Dashboard({ onNavigate }: DashboardProps) {
               {/* HSE Detail */}
               {activeDrilldown === 'HSE' && (
                 <div className="space-y-4">
-                  <div className="grid grid-cols-2 gap-4">
-                    <div className="p-4 bg-emerald-50 dark:bg-emerald-950/30 rounded-2xl">
-                      <span className="text-stone-500 block mb-1">نمره شاخص ایمنی</span>
-                      <span className="text-2xl font-black text-emerald-600">{safetyScore} از ۱۰۰</span>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="p-4 bg-emerald-500/10 border border-emerald-500/20 rounded-xl">
+                      <span className="text-zinc-500 dark:text-zinc-400 block mb-1">نمره شاخص ایمنی</span>
+                      <span className="text-2xl font-bold text-emerald-600 dark:text-emerald-400 font-mono">{safetyScore} از ۱۰۰</span>
                     </div>
-                    <div className="p-4 bg-red-50 dark:bg-red-950/30 rounded-2xl">
-                      <span className="text-stone-500 block mb-1">مجوزهای کار فعال</span>
-                      <span className="text-2xl font-black text-red-600">{allProjectPermits.length} مجوز</span>
+                    <div className="p-4 bg-rose-500/10 border border-rose-500/20 rounded-xl">
+                      <span className="text-zinc-500 dark:text-zinc-400 block mb-1">مجوزهای کار فعال</span>
+                      <span className="text-2xl font-bold text-rose-600 dark:text-rose-400 font-mono">{allProjectPermits.length} مجوز</span>
                     </div>
                   </div>
-                  <p className="text-stone-600 dark:text-stone-300">
+                  <p className="text-zinc-600 dark:text-zinc-300 font-normal leading-relaxed">
                     تمامی ممیزی‌های کار در ارتفاع، کپسول‌های اطفاء حریق و تجهیزات حفاظت فردی (PPE) در شیفت جاری بازرسی شده‌اند.
                   </p>
                 </div>
@@ -2124,22 +2142,22 @@ export default function Dashboard({ onNavigate }: DashboardProps) {
               {activeDrilldown === 'EXECUTION' && (
                 <div className="space-y-4">
                   <div className="grid grid-cols-3 gap-3">
-                    <div className="p-3 bg-stone-100 dark:bg-stone-800 rounded-xl text-center">
-                      <span className="text-stone-400 block text-[10px]">پیمانکار</span>
-                      <span className="font-mono font-black text-sm">{subcontractorCount} نفر</span>
+                    <div className="p-3 bg-zinc-100/80 dark:bg-white/[0.04] border border-zinc-200/70 dark:border-white/[0.08] rounded-xl text-center">
+                      <span className="text-zinc-500 dark:text-zinc-400 block text-[10px]">پیمانکار</span>
+                      <span className="font-mono font-bold text-sm text-zinc-900 dark:text-zinc-50">{subcontractorCount} نفر</span>
                     </div>
-                    <div className="p-3 bg-stone-100 dark:bg-stone-800 rounded-xl text-center">
-                      <span className="text-stone-400 block text-[10px]">امانی</span>
-                      <span className="font-mono font-black text-sm">{directCount} نفر</span>
+                    <div className="p-3 bg-zinc-100/80 dark:bg-white/[0.04] border border-zinc-200/70 dark:border-white/[0.08] rounded-xl text-center">
+                      <span className="text-zinc-500 dark:text-zinc-400 block text-[10px]">امانی</span>
+                      <span className="font-mono font-bold text-sm text-zinc-900 dark:text-zinc-50">{directCount} نفر</span>
                     </div>
-                    <div className="p-3 bg-stone-100 dark:bg-stone-800 rounded-xl text-center">
-                      <span className="text-stone-400 block text-[10px]">ستادی و نظارت</span>
-                      <span className="font-mono font-black text-sm">{adminCount} نفر</span>
+                    <div className="p-3 bg-zinc-100/80 dark:bg-white/[0.04] border border-zinc-200/70 dark:border-white/[0.08] rounded-xl text-center">
+                      <span className="text-zinc-500 dark:text-zinc-400 block text-[10px]">ستادی و نظارت</span>
+                      <span className="font-mono font-bold text-sm text-zinc-900 dark:text-zinc-50">{adminCount} نفر</span>
                     </div>
                   </div>
-                  <div className="p-3 bg-stone-50 dark:bg-stone-800 rounded-xl">
-                    <span className="text-xs font-black text-stone-900 dark:text-stone-100 block mb-1">آخرین گزارش ثبت‌شده:</span>
-                    <p className="text-stone-600 dark:text-stone-300 text-xs">
+                  <div className="p-3.5 bg-zinc-50/80 dark:bg-white/[0.03] border border-zinc-200/70 dark:border-white/[0.08] rounded-xl">
+                    <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 block mb-1">آخرین گزارش ثبت‌شده:</span>
+                    <p className="text-zinc-600 dark:text-zinc-300 text-xs font-normal leading-relaxed">
                       {latestReport ? `گزارش روزانه کارگاه به تاریخ ${latestReport.date} با حضور ${laborCount} نفر نیروی کار و ${activeMachineryCount} دستگاه ماشین‌آلات با موفقیت در سیستم ثبت گردید.` : "گزارش روزانه کارگاه در سیستم در دسترس است."}
                     </p>
                   </div>
@@ -2149,14 +2167,14 @@ export default function Dashboard({ onNavigate }: DashboardProps) {
               {/* Materials Detail */}
               {activeDrilldown === 'MATERIALS' && (
                 <div className="space-y-4">
-                  <div className="grid grid-cols-2 gap-4">
-                    <div className="p-4 bg-violet-50 dark:bg-violet-950/30 rounded-2xl">
-                      <span className="text-stone-500 block mb-1">تقاضاهای خرید MRS</span>
-                      <span className="text-2xl font-black text-violet-600">{projectMrs.length} مورد</span>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="p-4 bg-violet-500/10 border border-violet-500/20 rounded-xl">
+                      <span className="text-zinc-500 dark:text-zinc-400 block mb-1">تقاضاهای خرید MRS</span>
+                      <span className="text-2xl font-bold text-violet-600 dark:text-violet-400 font-mono">{projectMrs.length} مورد</span>
                     </div>
-                    <div className="p-4 bg-emerald-50 dark:bg-emerald-950/30 rounded-2xl">
-                      <span className="text-stone-500 block mb-1">رسید ورود انبار MIV</span>
-                      <span className="text-2xl font-black text-emerald-600">{projectMiv.length} رسید</span>
+                    <div className="p-4 bg-emerald-500/10 border border-emerald-500/20 rounded-xl">
+                      <span className="text-zinc-500 dark:text-zinc-400 block mb-1">رسید ورود انبار MIV</span>
+                      <span className="text-2xl font-bold text-emerald-600 dark:text-emerald-400 font-mono">{projectMiv.length} رسید</span>
                     </div>
                   </div>
                 </div>
@@ -2166,17 +2184,17 @@ export default function Dashboard({ onNavigate }: DashboardProps) {
               {activeDrilldown === 'COMMUNICATIONS' && (
                 <div className="space-y-4">
                   <div className="grid grid-cols-3 gap-3">
-                    <div className="p-3 bg-stone-100 dark:bg-stone-800 rounded-xl text-center">
-                      <span className="text-stone-400 block text-[10px]">نامه‌های دبیرخانه</span>
-                      <span className="font-mono font-black text-sm">{projectLetters.length}</span>
+                    <div className="p-3 bg-zinc-100/80 dark:bg-white/[0.04] border border-zinc-200/70 dark:border-white/[0.08] rounded-xl text-center">
+                      <span className="text-zinc-500 dark:text-zinc-400 block text-[10px]">نامه‌های دبیرخانه</span>
+                      <span className="font-mono font-bold text-sm text-zinc-900 dark:text-zinc-50">{projectLetters.length}</span>
                     </div>
-                    <div className="p-3 bg-stone-100 dark:bg-stone-800 rounded-xl text-center">
-                      <span className="text-stone-400 block text-[10px]">صورتجلسات پروژه</span>
-                      <span className="font-mono font-black text-sm">{projectMeetings.length}</span>
+                    <div className="p-3 bg-zinc-100/80 dark:bg-white/[0.04] border border-zinc-200/70 dark:border-white/[0.08] rounded-xl text-center">
+                      <span className="text-zinc-500 dark:text-zinc-400 block text-[10px]">صورتجلسات پروژه</span>
+                      <span className="font-mono font-bold text-sm text-zinc-900 dark:text-zinc-50">{projectMeetings.length}</span>
                     </div>
-                    <div className="p-3 bg-stone-100 dark:bg-stone-800 rounded-xl text-center">
-                      <span className="text-stone-400 block text-[10px]">ادعاهای تاخیرات</span>
-                      <span className="font-mono font-black text-sm text-amber-600">{projectDelayClaims.length}</span>
+                    <div className="p-3 bg-zinc-100/80 dark:bg-white/[0.04] border border-zinc-200/70 dark:border-white/[0.08] rounded-xl text-center">
+                      <span className="text-zinc-500 dark:text-zinc-400 block text-[10px]">ادعاهای تاخیرات</span>
+                      <span className="font-mono font-bold text-sm text-amber-600 dark:text-amber-400">{projectDelayClaims.length}</span>
                     </div>
                   </div>
                 </div>
@@ -2185,10 +2203,14 @@ export default function Dashboard({ onNavigate }: DashboardProps) {
             </div>
 
             {/* Modal Footer with Direct Module Action */}
-            <div className="p-4 border-t border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-850 flex items-center justify-between">
-              <span className="text-xs text-stone-400 font-bold">سامانه مدیریت پروژه همیار</span>
+            <div className="p-4 border-t border-zinc-200/80 dark:border-white/[0.08] bg-zinc-50/70 dark:bg-white/[0.03] flex items-center justify-between">
+              <span className="text-xs text-zinc-500 dark:text-zinc-400 font-medium">سامانه مدیریت پروژه همیار</span>
               
-              <button
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                rightIcon={<ExternalLink size={14} strokeWidth={1.5} />}
                 onClick={() => {
                   const target = 
                     activeDrilldown === 'PROGRESS' ? 'planning' :
@@ -2200,69 +2222,92 @@ export default function Dashboard({ onNavigate }: DashboardProps) {
                   setActiveDrilldown(null);
                   navigateToModule(target);
                 }}
-                className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-stone-950 font-black rounded-xl text-xs flex items-center gap-1.5 transition-all shadow-md active:scale-95 cursor-pointer"
               >
-                <span>انتقال مستقیم به صفحه اصلی ماژول</span>
-                <ExternalLink size={14} />
-              </button>
+                انتقال مستقیم به صفحه اصلی ماژول
+              </Button>
             </div>
 
-          </div>
-        </div>
-      )}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* 10. Printable Executive Management Report Modal */}
-      {isReportModalOpen && (() => {
-        const execParts = buildExecutiveReportParts();
-        return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-stone-950/80 backdrop-blur-sm overflow-y-auto">
-          <div className="bg-white dark:bg-slate-900 text-stone-900 dark:text-white rounded-[2rem] w-full max-w-5xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden border border-stone-300 dark:border-slate-800">
-            
-            {/* Modal Toolbar (Screen Only - Not Printed) */}
-            <div className="p-4 sm:px-6 bg-stone-50 dark:bg-slate-800 text-stone-900 dark:text-white flex items-center justify-between no-print border-b border-stone-200 dark:border-slate-700">
+      <AnimatePresence>
+        {isReportModalOpen && (() => {
+          const execParts = buildExecutiveReportParts();
+          return (
+          <motion.div
+            variants={MODAL_OVERLAY_VARIANTS}
+            initial="hidden"
+            animate="visible"
+            exit="exit"
+            onClick={() => setIsReportModalOpen(false)}
+            className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-zinc-950/70 backdrop-blur-sm overflow-y-auto"
+          >
+            <motion.div
+              variants={MODAL_CONTENT_VARIANTS}
+              initial="hidden"
+              animate="visible"
+              exit="exit"
+              onClick={(e) => e.stopPropagation()}
+              className="bg-white/95 dark:bg-zinc-900/85 backdrop-blur-2xl text-zinc-900 dark:text-zinc-50 rounded-xl w-full max-w-5xl max-h-[92vh] flex flex-col shadow-2xl dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.08)] overflow-hidden border border-zinc-200/80 dark:border-white/[0.08]"
+            >
+              
+              {/* Modal Toolbar (Screen Only - Not Printed) */}
+              <div className="p-4 sm:px-6 bg-zinc-50/80 dark:bg-white/[0.03] text-zinc-900 dark:text-zinc-50 flex flex-wrap items-center justify-between gap-3 no-print border-b border-zinc-200/80 dark:border-white/[0.08]">
               <div className="flex items-center gap-3">
-                <div className="p-2 bg-amber-500/15 text-amber-600 dark:text-amber-400 rounded-xl">
-                  <Printer size={20} />
+                <div className="p-2 bg-zinc-900 dark:bg-white/10 text-white dark:text-zinc-100 rounded-lg border border-zinc-800 dark:border-white/10">
+                  <Printer size={18} strokeWidth={1.5} />
                 </div>
                 <div>
-                  <h3 className="font-black text-sm sm:text-base text-stone-900 dark:text-white">گزارش مدیریتی و اجرایی جامع پروژه</h3>
-                  <p className="text-[11px] text-stone-500 dark:text-slate-400">پیش‌نمایش سند رسمی جهت چاپ، آرشیو و ارائه به کارفرما و مشاور</p>
+                  <h3 className="font-bold text-sm sm:text-base text-zinc-900 dark:text-zinc-50 tracking-tight">گزارش مدیریتی و اجرایی جامع پروژه</h3>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">پیش‌نمایش سند رسمی جهت چاپ، آرشیو و ارائه به کارفرما و مشاور</p>
                 </div>
               </div>
 
               <div className="flex items-center gap-2">
-                <button
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
                   onClick={handleCopyReportSummary}
-                  className="flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-stone-100 text-stone-700 rounded-xl text-xs font-bold transition-all border border-stone-200 cursor-pointer shadow-sm"
+                  leftIcon={copySuccess ? <CheckCircle2 size={15} strokeWidth={1.5} className="text-emerald-600" /> : <FileText size={15} strokeWidth={1.5} />}
                   title="کپی خلاصه گزارش در کلیپ‌بورد"
                 >
-                  {copySuccess ? <CheckCircle2 size={15} className="text-emerald-600" /> : <FileText size={15} />}
-                  <span>{copySuccess ? "کپی شد!" : "کپی خلاصه متنی"}</span>
-                </button>
+                  {copySuccess ? "کپی شد!" : "کپی خلاصه متنی"}
+                </Button>
 
                 <OfficialPdfDownloadButton payload={execParts} />
 
-                <button
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  isLoading={reportGenerating}
+                  loadingText="در حال ارسال به پرینتر..."
+                  leftIcon={<Printer size={15} strokeWidth={1.5} />}
                   onClick={handlePrintDocument}
-                  disabled={reportGenerating}
-                  className="flex items-center gap-2 px-4 py-2 bg-amber-500 hover:bg-amber-400 text-stone-950 font-black rounded-xl text-xs transition-all shadow-md active:scale-95 cursor-pointer"
                 >
-                  <Printer size={16} />
-                  <span>{reportGenerating ? "در حال ارسال به پرینتر..." : "چاپ سند رسمی"}</span>
-                </button>
+                  چاپ رسمی
+                </Button>
 
-                <button
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
                   onClick={() => setIsReportModalOpen(false)}
-                  className="p-2 hover:bg-stone-200 rounded-xl text-stone-500 hover:text-stone-800 transition-colors cursor-pointer mr-1"
+                  aria-label="بستن"
+                  className="mr-1"
                 >
-                  <X size={20} />
-                </button>
+                  <X size={18} strokeWidth={1.5} />
+                </Button>
               </div>
             </div>
 
             {/* Printable Document Body (Unified A4 Preview) */}
-            <div className="flex-1 overflow-y-auto p-4 sm:p-8 bg-stone-200/80 dark:bg-slate-950 flex justify-center">
-              <div className="bg-white rounded-2xl shadow-xl border border-stone-300 w-full max-w-[210mm] overflow-hidden">
+            <div className="flex-1 overflow-y-auto p-4 sm:p-8 bg-zinc-200/80 dark:bg-zinc-950/80 flex justify-center">
+              <div className="bg-white rounded-xl shadow-xl border border-zinc-300 dark:border-white/10 w-full max-w-[210mm] overflow-hidden">
                 <iframe
                   title="پیش‌نمایش رسمی گزارش مدیریتی پروژه"
                   srcDoc={execParts.standaloneHtml}
@@ -2285,34 +2330,39 @@ export default function Dashboard({ onNavigate }: DashboardProps) {
             </div>
 
             {/* Modal Bottom Action Bar (Screen Only) */}
-            <div className="p-4 bg-stone-100 border-t border-stone-200 flex items-center justify-between no-print">
-              <span className="text-xs text-stone-500 font-bold">
+            <div className="p-4 bg-zinc-50/80 dark:bg-white/[0.03] border-t border-zinc-200/80 dark:border-white/[0.08] flex flex-wrap items-center justify-between gap-3 no-print">
+              <span className="text-xs text-zinc-500 dark:text-zinc-400 font-medium">
                 می‌توانید سند را مستقیماً به‌صورت فایل PDF ذخیره یا چاپ رسمی نمایید.
               </span>
 
               <div className="flex items-center gap-2">
-                <button
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
                   onClick={() => setIsReportModalOpen(false)}
-                  className="px-4 py-2 bg-stone-200 hover:bg-stone-300 text-stone-800 font-bold rounded-xl text-xs transition-colors cursor-pointer"
                 >
                   بستن
-                </button>
+                </Button>
                 <OfficialPdfDownloadButton payload={execParts} />
-                <button
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  leftIcon={<Printer size={15} strokeWidth={1.5} />}
                   onClick={handlePrintDocument}
-                  className="px-5 py-2 bg-amber-500 hover:bg-amber-400 text-stone-950 font-black rounded-xl text-xs flex items-center gap-1.5 transition-all shadow-md active:scale-95 cursor-pointer"
                 >
-                  <Printer size={16} />
-                  <span>پرینت گزارش</span>
-                </button>
+                  چاپ رسمی
+                </Button>
               </div>
             </div>
 
-          </div>
-          <OfficialPrintPortal portalCss={execParts.portalCss} bodyHtml={execParts.bodyHtml} />
-        </div>
-        );
-      })()}
+            </motion.div>
+            <OfficialPrintPortal portalCss={execParts.portalCss} bodyHtml={execParts.bodyHtml} />
+          </motion.div>
+          );
+        })()}
+      </AnimatePresence>
 
     </div>
   );

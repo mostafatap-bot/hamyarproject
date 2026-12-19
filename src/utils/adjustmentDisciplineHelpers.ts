@@ -177,6 +177,7 @@ export const getDisciplineChapterTitle = (disciplineKey: DisciplineKey, chapterC
 
 /**
  * Generate Excel Template with tailored sheets/columns for the active project
+ * Supports multi-period quarters, I_cap (Unauthorized Delay), and per-chapter I0* (Starred Base Index).
  */
 export const exportAdjustmentTemplateToExcel = (
   projectTitle: string,
@@ -184,27 +185,61 @@ export const exportAdjustmentTemplateToExcel = (
   chaptersByDiscipline: {
     disciplineKey: string;
     disciplineTitle: string;
-    items: { chapterCode: string; chapterTitle: string; currentWorkAmount: number; baseIndex?: number; perfIndex?: number }[];
+    items: {
+      chapterCode: string;
+      chapterTitle: string;
+      currentWorkAmount: number;
+      baseIndex?: number;
+      perfIndex?: number;
+      capIndex?: number;
+      starredBaseIndex?: number;
+      periodTitle?: string;
+    }[];
   }[]
 ) => {
   const wb = XLSX.utils.book_new();
 
   chaptersByDiscipline.forEach((disc) => {
-    const wsData = [
+    const hasMultiplePeriods = new Set(disc.items.map((i) => i.periodTitle || '').filter(Boolean)).size > 1;
+    const headerRow = hasMultiplePeriods
+      ? [
+          'عنوان دوره / سه‌ماهه',
+          'کد فصل',
+          'عنوان فصل',
+          'کارکرد خالص دوره (ریال)',
+          'شاخص مبنای پیمان (I0)',
+          'شاخص دوره کارکرد (I)',
+          'شاخص سقف مجاز (I_cap)',
+          'شاخص مبنای ستاره‌دار (I0*)',
+        ]
+      : [
+          'کد فصل',
+          'عنوان فصل',
+          'کارکرد خالص دوره (ریال)',
+          'شاخص مبنای پیمان (I0)',
+          'شاخص دوره کارکرد (I)',
+          'شاخص سقف مجاز (I_cap)',
+          'شاخص مبنای ستاره‌دار (I0*)',
+        ];
+
+    const wsData: string[][] = [
       [`قالب شاخص‌های تعدیل بخشنامه ۱۷۳۰۷۳/۱۰۱ - پروژه: ${projectTitle}`],
       [`صورت‌وضعیت شماره: ${statementNumber}`, `رشته / دفترچه: ${disc.disciplineTitle}`],
       [], // Empty row
-      ['کد فصل', 'عنوان فصل', 'کارکرد خالص دوره (ریال)', 'شاخص مبنای پیمان (I0)', 'شاخص دوره کارکرد (I)'],
+      headerRow,
     ];
 
     disc.items.forEach((item) => {
-      wsData.push([
+      const baseCells = [
         item.chapterCode,
         item.chapterTitle,
         String(Math.round(item.currentWorkAmount || 0)),
-        String(item.baseIndex || 100),
-        String(item.perfIndex || 100),
-      ]);
+        String(item.baseIndex ?? 100),
+        String(item.perfIndex ?? 100),
+        item.capIndex !== undefined && item.capIndex > 0 ? String(item.capIndex) : '',
+        item.starredBaseIndex !== undefined && item.starredBaseIndex > 0 ? String(item.starredBaseIndex) : '',
+      ];
+      wsData.push(hasMultiplePeriods ? [item.periodTitle || 'دوره اول', ...baseCells] : baseCells);
     });
 
     const ws = XLSX.utils.aoa_to_sheet(wsData);
@@ -220,10 +255,206 @@ export const exportAdjustmentTemplateToExcel = (
 export interface ParsedIndexRow {
   disciplineKey?: string;
   disciplineTitle?: string;
+  periodTitle?: string;
   chapterCode: string;
   baseIndex?: number;
   performanceIndex?: number;
+  capIndex?: number;
+  starredBaseIndex?: number;
 }
+
+const toEnglishNumStr = (val: any): string =>
+  String(val ?? '')
+    .replace(/[۰-۹]/g, (d) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d).toString())
+    .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
+    .replace(/,/g, '')
+    .trim();
+
+/**
+ * Pure workbook parser supporting single/multi-sheet, multi-period, I_cap, and per-chapter I0* columns.
+ */
+export const parseAdjustmentIndicesFromWorkbook = (wb: XLSX.WorkBook): {
+  rows: ParsedIndexRow[];
+  detectedSheets: string[];
+  errors: string[];
+} => {
+  const detectedSheets = wb.SheetNames || [];
+  const rows: ParsedIndexRow[] = [];
+  const errors: string[] = [];
+
+  detectedSheets.forEach((sheetName) => {
+    const ws = wb.Sheets[sheetName];
+    if (!ws) return;
+
+    // Determine discipline from sheet name
+    let sheetDiscipline = 'CIVIL';
+    const sNameLower = sheetName.toLowerCase();
+    if (sNameLower.includes('مکانیک') || sNameLower.includes('mech')) sheetDiscipline = 'MECHANICAL';
+    else if (sNameLower.includes('برق') || sNameLower.includes('elec')) sheetDiscipline = 'ELECTRICAL';
+    else if (sNameLower.includes('راه') || sNameLower.includes('road')) sheetDiscipline = 'ROAD';
+
+    const jsonData = XLSX.utils.sheet_to_json(ws, { header: 1 }) as any[][];
+    if (!jsonData || jsonData.length === 0) return;
+
+    // Look for header row containing "فصل" or "کد" AND "شاخص"
+    let headerIdx = -1;
+    for (let r = 0; r < Math.min(10, jsonData.length); r++) {
+      const rowStr = (jsonData[r] || []).join(' ');
+      if ((rowStr.includes('فصل') || rowStr.includes('کد')) && rowStr.includes('شاخص')) {
+        headerIdx = r;
+        break;
+      }
+    }
+    if (headerIdx === -1) {
+      for (let r = 0; r < Math.min(10, jsonData.length); r++) {
+        const rowStr = (jsonData[r] || []).join(' ');
+        if (rowStr.includes('فصل') || rowStr.includes('شاخص') || rowStr.includes('کد')) {
+          headerIdx = r;
+          break;
+        }
+      }
+    }
+    if (headerIdx === -1) {
+      headerIdx = 0;
+    }
+
+    const headerRow = jsonData[headerIdx] || [];
+    let codeCol = -1;
+    let discCol = -1;
+    let periodTitleCol = -1;
+    let baseIdxCol = -1;
+    let perfIdxCol = -1;
+    let capIdxCol = -1;
+    let starredBaseCol = -1;
+
+    headerRow.forEach((colVal: any, colIdx: number) => {
+      const str = String(colVal || '').trim();
+      const lower = str.toLowerCase();
+      if (
+        str.includes('عنوان دوره') ||
+        str.includes('نام دوره') ||
+        str.includes('سه‌ماهه') ||
+        str.includes('سه ماهه') ||
+        lower.includes('period')
+      ) {
+        if (periodTitleCol === -1) periodTitleCol = colIdx;
+        return;
+      }
+      if (
+        str.includes('ستاره') ||
+        lower.includes('i0*') ||
+        str.includes('I۰*') ||
+        str.includes('I₀*')
+      ) {
+        if (starredBaseCol === -1) starredBaseCol = colIdx;
+        return;
+      }
+      if (str.includes('سقف') || lower.includes('cap')) {
+        if (capIdxCol === -1) capIdxCol = colIdx;
+        return;
+      }
+      if (str.includes('رشته') || str.includes('دفترچه')) {
+        if (discCol === -1) discCol = colIdx;
+        return;
+      }
+      if (
+        str.includes('کد فصل') ||
+        str.includes('شماره فصل') ||
+        (str.includes('کد') && !str.includes('عنوان')) ||
+        str === 'فصل'
+      ) {
+        if (codeCol === -1) codeCol = colIdx;
+        return;
+      }
+      if (
+        str.includes('مبنا') ||
+        lower.includes('i0') ||
+        str.includes('I۰') ||
+        str.includes('I₀')
+      ) {
+        if (baseIdxCol === -1) baseIdxCol = colIdx;
+        return;
+      }
+      if (
+        str.includes('دوره کارکرد') ||
+        str.includes('شاخص کارکرد') ||
+        str.includes('شاخص دوره') ||
+        str.includes('(I)') ||
+        str === 'I' ||
+        str === 'i'
+      ) {
+        if (perfIdxCol === -1) perfIdxCol = colIdx;
+      }
+    });
+
+    // Secondary fuzzy fallback for older templates
+    if (perfIdxCol === -1) {
+      headerRow.forEach((colVal: any, colIdx: number) => {
+        if (
+          colIdx === codeCol ||
+          colIdx === discCol ||
+          colIdx === periodTitleCol ||
+          colIdx === baseIdxCol ||
+          colIdx === capIdxCol ||
+          colIdx === starredBaseCol
+        ) {
+          return;
+        }
+        const str = String(colVal || '').trim();
+        if (str.includes('دوره') || str.includes('I') || str.includes('i')) {
+          if (perfIdxCol === -1) perfIdxCol = colIdx;
+        }
+      });
+    }
+
+    if (codeCol === -1) codeCol = periodTitleCol === 0 ? 1 : 0;
+    if (baseIdxCol === -1) baseIdxCol = Math.min(3, Math.max(1, headerRow.length - 2));
+    if (perfIdxCol === -1) perfIdxCol = Math.min(4, Math.max(2, headerRow.length - 1));
+
+    for (let r = headerIdx + 1; r < jsonData.length; r++) {
+      const row = jsonData[r];
+      if (!row || row.length === 0) continue;
+
+      const rawCode = String(row[codeCol] || '').trim();
+      if (!rawCode || rawCode.toLowerCase().includes('جمع') || rawCode.toLowerCase().includes('کل')) continue;
+
+      const cleanCh = toEnglishNumStr(rawCode).replace(/[^0-9]/g, '');
+      if (!cleanCh) continue;
+      const padCh = cleanCh.length === 1 ? '0' + cleanCh : cleanCh.substring(0, 2);
+
+      let rowDiscipline = sheetDiscipline;
+      if (discCol !== -1 && row[discCol]) {
+        const dStr = String(row[discCol]).toLowerCase();
+        if (dStr.includes('مکانیک') || dStr.includes('mech')) rowDiscipline = 'MECHANICAL';
+        else if (dStr.includes('برق') || dStr.includes('elec')) rowDiscipline = 'ELECTRICAL';
+        else if (dStr.includes('راه') || dStr.includes('road')) rowDiscipline = 'ROAD';
+        else if (dStr.includes('ابنیه') || dStr.includes('civil')) rowDiscipline = 'CIVIL';
+      }
+
+      const periodTitle =
+        periodTitleCol !== -1 && row[periodTitleCol] !== undefined
+          ? String(row[periodTitleCol]).trim() || undefined
+          : undefined;
+
+      const baseVal = parseFloat(toEnglishNumStr(row[baseIdxCol]));
+      const perfVal = parseFloat(toEnglishNumStr(row[perfIdxCol]));
+      const capVal = capIdxCol !== -1 ? parseFloat(toEnglishNumStr(row[capIdxCol])) : NaN;
+      const starredVal = starredBaseCol !== -1 ? parseFloat(toEnglishNumStr(row[starredBaseCol])) : NaN;
+
+      rows.push({
+        disciplineKey: rowDiscipline,
+        periodTitle,
+        chapterCode: padCh,
+        baseIndex: !isNaN(baseVal) && baseVal > 0 ? baseVal : undefined,
+        performanceIndex: !isNaN(perfVal) && perfVal > 0 ? perfVal : undefined,
+        capIndex: !isNaN(capVal) && capVal > 0 ? capVal : undefined,
+        starredBaseIndex: !isNaN(starredVal) && starredVal > 0 ? starredVal : undefined,
+      });
+    }
+  });
+
+  return { rows, detectedSheets, errors };
+};
 
 /**
  * Parse uploaded Excel file supporting single or multi-sheet format
@@ -239,102 +470,7 @@ export const parseAdjustmentIndicesFromExcel = async (file: File): Promise<{
       try {
         const data = new Uint8Array(e.target?.result as ArrayBuffer);
         const wb = XLSX.read(data, { type: 'array' });
-        const detectedSheets = wb.SheetNames;
-        const rows: ParsedIndexRow[] = [];
-        const errors: string[] = [];
-
-        detectedSheets.forEach((sheetName) => {
-          const ws = wb.Sheets[sheetName];
-          if (!ws) return;
-
-          // Determine discipline from sheet name
-          let sheetDiscipline = 'CIVIL';
-          const sNameLower = sheetName.toLowerCase();
-          if (sNameLower.includes('مکانیک') || sNameLower.includes('mech')) sheetDiscipline = 'MECHANICAL';
-          else if (sNameLower.includes('برق') || sNameLower.includes('elec')) sheetDiscipline = 'ELECTRICAL';
-          else if (sNameLower.includes('راه') || sNameLower.includes('road')) sheetDiscipline = 'ROAD';
-
-          const jsonData = XLSX.utils.sheet_to_json(ws, { header: 1 }) as any[][];
-          if (!jsonData || jsonData.length === 0) return;
-
-          // Look for header row containing "فصل" or "کد" or "شاخص"
-          let headerIdx = -1;
-          for (let r = 0; r < Math.min(10, jsonData.length); r++) {
-            const rowStr = (jsonData[r] || []).join(' ');
-            if (rowStr.includes('فصل') || rowStr.includes('شاخص') || rowStr.includes('کد')) {
-              headerIdx = r;
-              break;
-            }
-          }
-
-          if (headerIdx === -1) {
-            headerIdx = 0; // fallback to first row
-          }
-
-          const headerRow = jsonData[headerIdx] || [];
-          let codeCol = -1;
-          let discCol = -1;
-          let baseIdxCol = -1;
-          let perfIdxCol = -1;
-
-          headerRow.forEach((colVal: any, colIdx: number) => {
-            const str = String(colVal || '').trim();
-            if (str.includes('کد') || str.includes('شماره فصل') || str.includes('فصل')) {
-              if (codeCol === -1) codeCol = colIdx;
-            }
-            if (str.includes('رشته') || str.includes('دفترچه')) {
-              discCol = colIdx;
-            }
-            if (str.includes('مبنا') || str.includes('I0') || str.includes('i0') || str.includes('I۰')) {
-              baseIdxCol = colIdx;
-            }
-            if (str.includes('دوره') || str.includes('شاخص کارکرد') || str.includes('I') || str.includes('i')) {
-              if (colIdx !== baseIdxCol) perfIdxCol = colIdx;
-            }
-          });
-
-          // Fallback defaults if header matching was incomplete
-          if (codeCol === -1) codeCol = 0;
-          if (baseIdxCol === -1) baseIdxCol = Math.min(3, headerRow.length - 2);
-          if (perfIdxCol === -1) perfIdxCol = Math.min(4, headerRow.length - 1);
-
-          for (let r = headerIdx + 1; r < jsonData.length; r++) {
-            const row = jsonData[r];
-            if (!row || row.length === 0) continue;
-
-            const rawCode = String(row[codeCol] || '').trim();
-            if (!rawCode || rawCode.toLowerCase().includes('جمع') || rawCode.toLowerCase().includes('کل')) continue;
-
-            const cleanCh = rawCode.replace(/[۰-۹]/g, (d) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d).toString())
-              .replace(/[^0-9]/g, '');
-            if (!cleanCh) continue;
-            const padCh = cleanCh.length === 1 ? '0' + cleanCh : cleanCh;
-
-            let rowDiscipline = sheetDiscipline;
-            if (discCol !== -1 && row[discCol]) {
-              const dStr = String(row[discCol]).toLowerCase();
-              if (dStr.includes('مکانیک')) rowDiscipline = 'MECHANICAL';
-              else if (dStr.includes('برق')) rowDiscipline = 'ELECTRICAL';
-              else if (dStr.includes('راه')) rowDiscipline = 'ROAD';
-              else if (dStr.includes('ابنیه')) rowDiscipline = 'CIVIL';
-            }
-
-            const rawBase = String(row[baseIdxCol] ?? '').replace(/[۰-۹]/g, (d) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d).toString()).trim();
-            const rawPerf = String(row[perfIdxCol] ?? '').replace(/[۰-۹]/g, (d) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d).toString()).trim();
-
-            const baseVal = parseFloat(rawBase);
-            const perfVal = parseFloat(rawPerf);
-
-            rows.push({
-              disciplineKey: rowDiscipline,
-              chapterCode: padCh,
-              baseIndex: !isNaN(baseVal) && baseVal > 0 ? baseVal : undefined,
-              performanceIndex: !isNaN(perfVal) && perfVal > 0 ? perfVal : undefined,
-            });
-          }
-        });
-
-        resolve({ rows, detectedSheets, errors });
+        resolve(parseAdjustmentIndicesFromWorkbook(wb));
       } catch (err: any) {
         resolve({ rows: [], detectedSheets: [], errors: [err?.message || 'خطا در خواندن فایل اکسل'] });
       }

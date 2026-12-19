@@ -4,7 +4,7 @@ import {
   FileText, Plus, Search, Filter, Trash2, Edit2, Calendar, FileCheck, AlertTriangle, 
   DollarSign, Landmark, ShieldCheck, ChevronRight, ChevronDown, CheckCircle2, History, MessageSquare, 
   Paperclip, ArrowRightLeft, BookOpen, Layers, Users, Download, Eye, ExternalLink, RefreshCw, Clock, FolderKanban,
-  FileSpreadsheet, Upload, Printer, Scale, ShieldAlert, TrendingUp, Award, FolderOpen, Check
+  FileSpreadsheet, Upload, Printer, Scale, ShieldAlert, TrendingUp, Award, FolderOpen, Check, X
 } from 'lucide-react';
 import { MOCK_PROJECTS, INITIAL_CONTRACTS } from '../constants';
 import { SystemAdminService } from '../services/systemAdminService';
@@ -26,12 +26,16 @@ import { ShamsiDatePicker } from '../components/ShamsiDatePicker';
 import { getTodayShamsi, calculateActivityPlannedProgress, parseShamsiDate, jalaliToDayNumber, addDaysToShamsiDate } from '../utils/dateUtils';
 import { ContractWizardModal } from '../components/contracts/ContractWizardModal';
 import { PlanningV2Store } from '../src/planning/v2';
+import { escapeHtml } from '../services/officialReportTemplate';
+import { appToast } from '../components/ui';
+import { computeContractLegalFinancials } from '../services/contractLegalMetricsService';
 
 // Initial Mock Contracts Data is now imported from ../constants
 
 
 export default function CbsContracts() {
   const currentUser = useMemo(() => SystemAdminService.getCurrentUser(), []);
+  const isSystemAdminUser = useMemo(() => DocumentCascadeService.isSystemAdminUser(currentUser), [currentUser]);
   const [projects, setProjects] = useState<Project[]>(() => {
     try {
       const saved = localStorage.getItem('hamyar_projects');
@@ -47,18 +51,57 @@ export default function CbsContracts() {
 
   const isEmployerPmorWS = useMemo(() => {
     if (!currentUser) return false;
-    if (currentUser.role === 'SYSTEM_ADMIN') return true;
+    if (isSystemAdminUser) return true;
     const userOrg = SystemAdminService.getOrganization(currentUser.orgId);
-    const isEmployer = !userOrg || userOrg.type === 'EMPLOYER';
+    const isEmployer = Boolean(userOrg && userOrg.type === 'EMPLOYER');
+    if (!isEmployer) return false;
     const jobLevel = (currentUser.jobLevel || '').trim();
     const jobTitle = (currentUser.jobTitle || '').trim();
     const role = currentUser.role;
 
-    const isPM = role === 'ORG_ADMIN' || jobLevel.includes('مدیر پروژه') || jobTitle.includes('مدیر پروژه') || currentUser.username === 'mostafa' || currentUser.username === 'e-pm' || currentUser.id === 'e-pm';
-    const isWS = role === 'ORG_MANAGER' || jobLevel.includes('سرپرست') || jobTitle.includes('سرپرست') || currentUser.username === 'reza' || currentUser.id === 'reza';
+    const isPM = role === 'ORG_ADMIN' || jobLevel.includes('مدیر پروژه') || jobLevel.includes('مدیر ارشد سازمان') || jobTitle.includes('مدیر پروژه') || jobTitle.includes('مدیر ارشد سازمان');
+    const isWS = role === 'ORG_MANAGER' || jobLevel.includes('سرپرست کارگاه') || jobTitle.includes('سرپرست کارگاه');
 
-    return isEmployer && (isPM || isWS);
-  }, [currentUser]);
+    return isPM || isWS;
+  }, [currentUser, isSystemAdminUser]);
+
+  const assertCanMutateContract = (contractOrProjectId?: string | null, requireSystemAdmin = false): boolean => {
+    if (isSystemAdminUser) return true;
+    if (requireSystemAdmin) {
+      appToast.error('این عملیات حساس فقط توسط مدیر کل سیستم مجاز است.');
+      return false;
+    }
+    const targetProj = projects.find(
+      (p) => String(p.id).trim() === String(contractOrProjectId || '').trim()
+    );
+    if (!isEmployerPmorWS) {
+      appToast.error('شما مجوز ویرایش یا تغییر در اطلاعات این قرارداد CBS را ندارید.');
+      return false;
+    }
+    if (targetProj && targetProj.status === 'ARCHIVED') {
+      appToast.error('قرارداد بایگانی‌شده است و امکان تغییر آن وجود ندارد.');
+      return false;
+    }
+    const isPendingDraft =
+      targetProj &&
+      (targetProj.approvalStatus === 'PENDING_APPROVAL' || targetProj.approvalStatus === 'REJECTED');
+    if (!isPendingDraft) {
+      appToast.error(
+        'تغییر ساختار، الحاقیه‌ها یا مشخصات پایه قرارداد ابلاغ‌شده فقط از طریق مدیر کل سیستم یا درخواست ویرایش پیمان امکان‌پذیر است.'
+      );
+      return false;
+    }
+    const isOwnDraft =
+      String(targetProj.employerOrgId || '').trim() === String(currentUser?.orgId || '').trim() ||
+      String(targetProj.createdByOrgId || '').trim() === String(currentUser?.orgId || '').trim() ||
+      String(targetProj.createdByUsername || '').trim().toLowerCase() ===
+        String(currentUser?.username || '').trim().toLowerCase();
+    if (!isOwnDraft) {
+      appToast.error('شما فقط مجاز به ویرایش پیش‌نویس قراردادهای ثبت‌شده توسط سازمان کارفرمای خود هستید.');
+      return false;
+    }
+    return true;
+  };
 
   const isProjectAllocatedByAdmin = (project: Project | undefined | null): boolean => {
     if (!project) return false;
@@ -72,14 +115,28 @@ export default function CbsContracts() {
     return true; // Allocated
   };
 
+  const isOwnUnallocatedEmployerProject = (project: Project | undefined | null): boolean => {
+    if (!project || !isEmployerPmorWS || !currentUser) return false;
+    const userOrgId = String(currentUser.orgId || '').trim();
+    const userId = String(currentUser.id || '').trim();
+    const username = String(currentUser.username || '').trim().toLowerCase();
+    return Boolean(
+      (userOrgId &&
+        (String(project.employerOrgId || '').trim() === userOrgId ||
+          String(project.createdByOrgId || '').trim() === userOrgId)) ||
+        (userId && String(project.createdByUserId || '').trim() === userId) ||
+        (username && String(project.createdByUsername || '').trim().toLowerCase() === username)
+    );
+  };
+
   const accessibleProjects = useMemo(() => {
     return projects.filter(p => {
       if (currentUser?.role === 'SYSTEM_ADMIN') return true;
       const isAllocated = isProjectAllocatedByAdmin(p);
       
-      // Before project allocation by System Admin: ONLY Employer PM and Employer Site Supervisor can see the project and contracts
+      // Before project allocation by System Admin: ONLY the owning Employer organization's PM / Site Supervisor can view it
       if (!isAllocated) {
-        return isEmployerPmorWS;
+        return isOwnUnallocatedEmployerProject(p);
       }
       
       // After project allocation by System Admin:
@@ -172,7 +229,7 @@ export default function CbsContracts() {
   }, [accessibleProjects, projects, selectedProjectId]);
 
   const activeCurrency = useMemo(() => {
-    return activeProject?.currency || 'تومان';
+    return activeProject?.currency || 'ریال';
   }, [activeProject]);
 
   const cbsNodes = useMemo(() => {
@@ -259,15 +316,15 @@ export default function CbsContracts() {
     duration: 365,
     initialAmount: 0,
     baseBudgetAmount: 0,
-    currency: 'تومان',
+    currency: 'ریال',
     exchangeRate: 1,
     paymentTerms: '',
     billingPeriod: 'ماهانه',
     adjustmentPeriod: 'فاقد تعدیل',
     advancePaymentPercent: 10,
     goodPerformanceRetentionPercent: 10,
-    insurancePercent: 5.3,
-    taxPercent: 9,
+    insurancePercent: 5,
+    taxPercent: 3,
     isTaxExempt: false,
     specialConditions: '',
   });
@@ -314,14 +371,16 @@ export default function CbsContracts() {
 
   // Excel Template Export for WBS & Schedule
   const handleDownloadWbsExcelTemplate = () => {
+    const unitPriceCol = `قیمت واحد (${activeCurrency})`;
+    const totalAmountCol = `مبلغ کل (${activeCurrency})`;
     const templateData = [
       {
         "کد WBS/CBS": "1.1",
         "عنوان فعالیت": "تجهیز کارگاه و کارهای مقدماتی",
         "واحد سنجش": "مقطوع",
         "حجم کل کار": 1,
-        "قیمت واحد (تومان)": 2000000000,
-        "مبلغ کل (تومان)": 2000000000,
+        [unitPriceCol]: 2000000000,
+        [totalAmountCol]: 2000000000,
         "وزن فیزیکی (٪)": 5,
         "تاریخ شروع اولیه": "1405/01/05",
         "تاریخ پایان اولیه": "1405/02/05",
@@ -333,8 +392,8 @@ export default function CbsContracts() {
         "عنوان فعالیت": "خاکبرداری و گودبرداری",
         "واحد سنجش": "متر مکعب",
         "حجم کل کار": 12000,
-        "قیمت واحد (تومان)": 250000,
-        "مبلغ کل (تومان)": 3000000000,
+        [unitPriceCol]: 250000,
+        [totalAmountCol]: 3000000000,
         "وزن فیزیکی (٪)": 15,
         "تاریخ شروع اولیه": "1405/02/01",
         "تاریخ پایان اولیه": "1405/03/15",
@@ -346,8 +405,8 @@ export default function CbsContracts() {
         "عنوان فعالیت": "بتن‌ریزی فونداسیون و آرماتوربندی",
         "واحد سنجش": "متر مکعب",
         "حجم کل کار": 4500,
-        "قیمت واحد (تومان)": 1800000,
-        "مبلغ کل (تومان)": 8100000000,
+        [unitPriceCol]: 1800000,
+        [totalAmountCol]: 8100000000,
         "وزن فیزیکی (٪)": 25,
         "تاریخ شروع اولیه": "1405/03/10",
         "تاریخ پایان اولیه": "1405/05/20",
@@ -359,8 +418,8 @@ export default function CbsContracts() {
         "عنوان فعالیت": "اجرای اسکلت اصلی سازه",
         "واحد سنجش": "تن",
         "حجم کل کار": 850,
-        "قیمت واحد (تومان)": 15000000,
-        "مبلغ کل (تومان)": 12750000000,
+        [unitPriceCol]: 15000000,
+        [totalAmountCol]: 12750000000,
         "وزن فیزیکی (٪)": 35,
         "تاریخ شروع اولیه": "1405/05/01",
         "تاریخ پایان اولیه": "1405/09/30",
@@ -372,8 +431,8 @@ export default function CbsContracts() {
         "عنوان فعالیت": "سفت‌کاری و دیوارهای محوطه",
         "واحد سنجش": "متر مربع",
         "حجم کل کار": 15000,
-        "قیمت واحد (تومان)": 800000,
-        "مبلغ کل (تومان)": 12000000000,
+        [unitPriceCol]: 800000,
+        [totalAmountCol]: 12000000000,
         "وزن فیزیکی (٪)": 20,
         "تاریخ شروع اولیه": "1405/08/01",
         "تاریخ پایان اولیه": "1405/12/29",
@@ -403,7 +462,7 @@ export default function CbsContracts() {
         const rawRows = XLSX.utils.sheet_to_json<any[]>(worksheet, { header: 1 });
 
         if (!rawRows || rawRows.length === 0) {
-          alert('فایل اکسل انتخاب شده خالی است یا فرمت آن صحیح نمی‌باشد.');
+          appToast.error('فایل اکسل انتخاب شده خالی است یا فرمت آن صحیح نمی‌باشد.');
           return;
         }
 
@@ -568,7 +627,7 @@ export default function CbsContracts() {
             const newAudit = [
               {
                 id: `log-${Date.now()}`,
-                user: 'Mostafa.nasrollahnejad@gmail.com',
+                user: currentUser?.username || 'system',
                 action: 'واردسازی WBS و زمان‌بندی از اکسل',
                 details: `تعداد ${importedMapping.length} ردیف WBS و برنامه زمان‌بندی اولیه از فایل اکسل وارد گردید. همخوانی ۱به۱ CBS و WBS برقرار شد.`,
                 date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').slice(0, 5)
@@ -659,7 +718,7 @@ export default function CbsContracts() {
         setConfirmDialog({
           isOpen: true,
           title: 'بارگذاری موفقیت‌آمیز WBS و به‌روزرسانی کنترل پروژه',
-          message: `اطلاعات ساختار شکست (WBS) و برنامه زمان‌بندی با موفقیت از فایل اکسل وارد گردید!\n• تعداد ردیف‌های ثبت شده: ${importedMapping.length} فعالیت\n• مبلغ کل پیمان: ${totalContractVal.toLocaleString('fa-IR')} تومان\n• کلیه بخش‌های کنترل و برنامه‌ریزی (WBS، نمودار گانت، شاخص‌های EVM و منحنی S) به صورت اتوماتیک به‌روزرسانی شدند.`,
+          message: `اطلاعات ساختار شکست (WBS) و برنامه زمان‌بندی با موفقیت از فایل اکسل وارد گردید!\n• تعداد ردیف‌های ثبت شده: ${importedMapping.length} فعالیت\n• مبلغ کل پیمان: ${totalContractVal.toLocaleString('fa-IR')} ${activeCurrency}\n• کلیه بخش‌های کنترل و برنامه‌ریزی (WBS، نمودار گانت، شاخص‌های EVM و منحنی S) به صورت اتوماتیک به‌روزرسانی شدند.`,
           confirmText: 'متوجه شدم',
           cancelText: '',
           isDanger: false,
@@ -822,12 +881,13 @@ export default function CbsContracts() {
     return rawProjectContracts.filter(c => {
       // If project is not allocated yet by System Admin:
       if (!isProjectAllocated) {
-        // ONLY Employer PM, Employer Site Supervisor, and System Admin can view registered contracts
-        return isEmployerPmorWS || currentUser?.role === 'SYSTEM_ADMIN';
+        // ONLY System Admin or owning Employer PM / Site Supervisor can view unallocated drafts
+        if (currentUser?.role === 'SYSTEM_ADMIN') return true;
+        return isOwnUnallocatedEmployerProject(activeProjectObj);
       }
       return true;
     });
-  }, [rawProjectContracts, isProjectAllocated, isEmployerPmorWS, currentUser]);
+  }, [rawProjectContracts, isProjectAllocated, isEmployerPmorWS, currentUser, activeProjectObj]);
 
   // Filtered Contracts
   const filteredContracts = projectContracts.filter(c => {
@@ -835,7 +895,9 @@ export default function CbsContracts() {
                           c.number.toLowerCase().includes(searchQuery.toLowerCase()) ||
                           c.contractor.toLowerCase().includes(searchQuery.toLowerCase());
     const matchesStatus = statusFilter === 'ALL' || c.status === statusFilter;
-    const matchesType = typeFilter === 'ALL' || c.type === typeFilter;
+    const matchesType =
+      typeFilter === 'ALL' ||
+      (typeFilter === 'CBS_EPC' ? c.type === 'CBS' || c.type === 'EPC' : c.type === typeFilter);
     return matchesSearch && matchesStatus && matchesType;
   });
 
@@ -891,21 +953,34 @@ export default function CbsContracts() {
     };
   };
 
-  // Legal 25% Ceiling Metrics (ماده ۲۹ شرایط عمومی پیمان)
+  // Legal Variation Ceiling Metrics (ماده ۲۲ نشریه ۵۴۹۰ برای CBS/EPC و ماده ۲۹ نشریه ۴۳۱۱ برای فهرست‌بهایی)
   const getContractLegal25Metrics = (contract: CbsContract) => {
+    const linkedProj = projects.find((p) => String(p.id).trim() === String(contract.projectId).trim());
+    const effectiveTerms = contract.cbsTerms || linkedProj?.cbsTerms;
+    const isCbsType = contract.type === 'CBS' || contract.type === 'EPC' || linkedProj?.contractType === 'CBS';
+    const maxCeilingPct = isCbsType
+      ? Number(effectiveTerms?.maxVariationCeilingPercent ?? 20)
+      : contract.type === 'LUMP_SUM'
+        ? Number(linkedProj?.lumpSumTerms?.maxVariationCeilingPercent ?? 10)
+        : 25;
+    const warnThresholdPct = Number((maxCeilingPct * 0.8).toFixed(1));
+
     const base = Math.max(1, contract.initialAmount || 1);
-    const approvedRevs = contract.revisions.filter(r => r.status === 'APPROVED');
+    const approvedRevs = contract.revisions.filter(r => r.status === 'APPROVED' && r.type !== 'PRICE_ADJUSTMENT');
     const positiveSum = approvedRevs.filter(r => r.amountDifference > 0).reduce((s, r) => s + r.amountDifference, 0);
     const negativeSum = approvedRevs.filter(r => r.amountDifference < 0).reduce((s, r) => s + Math.abs(r.amountDifference), 0);
     const netSum = approvedRevs.reduce((s, r) => s + r.amountDifference, 0);
     const positivePercent = contract.initialAmount > 0 ? Number(((positiveSum / base) * 100).toFixed(1)) : 0;
     const negativePercent = contract.initialAmount > 0 ? Number(((negativeSum / base) * 100).toFixed(1)) : 0;
     const variationPct = contract.initialAmount > 0 ? Number(((netSum / base) * 100).toFixed(1)) : 0;
-    const maxIncreaseCeiling = Math.round((contract.initialAmount || 0) * 0.25);
+    const maxIncreaseCeiling = Math.round(((contract.initialAmount || 0) * maxCeilingPct) / 100);
     const remainingIncreaseAllowance = Math.max(0, maxIncreaseCeiling - positiveSum);
-    const isWarning = positivePercent >= 20 || negativePercent >= 20;
-    const isExceeded = positivePercent > 25 || negativePercent > 25;
+    const isWarning = positivePercent >= warnThresholdPct || negativePercent >= warnThresholdPct;
+    const isExceeded = positivePercent > maxCeilingPct || negativePercent > maxCeilingPct;
     return {
+      isCbsType,
+      maxCeilingPct,
+      warnThresholdPct,
       positiveSum,
       negativeSum,
       positivePercent,
@@ -1069,10 +1144,10 @@ export default function CbsContracts() {
       if (c.id === contractId) {
         const log: ContractAuditLog = {
           id: `l-${Date.now()}`,
-          user: currentUser?.username || 'Mostafa.nasrollahnejad@gmail.com',
+          user: currentUser?.username || 'system',
           action: auditAction,
-          details: `جدول ساختار شکست (${updatedMapping.length} ردیف) با مجموع بودجه ${totalMappedAmount.toLocaleString('fa-IR')} تومان بروزرسانی و همگام‌سازی شد.`,
-          date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').slice(0, 5)
+          details: `جدول ساختار شکست (${updatedMapping.length} ردیف) با مجموع بودجه ${totalMappedAmount.toLocaleString('fa-IR')} ${c.currency || activeCurrency} بروزرسانی و همگام‌سازی شد.`,
+          date: getTodayShamsi()
         };
         return {
           ...c,
@@ -1193,6 +1268,7 @@ export default function CbsContracts() {
   const handleAddDirectWbsRow = (contractId: string) => {
     const target = contracts.find(c => c.id === contractId);
     if (!target) return;
+    if (!assertCanMutateContract(target.projectId, false)) return;
     const current = target.cbsMapping || [];
     const nextIdx = current.length + 1;
     const newRow: CbsMappingItem = {
@@ -1218,6 +1294,7 @@ export default function CbsContracts() {
     if (editingWbsRowIdx === null || !editingWbsRowDraft) return;
     const target = contracts.find(c => c.id === contractId);
     if (!target) return;
+    if (!assertCanMutateContract(target.projectId, false)) return;
     const updated = [...(target.cbsMapping || [])];
     const qty = Number(editingWbsRowDraft.quantity || 1);
     const uPrice = Number(editingWbsRowDraft.unitPrice || 0);
@@ -1241,13 +1318,17 @@ export default function CbsContracts() {
   const handleSaveEditedContract = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingContract) return;
+    if (!assertCanMutateContract(editingContract.projectId, false)) {
+      setEditingContract(null);
+      return;
+    }
 
     const calculatedAdvance = Math.round(((editingContract.initialAmount || 0) * (editingContract.advancePaymentPercent || 0)) / 100);
     setContracts(prev => prev.map(c => {
       if (c.id === editingContract.id) {
         const log: ContractAuditLog = {
           id: `l-${Date.now()}`,
-          user: currentUser?.username || 'Mostafa.nasrollahnejad@gmail.com',
+          user: currentUser?.username || 'system',
           action: 'ویرایش شناسنامه قرارداد',
           details: `مشخصات عمومی، مالی و نقاط عطف زمانی قرارداد "${editingContract.number}" بروزرسانی شد.`,
           date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').slice(0, 5)
@@ -1266,7 +1347,7 @@ export default function CbsContracts() {
   // Export Contracts Registry to Excel
   const handleExportRegistryExcel = () => {
     if (filteredContracts.length === 0) {
-      alert('هیچ قراردادی برای خروجی اکسل وجود ندارد.');
+      appToast.info('هیچ قراردادی برای خروجی اکسل وجود ندارد.');
       return;
     }
     const rows = filteredContracts.map((c, idx) => {
@@ -1319,7 +1400,7 @@ export default function CbsContracts() {
   const handleCreateContract = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newContractForm.number || !newContractForm.title || !newContractForm.contractor) {
-      alert('لطفاً اطلاعات ستاره‌دار و ضروری را تکمیل کنید.');
+      appToast.error('لطفاً اطلاعات ستاره‌دار و ضروری را تکمیل کنید.');
       return;
     }
 
@@ -1451,7 +1532,7 @@ export default function CbsContracts() {
       currentEndDate: newContractForm.initialEndDate || '1406/01/01',
       initialAmount: overrideInitialAmount,
       baseBudgetAmount: overrideBaseBudgetAmount,
-      currency: newContractForm.currency || 'تومان',
+      currency: newContractForm.currency || activeCurrency || 'ریال',
       exchangeRate: Number(newContractForm.exchangeRate || 1),
       paymentTerms: newContractForm.paymentTerms || '',
       billingPeriod: newContractForm.billingPeriod || 'ماهانه',
@@ -1460,10 +1541,14 @@ export default function CbsContracts() {
       advancePaymentAmount: calculatedAdvanceAmount,
       advanceRetentionPercent: Number(newContractForm.advanceRetentionPercent || 10),
       goodPerformanceRetentionPercent: Number(newContractForm.goodPerformanceRetentionPercent || 10),
-      insurancePercent: Number(newContractForm.insurancePercent || 5.3),
-      taxPercent: Number(newContractForm.taxPercent || 9),
+      insurancePercent: Number(newContractForm.insurancePercent ?? 5),
+      taxPercent: Number(newContractForm.taxPercent ?? 3),
       isTaxExempt: !!newContractForm.isTaxExempt,
-      otherDeductions: newContractForm.otherDeductions || 'طبق مفاد قرارداد',
+      otherDeductions:
+        newContractForm.otherDeductions ||
+        (newContractForm.type === 'CBS' || newContractForm.type === 'EPC'
+          ? 'طبق شرایط عمومی پیمان EPC (نشریه ۵۴۹۰)'
+          : 'طبق مفاد قرارداد'),
       specialConditions: newContractForm.specialConditions || '',
       cbsMapping: initialCbsMapping,
       warranties: [],
@@ -1478,10 +1563,10 @@ export default function CbsContracts() {
       auditLogs: [
         {
           id: `l-${Date.now()}`,
-          user: currentUser?.username || 'Mostafa.nasrollahnejad@gmail.com',
+          user: currentUser?.username || 'system',
           action: 'ایجاد قرارداد',
           details: `پیمان جدید با شماره ${newContractForm.number} به ثبت اولیه رسید.`,
-          date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').slice(0, 5)
+          date: getTodayShamsi()
         }
       ]
     };
@@ -1505,15 +1590,15 @@ export default function CbsContracts() {
       duration: 365,
       initialAmount: 0,
       baseBudgetAmount: 0,
-      currency: 'تومان',
+      currency: activeCurrency || 'ریال',
       exchangeRate: 1,
       paymentTerms: '',
       billingPeriod: 'ماهانه',
       adjustmentPeriod: 'فاقد تعدیل',
       advancePaymentPercent: 10,
       goodPerformanceRetentionPercent: 10,
-      insurancePercent: 5.3,
-      taxPercent: 9,
+      insurancePercent: 5,
+      taxPercent: 3,
       isTaxExempt: false,
       specialConditions: '',
     });
@@ -1605,12 +1690,14 @@ export default function CbsContracts() {
     const legal25 = getContractLegal25Metrics(contract);
     const timeMetrics = getContractTimeMetrics(contract);
 
+    const safeCur = escapeHtml(contract.currency || 'ریال');
+    const safeContractNum = escapeHtml(contract.number);
     const htmlContent = `
       <!DOCTYPE html>
       <html lang="fa" dir="rtl">
       <head>
         <meta charset="UTF-8">
-        <title>شناسنامه و گزارش جامع مدیریتی قرارداد - ${contract.number}</title>
+        <title>شناسنامه و گزارش جامع مدیریتی قرارداد - ${safeContractNum}</title>
         <style>
           @font-face { font-family: 'Vazir'; src: url('https://cdn.jsdelivr.net/gh/rastikerdar/vazir-font@v30.1.0/dist/Vazir.woff2') format('woff2'); }
           body { font-family: 'Vazir', Tahoma, sans-serif; padding: 32px; color: #0f172a; line-height: 1.6; background: #fff; }
@@ -1632,24 +1719,24 @@ export default function CbsContracts() {
         <div class="header">
           <div>
             <div class="title">شناسنامه رسمی و خلاصه مدیریتی پیمان</div>
-            <div class="subtitle">پروژه: ${activeProjectObj?.title || '-'} | الگوی پیمان: ${getContractTypeLabel(contract.type)}</div>
+            <div class="subtitle">پروژه: ${escapeHtml(activeProjectObj?.title || '-')} | الگوی پیمان: ${escapeHtml(getContractTypeLabel(contract.type))}</div>
           </div>
           <div style="text-align: left; font-size: 11px; font-weight: bold;">
-            شماره قرارداد: <strong>${contract.number}</strong><br>
-            تاریخ گزارش: ${new Date().toLocaleDateString('fa-IR')}
+            شماره قرارداد: <strong>${safeContractNum}</strong><br>
+            تاریخ گزارش: ${escapeHtml(new Date().toLocaleDateString('fa-IR'))}
           </div>
         </div>
 
         <div class="section">
           <div class="section-title">۱. مشخصات پایه، ارکان و نقاط عطف زمانی پیمان</div>
           <div class="grid">
-            <div><span class="label">موضوع پیمان:</span> <span class="value">${contract.title}</span></div>
-            <div><span class="label">کارفرما:</span> <span class="value">${contract.employer}</span></div>
-            <div><span class="label">پیمانکار اجرایی:</span> <span class="value">${contract.contractor}</span></div>
-            <div><span class="label">مشاور نظارت:</span> <span class="value">${contract.consultant}</span></div>
-            <div><span class="label">تاریخ ابلاغ / تحویل کارگاه:</span> <span class="value">${contract.issueDate} / ${contract.siteDeliveryDate || contract.startDate}</span></div>
-            <div><span class="label">تاریخ شروع / پایان جاری:</span> <span class="value">${contract.startDate} الی ${contract.currentEndDate}</span></div>
-            <div><span class="label">مدت اولیه / مدت با تمدید:</span> <span class="value">${contract.duration} روز / ${currentDuration} روز (+${durationDifferenceSum} روز)</span></div>
+            <div><span class="label">موضوع پیمان:</span> <span class="value">${escapeHtml(contract.title)}</span></div>
+            <div><span class="label">کارفرما:</span> <span class="value">${escapeHtml(contract.employer)}</span></div>
+            <div><span class="label">پیمانکار اجرایی:</span> <span class="value">${escapeHtml(contract.contractor)}</span></div>
+            <div><span class="label">مشاور نظارت:</span> <span class="value">${escapeHtml(contract.consultant)}</span></div>
+            <div><span class="label">تاریخ ابلاغ / تحویل کارگاه:</span> <span class="value">${escapeHtml(contract.issueDate)} / ${escapeHtml(contract.siteDeliveryDate || contract.startDate)}</span></div>
+            <div><span class="label">تاریخ شروع / پایان جاری:</span> <span class="value">${escapeHtml(contract.startDate)} الی ${escapeHtml(contract.currentEndDate)}</span></div>
+            <div><span class="label">مدت اولیه / مدت با تمدید:</span> <span class="value">${Number(contract.duration || 0)} روز / ${currentDuration} روز (+${durationDifferenceSum} روز)</span></div>
             <div><span class="label">درصد زمان سپری‌شده:</span> <span class="value">${timeMetrics.elapsedPercent}٪ (${timeMetrics.elapsedDays} روز)</span></div>
             <div><span class="label">پیشرفت فیزیکی (برنامه‌ای / واقعی):</span> <span class="value">برنامه: ${ledger.plannedProgress}٪ | واقعی: ${ledger.actualProgress}٪ (SPI: ${ledger.spi})</span></div>
           </div>
@@ -1658,12 +1745,12 @@ export default function CbsContracts() {
         <div class="section">
           <div class="section-title">۲. تراز مالی زنده، کارکرد و کنترل سقف قانونی ۲۵٪ (ماده ۲۹)</div>
           <div class="grid">
-            <div><span class="label">مبلغ اولیه پیمان:</span> <span class="value">${contract.initialAmount.toLocaleString('fa-IR')} ${contract.currency}</span></div>
-            <div><span class="label">خالص تغییرات الحاقیه‌ها:</span> <span class="value">${amountDifferenceSum.toLocaleString('fa-IR')} ${contract.currency} (افزایش: ${legal25.positivePercent}٪ | کاهش: ${legal25.negativePercent}٪)</span></div>
-            <div><span class="label">سقف مبلغ جاری پیمان:</span> <span class="value">${currentAmount.toLocaleString('fa-IR')} ${contract.currency}</span></div>
-            <div><span class="label">کارکرد ناخالص تاییدشده:</span> <span class="value">${ledger.certifiedGrossAmount.toLocaleString('fa-IR')} ${contract.currency}</span></div>
-            <div><span class="label">مانده تعهدات پیمانکار (Backlog):</span> <span class="value">${ledger.remainingBacklogAmount.toLocaleString('fa-IR')} ${contract.currency}</span></div>
-            <div><span class="label">سپرده حسن انجام کار (${contract.goodPerformanceRetentionPercent}٪):</span> <span class="value">${ledger.retainedPerformanceAmount.toLocaleString('fa-IR')} ${contract.currency}</span></div>
+            <div><span class="label">مبلغ اولیه پیمان:</span> <span class="value">${contract.initialAmount.toLocaleString('fa-IR')} ${safeCur}</span></div>
+            <div><span class="label">خالص تغییرات الحاقیه‌ها:</span> <span class="value">${amountDifferenceSum.toLocaleString('fa-IR')} ${safeCur} (افزایش: ${legal25.positivePercent}٪ | کاهش: ${legal25.negativePercent}٪)</span></div>
+            <div><span class="label">سقف مبلغ جاری پیمان:</span> <span class="value">${currentAmount.toLocaleString('fa-IR')} ${safeCur}</span></div>
+            <div><span class="label">کارکرد ناخالص تاییدشده:</span> <span class="value">${ledger.certifiedGrossAmount.toLocaleString('fa-IR')} ${safeCur}</span></div>
+            <div><span class="label">مانده تعهدات پیمانکار (Backlog):</span> <span class="value">${ledger.remainingBacklogAmount.toLocaleString('fa-IR')} ${safeCur}</span></div>
+            <div><span class="label">سپرده حسن انجام کار (${Number(contract.goodPerformanceRetentionPercent || 0)}٪):</span> <span class="value">${ledger.retainedPerformanceAmount.toLocaleString('fa-IR')} ${safeCur}</span></div>
           </div>
         </div>
 
@@ -1671,17 +1758,17 @@ export default function CbsContracts() {
           <div class="section-title">۳. سوابق الحاقیه‌ها، دستورکارها و تمدید مدت پیمان</div>
           <table>
             <thead>
-              <tr><th>عنوان سند</th><th>شماره ابلاغیه / مستند</th><th>نوع تغییر</th><th>تاثیر مالی (${contract.currency})</th><th>تمدید مدت</th><th>تاریخ ابلاغ</th></tr>
+              <tr><th>عنوان سند</th><th>شماره ابلاغیه / مستند</th><th>نوع تغییر</th><th>تاثیر مالی (${safeCur})</th><th>تمدید مدت</th><th>تاریخ ابلاغ</th></tr>
             </thead>
             <tbody>
               ${contract.revisions.map(r => `
                 <tr>
-                  <td>${r.version}</td>
-                  <td>${r.orderNumber || '-'} ${r.clauseRef ? `(${r.clauseRef})` : ''}</td>
+                  <td>${escapeHtml(r.version)}</td>
+                  <td>${escapeHtml(r.orderNumber || '-')} ${r.clauseRef ? `(${escapeHtml(r.clauseRef)})` : ''}</td>
                   <td>${r.type === 'AMENDMENT' ? 'تغییر مقادیر/مبلغ' : r.type === 'TIME_EXTENSION' ? 'تمدید مدت' : r.type === 'PRICE_ADJUSTMENT' ? 'تعدیل' : 'تغییر مشخصات'}</td>
-                  <td>${r.amountDifference.toLocaleString('fa-IR')}</td>
-                  <td>${r.durationDifference} روز</td>
-                  <td>${r.approvedDate}</td>
+                  <td>${Number(r.amountDifference || 0).toLocaleString('fa-IR')}</td>
+                  <td>${Number(r.durationDifference || 0)} روز</td>
+                  <td>${escapeHtml(r.approvedDate)}</td>
                 </tr>
               `).join('')}
               ${contract.revisions.length === 0 ? '<tr><td colspan="6" style="text-align:center">فاقد الحاقیه ثبت‌شده</td></tr>' : ''}
@@ -1693,17 +1780,17 @@ export default function CbsContracts() {
           <div class="section-title">۴. فهرست تضامین بانکی و بیمه‌نامه‌های پیمان</div>
           <table>
             <thead>
-              <tr><th>نوع تضمین / بیمه‌نامه</th><th>بانک / بیمه‌گر</th><th>شماره سند</th><th>مبلغ (${contract.currency})</th><th>تاریخ صدور</th><th>تاریخ انقضا</th></tr>
+              <tr><th>نوع تضمین / بیمه‌نامه</th><th>بانک / بیمه‌گر</th><th>شماره سند</th><th>مبلغ (${safeCur})</th><th>تاریخ صدور</th><th>تاریخ انقضا</th></tr>
             </thead>
             <tbody>
               ${contract.warranties.map(w => `
                 <tr>
-                  <td>${w.type === 'PERFORMANCE_BOND' ? 'حسن انجام تعهدات' : w.type === 'ADVANCE_PAYMENT' ? 'پیش‌پرداخت' : w.type === 'INSURANCE_CAR' ? 'بیمه تمام‌خطر (CAR)' : w.type === 'THIRD_PARTY_INSURANCE' ? 'بیمه مسئولیت مدنی' : w.type}</td>
-                  <td>${w.issuerBank}</td>
-                  <td>${w.referenceNumber}</td>
-                  <td>${w.amount.toLocaleString('fa-IR')}</td>
-                  <td>${w.issueDate}</td>
-                  <td>${w.expiryDate}</td>
+                  <td>${escapeHtml(w.type === 'PERFORMANCE_BOND' ? 'حسن انجام تعهدات' : w.type === 'ADVANCE_PAYMENT' ? 'پیش‌پرداخت' : w.type === 'INSURANCE_CAR' ? 'بیمه تمام‌خطر (CAR)' : w.type === 'THIRD_PARTY_INSURANCE' ? 'بیمه مسئولیت مدنی' : w.type)}</td>
+                  <td>${escapeHtml(w.issuerBank)}</td>
+                  <td>${escapeHtml(w.referenceNumber)}</td>
+                  <td>${Number(w.amount || 0).toLocaleString('fa-IR')}</td>
+                  <td>${escapeHtml(w.issueDate)}</td>
+                  <td>${escapeHtml(w.expiryDate)}</td>
                 </tr>
               `).join('')}
               ${contract.warranties.length === 0 ? '<tr><td colspan="6" style="text-align:center">فاقد تضمین یا بیمه‌نامه ثبت‌شده</td></tr>' : ''}
@@ -1738,6 +1825,7 @@ export default function CbsContracts() {
   };
 
   const handleDeleteContract = (id: string, name: string) => {
+    if (!assertCanMutateContract(null, true)) return;
     setConfirmDialog({
       isOpen: true,
       title: 'تأیید حذف پیمان',
@@ -1783,19 +1871,25 @@ export default function CbsContracts() {
   const handleAddRevision = (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedContractId || !newRevisionForm.version) return;
+    if (!assertCanMutateContract(selectedContract?.projectId, false)) return;
 
+    const defaultClauseRef =
+      selectedContract?.type === 'CBS' || selectedContract?.type === 'EPC'
+        ? 'ماده ۲۲ شرایط عمومی پیمان EPC (نشریه ۵۴۹۰)'
+        : 'ماده ۲۹ شرایط عمومی پیمان';
+    const todayStr = getTodayShamsi();
     const revision: ContractRevision = {
       id: `rev-${Date.now()}`,
       version: newRevisionForm.version,
       type: newRevisionForm.type as any || 'AMENDMENT',
-      date: new Date().toLocaleDateString('fa-IR'),
-      approvedDate: newRevisionForm.approvedDate || new Date().toLocaleDateString('fa-IR'),
+      date: todayStr,
+      approvedDate: newRevisionForm.approvedDate || todayStr,
       changesDescription: newRevisionForm.changesDescription || '',
       amountDifference: Number(newRevisionForm.amountDifference || 0),
       durationDifference: Number(newRevisionForm.durationDifference || 0),
       status: 'APPROVED',
       orderNumber: newRevisionForm.orderNumber || '',
-      clauseRef: newRevisionForm.clauseRef || 'ماده ۲۹ شرایط عمومی پیمان'
+      clauseRef: newRevisionForm.clauseRef || defaultClauseRef
     };
 
     setContracts(prev => prev.map(c => {
@@ -1809,10 +1903,10 @@ export default function CbsContracts() {
 
         const log: ContractAuditLog = {
           id: `l-${Date.now()}`,
-          user: currentUser?.username || 'Mostafa.nasrollahnejad@gmail.com',
+          user: currentUser?.username || 'system',
           action: 'افزودن الحاقیه / ابلاغیه تغییر',
-          details: `سند "${revision.version}" (${revision.clauseRef || 'ماده ۲۹'}) با تاثیر مبلغ ${revision.amountDifference.toLocaleString('fa-IR')} و ${revision.durationDifference} روز ثبت شد.`,
-          date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').slice(0, 5)
+          details: `سند "${revision.version}" (${revision.clauseRef || defaultClauseRef}) با تاثیر مبلغ ${revision.amountDifference.toLocaleString('fa-IR')} ${c.currency || activeCurrency} و ${revision.durationDifference} روز ثبت شد.`,
+          date: todayStr
         };
 
         return {
@@ -1834,7 +1928,7 @@ export default function CbsContracts() {
       durationDifference: 0,
       status: 'APPROVED',
       orderNumber: '',
-      clauseRef: 'ماده ۲۹ شرایط عمومی پیمان'
+      clauseRef: defaultClauseRef
     });
   };
 
@@ -1842,6 +1936,7 @@ export default function CbsContracts() {
   const handleAddWarranty = (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedContractId || !newWarrantyForm.issuerBank || !newWarrantyForm.referenceNumber) return;
+    if (!assertCanMutateContract(selectedContract?.projectId, false)) return;
 
     const warranty: ContractWarranty = {
       id: `w-${Date.now()}`,
@@ -1859,7 +1954,7 @@ export default function CbsContracts() {
       if (c.id === selectedContractId) {
         const log: ContractAuditLog = {
           id: `l-${Date.now()}`,
-          user: currentUser?.username || 'Mostafa.nasrollahnejad@gmail.com',
+          user: currentUser?.username || 'system',
           action: 'افزودن تضمین / بیمه‌نامه',
           details: `سند تضمین/بیمه شماره ${warranty.referenceNumber} (${warranty.issuerBank}) به مبلغ ${warranty.amount.toLocaleString('fa-IR')} ثبت شد.`,
           date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').slice(0, 5)
@@ -1895,7 +1990,7 @@ export default function CbsContracts() {
         const target = c.warranties.find(w => w.id === warrantyId);
         const log: ContractAuditLog = {
           id: `l-${Date.now()}`,
-          user: currentUser?.username || 'Mostafa.nasrollahnejad@gmail.com',
+          user: currentUser?.username || 'system',
           action: 'ویرایش وضعیت ضمانت',
           details: `وضعیت ضمانت‌نامه ${target?.referenceNumber} به ${newStatus === 'RELEASED' ? 'آزاد شده' : newStatus === 'EXPIRED' ? 'سررسید شده' : 'فعال'} تغییر یافت.`,
           date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').slice(0, 5)
@@ -1913,6 +2008,7 @@ export default function CbsContracts() {
   // Delete Revision
   const handleDeleteRevision = (revisionId: string) => {
     if (!selectedContractId) return;
+    if (!assertCanMutateContract(selectedContract?.projectId, false)) return;
     const rev = selectedContract?.revisions.find(r => r.id === revisionId);
     const targetProjId = selectedContract?.projectId || selectedProjectId;
     const removedDays = Number(rev?.durationDifference) || 0;
@@ -1925,7 +2021,7 @@ export default function CbsContracts() {
             : c.currentEndDate;
         const log: ContractAuditLog = {
           id: `l-${Date.now()}`,
-          user: currentUser?.username || 'Mostafa.nasrollahnejad@gmail.com',
+          user: currentUser?.username || 'system',
           action: 'حذف الحاقیه',
           details: `الحاقیه/دستورکار شماره ${rev?.version || revisionId} حذف شد.`,
           date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').slice(0, 5)
@@ -1975,13 +2071,17 @@ export default function CbsContracts() {
   const handleSaveEditRevision = (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedContractId || !editingRevision) return;
+    if (!assertCanMutateContract(selectedContract?.projectId, false)) {
+      setEditingRevision(null);
+      return;
+    }
 
     setContracts(prev => prev.map(c => {
       if (c.id === selectedContractId) {
         const updatedRevisions = c.revisions.map(r => r.id === editingRevision.id ? editingRevision : r);
         const log: ContractAuditLog = {
           id: `l-${Date.now()}`,
-          user: currentUser?.username || 'Mostafa.nasrollahnejad@gmail.com',
+          user: currentUser?.username || 'system',
           action: 'ویرایش الحاقیه',
           details: `اطلاعات الحاقیه/تغییر شماره ${editingRevision.version} ویرایش و به‌روزرسانی شد.`,
           date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').slice(0, 5)
@@ -2000,13 +2100,14 @@ export default function CbsContracts() {
   // Delete Warranty
   const handleDeleteWarranty = (warrantyId: string) => {
     if (!selectedContractId) return;
+    if (!assertCanMutateContract(selectedContract?.projectId, false)) return;
     const w = selectedContract?.warranties.find(item => item.id === warrantyId);
     setContracts(prev => prev.map(c => {
       if (c.id === selectedContractId) {
         const updated = c.warranties.filter(item => item.id !== warrantyId);
         const log: ContractAuditLog = {
           id: `l-${Date.now()}`,
-          user: currentUser?.username || 'Mostafa.nasrollahnejad@gmail.com',
+          user: currentUser?.username || 'system',
           action: 'حذف ضمانت‌نامه',
           details: `ضمانت‌نامه شماره ${w?.referenceNumber || warrantyId} حذف گردید.`,
           date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').slice(0, 5)
@@ -2025,13 +2126,17 @@ export default function CbsContracts() {
   const handleSaveEditWarranty = (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedContractId || !editingWarranty) return;
+    if (!assertCanMutateContract(selectedContract?.projectId, false)) {
+      setEditingWarranty(null);
+      return;
+    }
 
     setContracts(prev => prev.map(c => {
       if (c.id === selectedContractId) {
         const updated = c.warranties.map(w => w.id === editingWarranty.id ? editingWarranty : w);
         const log: ContractAuditLog = {
           id: `l-${Date.now()}`,
-          user: currentUser?.username || 'Mostafa.nasrollahnejad@gmail.com',
+          user: currentUser?.username || 'system',
           action: 'ویرایش ضمانت‌نامه',
           details: `اطلاعات ضمانت‌نامه شماره ${editingWarranty.referenceNumber} ویرایش شد.`,
           date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').slice(0, 5)
@@ -2066,7 +2171,7 @@ export default function CbsContracts() {
       if (c.id === selectedContractId) {
         const log: ContractAuditLog = {
           id: `l-${Date.now()}`,
-          user: currentUser?.username || 'Mostafa.nasrollahnejad@gmail.com',
+          user: currentUser?.username || 'system',
           action: 'بارگذاری پیوست فنی',
           details: `${newAttachments.length} فایل جدید به اسناد قرارداد پیوست شد: (${newAttachments.map(a => a.name).join(', ')})`,
           date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').slice(0, 5)
@@ -2090,7 +2195,7 @@ export default function CbsContracts() {
         const updated = c.attachments.filter(a => a.id !== attId);
         const log: ContractAuditLog = {
           id: `l-${Date.now()}`,
-          user: 'Mostafa.nasrollahnejad@gmail.com',
+          user: currentUser?.username || 'system',
           action: 'حذف پیوست',
           details: `فایل پیوست ${att?.name || attId} حذف گردید.`,
           date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').slice(0, 5)
@@ -2121,7 +2226,7 @@ export default function CbsContracts() {
           if (c.id === selectedContractId) {
             const log: ContractAuditLog = {
               id: `l-${Date.now()}`,
-              user: 'Mostafa.nasrollahnejad@gmail.com',
+              user: currentUser?.username || 'system',
               action: 'گردش کار',
               details: `تغییر وضعیت قرارداد از ${c.status} به ${targetStatus} (${stepName}).`,
               date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').slice(0, 5)
@@ -2146,7 +2251,7 @@ export default function CbsContracts() {
 
     const note: ContractNote = {
       id: `n-${Date.now()}`,
-      author: 'Mostafa.nasrollahnejad@gmail.com',
+      author: currentUser?.username || 'system',
       text: noteText,
       date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').slice(0, 5)
     };
@@ -2165,9 +2270,11 @@ export default function CbsContracts() {
 
   // Sync CBS Nodes from Project CBS Definition to Contract Mapping
   const handleSyncCbsNodes = (contractId: string) => {
+    const targetContract = contracts.find((c) => c.id === contractId);
+    if (!assertCanMutateContract(targetContract?.projectId || selectedProjectId, false)) return;
     const savedNodes = localStorage.getItem('hamyar_cbs_nodes');
     if (!savedNodes) {
-      alert('هیچ ساختار شکستی (CBS) برای این پروژه تعریف نشده است. لطفاً ابتدا در منوی «مدیریت CBS» گره‌ها را تعریف کنید.');
+      appToast.error('هیچ ساختار شکستی (CBS) برای این پروژه تعریف نشده است. لطفاً ابتدا در بخش مدیریت قراردادها ساختار شکست را تعریف کنید.');
       return;
     }
     
@@ -2176,7 +2283,7 @@ export default function CbsContracts() {
       const projectNodes = allNodes.filter((n: any) => String(n.projectId).trim() === String(selectedProjectId).trim());
       
       if (projectNodes.length === 0) {
-        alert('هیچ گره ساختار شکستی (CBS) فعال در این پروژه یافت نشد.');
+        appToast.error('هیچ گره ساختار شکستی (CBS) فعال در این پروژه یافت نشد.');
         return;
       }
       
@@ -2194,12 +2301,13 @@ export default function CbsContracts() {
 
       setContracts(prev => prev.map(c => {
         if (c.id === contractId) {
+          const curLabel = c.currency || 'ریال';
           const updatedAudit = [
             {
               id: `l-${Date.now()}`,
-              user: 'Mostafa.nasrollahnejad@gmail.com',
+              user: currentUser?.username || 'system',
               action: 'همگام‌سازی ساختار شکست CBS',
-              details: `تعداد ${projectNodes.length} گره ساختار شکست با مبالغ مصوب با پیمان همگام‌سازی شد. مبلغ جدید پیمان: ${totalCbsBudget.toLocaleString('fa-IR')} تومان`,
+              details: `تعداد ${projectNodes.length} گره ساختار شکست با مبالغ مصوب با پیمان همگام‌سازی شد. مبلغ جدید پیمان: ${totalCbsBudget.toLocaleString('fa-IR')} ${curLabel}`,
               date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').slice(0, 5)
             },
             ...c.auditLogs
@@ -2215,12 +2323,12 @@ export default function CbsContracts() {
         return c;
       }));
 
-      alert(`همگام‌سازی با موفقیت انجام شد!
-تعداد گره‌های منتقل شده: ${projectNodes.length} عدد
-مبلغ کل پیمان بر اساس بودجه مصوب CBS تنظیم شد: ${totalCbsBudget.toLocaleString('fa-IR')} تومان`);
+      appToast.success(
+        `همگام‌سازی انجام شد (${projectNodes.length.toLocaleString('fa-IR')} گره · مبلغ کل: ${totalCbsBudget.toLocaleString('fa-IR')} ${targetContract?.currency || 'ریال'})`
+      );
     } catch (e) {
       console.error("Error syncing CBS nodes", e);
-      alert('خطا در خواندن یا پردازش اطلاعات ساختار شکست.');
+      appToast.error('خطا در خواندن یا پردازش اطلاعات ساختار شکست.');
     }
   };
 
@@ -2229,6 +2337,7 @@ export default function CbsContracts() {
   const handleAddMapping = (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedContractId || !selectedContract || !mappingForm.cbsCode) return;
+    if (!assertCanMutateContract(selectedContract.projectId, false)) return;
 
     const totalAllocated = selectedContract.cbsMapping.reduce((sum, item) => sum + item.allocatedAmount, 0);
     const { currentAmount } = calculateContractAmounts(selectedContract);
@@ -2237,8 +2346,9 @@ export default function CbsContracts() {
     const existingMapping = selectedContract.cbsMapping.find(item => item.cbsCode.trim() === mappingForm.cbsCode.trim());
     const existingAmount = existingMapping ? existingMapping.allocatedAmount : 0;
 
+    const contractCurrency = selectedContract.currency || activeCurrency;
     if (totalAllocated - existingAmount + Number(mappingForm.allocatedAmount) > currentAmount) {
-      alert('مجموع توزیع بودجه در ساختار شکست نمی‌تواند بیشتر از مبلغ کل قرارداد باشد!');
+      appToast.error('مجموع توزیع بودجه در ساختار شکست نمی‌تواند بیشتر از مبلغ کل قرارداد باشد!');
       return;
     }
 
@@ -2257,22 +2367,18 @@ export default function CbsContracts() {
       const requestedAmount = Number(mappingForm.allocatedAmount);
 
       if (totalAllocatedInOtherContracts + requestedAmount > baselineCeiling) {
-        alert(`خطای کنترل سقف تخصیص بر اساس بودجه مبنا:
-کد ساختار شکست: ${targetCbsNode.code} (${targetCbsNode.title})
-بودجه مصوب مبنا (سقف کل مجاز): ${baselineCeiling.toLocaleString('fa-IR')} تومان
-مجموع تخصیص یافته در سایر قراردادها: ${totalAllocatedInOtherContracts.toLocaleString('fa-IR')} تومان
-مبلغ پیشنهادی جدید در این پیمان: ${requestedAmount.toLocaleString('fa-IR')} تومان
-انحراف و سرریز مازاد: ${((totalAllocatedInOtherContracts + requestedAmount) - baselineCeiling).toLocaleString('fa-IR')} تومان مازاد بر بودجه مصوب!
-
-تخصیص متوقف گردید. لطفاً مبلغ تخصیصی را کاهش دهید یا ابتدا بودجه مصوب مبنا را در بخش مدیریت CBS افزایش دهید.`);
+        const overflow = (totalAllocatedInOtherContracts + requestedAmount) - baselineCeiling;
+        appToast.error(
+          `خطای سقف بودجه مبنا در کد ${targetCbsNode.code}: سقف مجاز ${baselineCeiling.toLocaleString('fa-IR')} ${contractCurrency} | سرریز مازاد ${overflow.toLocaleString('fa-IR')} ${contractCurrency}.`
+        );
         return;
       }
     } else if (cbsNodes.length > 0) {
-      alert('کد ساختار شکست وارد شده در تعاریف ساختار شکست (CBS) پروژه یافت نشد! لطفاً از لیست کدهای معتبر انتخاب کنید.');
+      appToast.error('کد ساختار شکست وارد شده در تعاریف ساختار شکست (CBS) پروژه یافت نشد! لطفاً از لیست کدهای معتبر انتخاب کنید.');
       return;
     }
 
-    const calculatedWeightPercent = (Number(mappingForm.allocatedAmount) / currentAmount) * 100;
+    const calculatedWeightPercent = currentAmount > 0 ? (Number(mappingForm.allocatedAmount) / currentAmount) * 100 : 0;
 
     const newItem: CbsMappingItem = {
       cbsCode: mappingForm.cbsCode.trim(),
@@ -2291,18 +2397,17 @@ export default function CbsContracts() {
         }
 
         // recalculate weights of all mapped items dynamically
-        const newTotalMapped = updatedMapping.reduce((s, m) => s + m.allocatedAmount, 0);
         updatedMapping = updatedMapping.map(m => ({
           ...m,
-          weightPercent: Number(((m.allocatedAmount / currentAmount) * 100).toFixed(2))
+          weightPercent: currentAmount > 0 ? Number(((m.allocatedAmount / currentAmount) * 100).toFixed(2)) : 0
         }));
 
         const log: ContractAuditLog = {
           id: `l-${Date.now()}`,
-          user: 'Mostafa.nasrollahnejad@gmail.com',
+          user: currentUser?.username || 'system',
           action: 'تخصیص CBS',
-          details: `مبلغ ${Number(mappingForm.allocatedAmount).toLocaleString('fa-IR')} تومان به کد CBS ${mappingForm.cbsCode} تخصیص یافت. (کنترل سقف بودجه مبنا انجام شد)`,
-          date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').slice(0, 5)
+          details: `مبلغ ${Number(mappingForm.allocatedAmount).toLocaleString('fa-IR')} ${contractCurrency} به کد CBS ${mappingForm.cbsCode} تخصیص یافت. (کنترل سقف بودجه مبنا انجام شد)`,
+          date: getTodayShamsi()
         };
 
         return {
@@ -2436,7 +2541,7 @@ export default function CbsContracts() {
           <button
             onClick={() => {
               if (!isEmployerPmorWS && currentUser?.role !== 'SYSTEM_ADMIN') {
-                alert('ثبت قرارداد جدید صرفاً توسط مدیر پروژه کارفرما، سرپرست کارگاه کارفرما و مدیر کل سیستم امکان‌پذیر است.');
+                appToast.error('ثبت قرارداد جدید صرفاً توسط مدیر پروژه کارفرما، سرپرست کارگاه کارفرما و مدیر کل سیستم امکان‌پذیر است.');
                 return;
               }
               setNewContractForm(prev => ({
@@ -2574,17 +2679,84 @@ export default function CbsContracts() {
                   </span>
                   <div>
                     <span className="font-black text-stone-900 dark:text-white block">
-                      کنترل سقف قانونی ۲۵٪ تغییرات مقادیر (ماده ۲۹ شرایط عمومی پیمان)
+                      {isCbsProject
+                        ? `کنترل سقف قانونی ماده ۲۲ نشریه ۵۴۹۰ (±${Number(activeProjectObj?.cbsTerms?.maxVariationCeilingPercent ?? 20).toLocaleString('fa-IR')}٪ تغییرات محدوده EPC)`
+                        : 'کنترل سقف قانونی ۲۵٪ تغییرات مقادیر (ماده ۲۹ شرایط عمومی پیمان)'}
                     </span>
                     {highVariationContracts.length > 0 ? (
                       <span>
-                        در <strong>{highVariationContracts.length.toLocaleString('fa-IR')} قرارداد</strong> میزان الحاقیه‌ها از مرز هشدار ۲۰٪ عبور کرده است. لطفاً سقف مجاز ماده ۲۹ را بررسی نمایید.
+                        در <strong>{highVariationContracts.length.toLocaleString('fa-IR')} قرارداد</strong> میزان الحاقیه‌ها به آستانه هشدار سقف قانونی رسیده یا از آن عبور کرده است.
                       </span>
                     ) : (
                       <span>
-                        تغییرات مقادیر و مبالغ تمامی پیمان‌ها در محدوده مجاز قانونی (حداکثر ۲۵٪ افزایش یا کاهش مبلغ اولیه پیمان) قرار دارد.
+                        {isCbsProject
+                          ? `تغییرات محدوده و مبالغ پیمان EPC در سقف مجاز ماده ۲۲ (±${Number(activeProjectObj?.cbsTerms?.maxVariationCeilingPercent ?? 20).toLocaleString('fa-IR')}٪ مبلغ اولیه) قرار دارد.`
+                          : 'تغییرات مقادیر و مبالغ تمامی پیمان‌ها در محدوده مجاز قانونی (حداکثر ۲۵٪ افزایش یا کاهش مبلغ اولیه پیمان) قرار دارد.'}
                       </span>
                     )}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Circular 5490 EPC / CBS Legal & Financial Terms Summary Bar */}
+          {isCbsProject && activeProjectObj && (() => {
+            const cbsNodesForProj = (() => {
+              try {
+                const raw = JSON.parse(localStorage.getItem('hamyar_cbs_nodes') || '[]');
+                return Array.isArray(raw)
+                  ? raw.filter((n: any) => String(n.projectId).trim() === String(activeProjectObj.id).trim())
+                  : [];
+              } catch {
+                return [];
+              }
+            })();
+            const legalFin = computeContractLegalFinancials(activeProjectObj, { cbsNodes: cbsNodesForProj });
+            const terms = activeProjectObj.cbsTerms;
+            return (
+              <div className="bg-white dark:bg-slate-900 p-4 rounded-3xl border border-amber-200/80 dark:border-amber-800/40 shadow-sm">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                  <div className="flex items-center gap-2">
+                    <span className="p-2 rounded-xl bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300">
+                      <ShieldCheck size={16} />
+                    </span>
+                    <span className="text-xs font-black text-stone-900 dark:text-white">
+                      خلاصه ضوابط اختصاصی پیمان EPC / CBS (نشریه ۵۴۹۰)
+                    </span>
+                  </div>
+                  <span className="text-[11px] font-bold text-amber-700 dark:text-amber-300">
+                    {legalFin.legalFrameworkLabel}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                  <div className="p-3 rounded-2xl bg-[#faf8f4] dark:bg-slate-800/80 border border-[#ece5d8] dark:border-slate-700">
+                    <span className="text-[10px] font-bold text-stone-500 dark:text-slate-400 block">سقف تغییر محدوده / جریمه تأخیر</span>
+                    <span className="font-black text-stone-900 dark:text-white mt-1 block">
+                      ماده ۲۲: ±{legalFin.maxVariationCeilingPct.toLocaleString('fa-IR')}٪ | جریمه: {Number(terms?.liquidatedDamagesCapPercent ?? 10).toLocaleString('fa-IR')}٪
+                    </span>
+                  </div>
+                  <div className="p-3 rounded-2xl bg-[#faf8f4] dark:bg-slate-800/80 border border-[#ece5d8] dark:border-slate-700">
+                    <span className="text-[10px] font-bold text-stone-500 dark:text-slate-400 block">نرخ تفکیکی بیمه E / P / C</span>
+                    <span className="font-black text-stone-900 dark:text-white mt-1 block">
+                      E: {terms?.engineeringInsurancePercent ?? legalFin.flatInsurancePct ?? legalFin.insurancePct}٪ | P: {terms?.procurementInsurancePercent ?? legalFin.flatInsurancePct ?? legalFin.insurancePct}٪ | C: {terms?.constructionInsurancePercent ?? legalFin.flatInsurancePct ?? legalFin.insurancePct}٪
+                    </span>
+                  </div>
+                  <div className="p-3 rounded-2xl bg-[#faf8f4] dark:bg-slate-800/80 border border-[#ece5d8] dark:border-slate-700">
+                    <span className="text-[10px] font-bold text-stone-500 dark:text-slate-400 block">
+                      {legalFin.isWeightedEpcInsurance ? 'بیمه مؤثر وزن‌دار E/P/C (ماده ۳۸)' : 'برآورد بیمه ماده ۳۸'}
+                    </span>
+                    <span className="font-black text-amber-700 dark:text-amber-300 mt-1 block">
+                      {legalFin.insurancePct.toLocaleString('fa-IR')}٪ — {(legalFin.insuranceAmount / 1000000000).toLocaleString('fa-IR', { maximumFractionDigits: 2 })} میلیارد {activeCurrency}
+                    </span>
+                  </div>
+                  <div className="p-3 rounded-2xl bg-[#faf8f4] dark:bg-slate-800/80 border border-[#ece5d8] dark:border-slate-700">
+                    <span className="text-[10px] font-bold text-stone-500 dark:text-slate-400 block">بخش ارزی و نرخ مبنا</span>
+                    <span className="font-black text-stone-900 dark:text-white mt-1 block">
+                      {terms?.hasForeignCurrencyPortion
+                        ? `${terms.foreignCurrencyCode || 'EUR'} — نرخ مبنا ${Number(terms.baseExchangeRate || 0).toLocaleString('fa-IR')} ${activeCurrency}`
+                        : 'تمام‌ریالی (فاقد بخش ارزی)'}
+                    </span>
                   </div>
                 </div>
               </div>
@@ -2853,13 +3025,26 @@ export default function CbsContracts() {
                 <option value="CLOSED">تحویل قطعی / مختومه</option>
               </select>
 
+              <button
+                type="button"
+                onClick={() => setTypeFilter((prev) => (prev === 'CBS_EPC' ? 'ALL' : 'CBS_EPC'))}
+                className={`px-3.5 py-2.5 rounded-2xl text-xs font-black border transition-all cursor-pointer ${
+                  typeFilter === 'CBS_EPC'
+                    ? 'bg-amber-500 text-stone-950 border-amber-500 shadow-sm'
+                    : 'bg-[#faf8f4] dark:bg-slate-800 text-stone-700 dark:text-slate-200 border-[#ece5d8] dark:border-slate-700 hover:border-amber-400'
+                }`}
+              >
+                فقط قراردادهای CBS / EPC
+              </button>
+
               <select
                 value={typeFilter}
                 onChange={(e) => setTypeFilter(e.target.value)}
                 className="px-3.5 py-2.5 bg-[#faf8f4] dark:bg-slate-800 border border-[#ece5d8] dark:border-slate-700 rounded-2xl text-xs font-bold text-stone-700 dark:text-slate-200 focus:outline-none"
               >
                 <option value="ALL">همه الگوهای پیمان</option>
-                {isCbsProject && <option value="CBS">CBS (ساختار شکست یکپارچه)</option>}
+                <option value="CBS_EPC">فقط CBS و EPC (نشریه ۵۴۹۰)</option>
+                <option value="CBS">CBS (ساختار شکست یکپارچه)</option>
                 <option value="EPC">EPC (طراحی، خرید و ساخت)</option>
                 <option value="UNIT_PRICE">فهرست‌بهایی / آحادبها</option>
                 <option value="LUMP_SUM">مقطوع (Lump Sum)</option>
@@ -3065,7 +3250,7 @@ export default function CbsContracts() {
                             </span>
                           </td>
                           <td className="p-4 text-xs font-mono font-black text-stone-800 dark:text-slate-200">
-                            {(p.initialBudget || 0).toLocaleString('fa-IR')} تومان
+                            {(p.initialBudget || 0).toLocaleString('fa-IR')} {p.currency || 'ریال'}
                           </td>
                           <td className="p-4 text-center">
                             <span className="text-xs font-black text-amber-600 dark:text-amber-400">
@@ -3891,10 +4076,10 @@ export default function CbsContracts() {
                                               setEditingWbsRowIdx(null);
                                               setEditingWbsRowDraft(null);
                                             }}
-                                            className="p-1.5 bg-stone-200 dark:bg-stone-700 text-stone-700 dark:text-stone-200 rounded-lg cursor-pointer"
+                                            className="p-1.5 bg-stone-200 dark:bg-stone-700 text-stone-700 dark:text-stone-200 rounded-lg cursor-pointer inline-flex items-center justify-center"
                                             title="انصراف"
                                           >
-                                            ✕
+                                            <X size={13} />
                                           </button>
                                         </div>
                                       </td>
@@ -4046,7 +4231,7 @@ export default function CbsContracts() {
                                   const available = (node.budget || 0) - totalAllocatedInOthers;
                                   return (
                                     <option key={node.id} value={node.code}>
-                                      {node.code} - {node.title} (سقف مبنا: {(node.budget || 0).toLocaleString('fa-IR')} | آزاد: {available.toLocaleString('fa-IR')} تومان)
+                                      {node.code} - {node.title} (سقف مبنا: {(node.budget || 0).toLocaleString('fa-IR')} | آزاد: {available.toLocaleString('fa-IR')} {selectedContract.currency || activeCurrency})
                                     </option>
                                   );
                                 })}
@@ -4108,7 +4293,7 @@ export default function CbsContracts() {
                             <tr key={item.cbsCode} className="hover:bg-[#faf8f4]/50 dark:hover:bg-stone-800/40 transition-all text-xs font-bold">
                               <td className="p-3 font-mono font-black text-amber-600 dark:text-amber-400">{item.cbsCode}</td>
                               <td className="p-3 text-stone-800 dark:text-stone-200">{item.description || `بسته کاری ${item.cbsCode}`}</td>
-                              <td className="p-3 font-mono text-stone-700 dark:text-stone-300">{item.allocatedAmount.toLocaleString('fa-IR')} تومان</td>
+                              <td className="p-3 font-mono text-stone-700 dark:text-stone-300">{item.allocatedAmount.toLocaleString('fa-IR')} {selectedContract.currency || activeCurrency}</td>
                               <td className="p-3 font-mono text-emerald-600 dark:text-emerald-400">{item.weightPercent}٪</td>
                               <td className="p-3 text-center">
                                 <button
@@ -4331,8 +4516,13 @@ export default function CbsContracts() {
                     {editingRevision && (
                       <form data-modal="true" onSubmit={handleSaveEditRevision} className="p-5 border border-amber-200 dark:border-amber-800 rounded-[2rem] bg-amber-50/30 dark:bg-amber-950/20 grid grid-cols-1 md:grid-cols-3 gap-4 items-end mb-4 animate-fadeIn">
                         <div className="md:col-span-3 text-xs font-black text-amber-800 dark:text-amber-300 border-b border-amber-200/60 pb-2 mb-1 flex justify-between items-center">
-                          <span>✏️ ویرایش اطلاعات الحاقیه / ابلاغیه</span>
-                          <button type="button" onClick={() => setEditingRevision(null)} className="text-stone-400 hover:text-stone-700">✕</button>
+                          <span className="inline-flex items-center gap-1.5">
+                            <Edit2 size={14} />
+                            <span>ویرایش اطلاعات الحاقیه / ابلاغیه</span>
+                          </span>
+                          <button type="button" onClick={() => setEditingRevision(null)} className="p-1 rounded-md text-stone-400 hover:text-stone-700 cursor-pointer" title="بستن">
+                            <X size={15} />
+                          </button>
                         </div>
                         <div className="space-y-1">
                           <label className="text-[10px] text-stone-500 font-bold pr-2">عنوان الحاقیه / سند اصلاحی *</label>
@@ -4468,7 +4658,7 @@ export default function CbsContracts() {
                               <div>
                                 <span className="text-[10px] text-stone-400 font-bold block">تاثیر مالی:</span>
                                 <span className={`font-mono ${rev.amountDifference >= 0 ? 'text-amber-600 dark:text-amber-400' : 'text-rose-600'}`}>
-                                  {rev.amountDifference > 0 ? '+' : ''}{rev.amountDifference.toLocaleString('fa-IR')} تومان
+                                  {rev.amountDifference > 0 ? '+' : ''}{rev.amountDifference.toLocaleString('fa-IR')} {selectedContract.currency || activeCurrency}
                                 </span>
                               </div>
                               <div>
@@ -4641,8 +4831,13 @@ export default function CbsContracts() {
                     {editingWarranty && (
                       <form data-modal="true" onSubmit={handleSaveEditWarranty} className="p-5 border border-amber-200 dark:border-amber-800 rounded-[2rem] bg-amber-50/30 dark:bg-amber-950/20 grid grid-cols-1 md:grid-cols-3 gap-4 items-end mb-4 animate-fadeIn">
                         <div className="md:col-span-3 text-xs font-black text-amber-800 dark:text-amber-300 border-b border-amber-200/60 pb-2 mb-1 flex justify-between items-center">
-                          <span>✏️ ویرایش اطلاعات ضمانت‌نامه / بیمه‌نامه</span>
-                          <button type="button" onClick={() => setEditingWarranty(null)} className="text-stone-400 hover:text-stone-700">✕</button>
+                          <span className="inline-flex items-center gap-1.5">
+                            <Edit2 size={14} />
+                            <span>ویرایش اطلاعات ضمانت‌نامه / بیمه‌نامه</span>
+                          </span>
+                          <button type="button" onClick={() => setEditingWarranty(null)} className="p-1 rounded-md text-stone-400 hover:text-stone-700 cursor-pointer" title="بستن">
+                            <X size={15} />
+                          </button>
                         </div>
                         <div className="space-y-1">
                           <label className="text-[10px] text-stone-500 font-bold pr-2">نوع سند *</label>
@@ -4770,7 +4965,7 @@ export default function CbsContracts() {
                                   <td className="p-3 font-mono text-stone-700 dark:text-stone-300">{w.referenceNumber}</td>
                                   <td className="p-3 text-stone-600 dark:text-stone-400">{w.issuerBank}</td>
                                   <td className="p-3 text-amber-600 dark:text-amber-400 font-mono font-black whitespace-nowrap">
-                                    {w.amount.toLocaleString('fa-IR')} تومان
+                                    {w.amount.toLocaleString('fa-IR')} {selectedContract.currency || activeCurrency}
                                   </td>
                                   <td className="p-3 text-center text-stone-600 dark:text-stone-300 font-mono text-[11px]">{w.expiryDate}</td>
                                   <td className="p-3 text-center whitespace-nowrap">

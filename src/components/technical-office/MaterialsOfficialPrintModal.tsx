@@ -203,14 +203,20 @@ const MaterialsOfficialPrintModal: React.FC<MaterialsOfficialPrintModalProps> = 
           workspaceInput.projectMrv[0];
         activeRecords = mrv ? [mrv] : [];
       } else if (ledgerSubMode === 'MRV_LIST') {
-        activeRecords = workspaceInput.projectMrv;
+        activeRecords =
+          balanceScopeMode === 'ACTIVE_FILTERS' && workspaceInput.filteredMrv
+            ? workspaceInput.filteredMrv
+            : workspaceInput.projectMrv;
       } else if (ledgerSubMode === 'STOCKTAKING_SINGLE') {
         const stk =
           workspaceInput.projectStocktaking.find((s) => s.id === selectedStocktakingId) ||
           workspaceInput.projectStocktaking[0];
         activeRecords = stk ? [stk] : [];
       } else if (ledgerSubMode === 'STOCKTAKING_LIST') {
-        activeRecords = workspaceInput.projectStocktaking;
+        activeRecords =
+          balanceScopeMode === 'ACTIVE_FILTERS' && workspaceInput.filteredStocktaking
+            ? workspaceInput.filteredStocktaking
+            : workspaceInput.projectStocktaking;
       }
     } else {
       activeRecords = [
@@ -814,6 +820,7 @@ const MaterialsOfficialPrintModal: React.FC<MaterialsOfficialPrintModalProps> = 
                   <iframe
                     ref={iframeRef}
                     title="پیش‌نمایش گزارش رسمی کنترل مصالح"
+                    sandbox="allow-same-origin allow-modals"
                     srcDoc={reportParts.standaloneHtml}
                     style={{
                       width: '100%',

@@ -116,6 +116,7 @@ const RISK_META: Record<string, { label: string; style: string }> = {
 
 const VALIDITY_STYLE: Record<string, string> = {
   VALID: 'background:#ecfdf5;border-color:#10b981;color:#065f46;',
+  NOT_STARTED: 'background:#eef2ff;border-color:#6366f1;color:#3730a3;',
   EXPIRING_SOON: 'background:#fffbeb;border-color:#f59e0b;color:#92400e;',
   EXTENDED: 'background:#f0f9ff;border-color:#0284c7;color:#075985;',
   EXPIRED: 'background:#fef2f2;border-color:#dc2626;color:#991b1b;',
@@ -394,6 +395,26 @@ const renderSinglePermitReport = (
           <td class="spec-val">${escapeHtml(p.subcontractorName || p.permitReceiverName || '---')}</td>
         </tr>
         <tr>
+          <td class="spec-lbl">ردیف برآورد / فهرست بها و حجم</td>
+          <td class="spec-val">${
+            p.estimateItemCode
+              ? `<span class="mono-code">${escapeHtml(p.estimateItemCode)}</span>${
+                  p.estimatedVolume
+                    ? ` — ${formatFaNumber(p.estimatedVolume)} ${escapeHtml(p.volumeUnit || '')}`
+                    : ''
+                }`
+              : '---'
+          }</td>
+          <td class="spec-lbl">کد فعالیت زمان‌بندی (WBS)</td>
+          <td class="spec-val">${escapeHtml(p.wbsCode || '---')}</td>
+        </tr>
+        <tr>
+          <td class="spec-lbl">حواله مصالح پای کار (MIV)</td>
+          <td class="spec-val">${escapeHtml(p.linkedMaterialRef || '---')}${p.linkedMinuteNumber ? ` | صورت‌جلسه: <strong>${escapeHtml(p.linkedMinuteNumber)}</strong>` : ''}</td>
+          <td class="spec-lbl">مجوز ایمنی کار (HSE)</td>
+          <td class="spec-val">${escapeHtml(item.hsePermitNumber || p.linkedHsePermitNumber || '---')} (${escapeHtml(item.hseLabel)})</td>
+        </tr>
+        <tr>
           <td class="spec-lbl">مجوز مرحله پیش‌نیاز (قبلی)</td>
           <td class="spec-val" colspan="3">${prereqText}</td>
         </tr>
@@ -410,24 +431,33 @@ const renderSinglePermitReport = (
     </section>
   `);
 
-  // 1b. Conditional Suspension / Prerequisite Block Alert
+  // 1b. Conditional Suspension / Lift Hold / Prerequisite Block Alert
   const alerts: string[] = [];
-  if (p.suspensionReason || item.effectiveValidity === 'SUSPENDED') {
+  if (item.effectiveValidity === 'SUSPENDED') {
     alerts.push(
       `<strong>دستور توقف عملیات (Hold / SWO):</strong> ${escapeHtml(p.suspensionReason || 'عملیات متوقف شده است')}` +
         `${p.suspendedBy ? ` | صادرکننده: ${escapeHtml(p.suspendedBy)}` : ''}` +
         `${p.suspendedAt ? ` | زمان: ${escapeHtml(p.suspendedAt)}` : ''}`,
+    );
+  } else if (p.resumeReason) {
+    alerts.push(
+      `<strong>سابقه توقف و رفع توقف فنی:</strong> ` +
+        `${p.lastSuspensionReason ? `علت توقف قبلی: ${escapeHtml(p.lastSuspensionReason)} | ` : ''}` +
+        `<strong>علت رفع توقف:</strong> ${escapeHtml(p.resumeReason)}` +
+        `${p.resumedBy ? ` | رفع‌کننده توقف: ${escapeHtml(p.resumedBy)}` : ''}` +
+        `${p.resumedAt ? ` | زمان رفع توقف: ${escapeHtml(p.resumedAt)}` : ''}`,
     );
   }
   if (item.prerequisiteCleared === false && item.prerequisiteReason) {
     alerts.push(`<strong>مانع پیش‌نیاز مرحله قبلی:</strong> ${escapeHtml(item.prerequisiteReason)}`);
   }
   if (alerts.length > 0) {
+    const isCurrentlyBlocked = item.effectiveValidity === 'SUSPENDED' || item.prerequisiteCleared === false;
     sections.push(`
       <section class="block-gap keep-together">
-        <div class="section-bar" style="background:#991b1b;border-color:#991b1b;">هشدار توقف عملیات یا نقص پیش‌نیاز مرحله قبلی</div>
-        <div class="resolution-box" style="background:#fff8f8;border-color:#dc2626;">
-          ${alerts.join('\n')}
+        <div class="section-bar" style="${isCurrentlyBlocked ? 'background:#991b1b;border-color:#991b1b;' : 'background:#065f46;border-color:#065f46;'}">${isCurrentlyBlocked ? 'هشدار توقف عملیات یا نقص پیش‌نیاز مرحله قبلی' : 'سوابق توقف فنی و شرح رفع توقف عملیات'}</div>
+        <div class="resolution-box" style="${isCurrentlyBlocked ? 'background:#fff8f8;border-color:#dc2626;' : 'background:#f0fdf4;border-color:#16a34a;'}">
+          ${alerts.join('<br/>')}
         </div>
       </section>
     `);
@@ -576,16 +606,53 @@ const renderSinglePermitReport = (
     `);
   }
 
+  // 4b. Extension History (if extended by Consultant)
+  if (Array.isArray(p.extensionHistory) && p.extensionHistory.length > 0) {
+    const extRows = p.extensionHistory
+      .map(
+        (ex, idx) => `
+        <tr>
+          <td class="center-cell strong">${formatFaNumber(idx + 1)}</td>
+          <td class="center-cell num-inline">${escapeHtml(ex.previousEndDate || p.date || '—')} (${escapeHtml(ex.previousEndTime || '17:00')})</td>
+          <td class="center-cell num-inline">${escapeHtml(ex.requestedEndDate || ex.newDate)} (${escapeHtml(ex.requestedEndTime || ex.newEndTime)})</td>
+          <td class="center-cell num-inline strong highlight-col">${escapeHtml(ex.newDate)} (${escapeHtml(ex.newEndTime)})${ex.isDateModifiedByConsultant ? ' <span style="color:#0284c7;">(اصلاح‌شده توسط مشاور)</span>' : ''}</td>
+          <td class="desc-cell">${escapeHtml(ex.reason || '—')}${ex.consultantComment ? `<div class="row-subnote">نظر مشاور: ${escapeHtml(ex.consultantComment)}</div>` : ''}</td>
+          <td class="center-cell">${escapeHtml(ex.extendedBy || 'مهندس مشاور')}</td>
+        </tr>
+      `,
+      )
+      .join('');
+    sections.push(`
+      <section class="block-gap keep-together">
+        <div class="section-bar">${formatFaNumber(secNum++)}. سوابق تمدید بازه اعتبار مجوز کار (درخواست پیمانکار و تایید/اصلاح مهندس مشاور)</div>
+        <table class="formal-table compact-table">
+          <thead>
+            <tr>
+              <th style="width:6%;">نوبت</th>
+              <th style="width:16%;">پایان قبلی</th>
+              <th style="width:16%;">درخواستی پیمانکار</th>
+              <th style="width:20%;">تاریخ مصوب مشاور</th>
+              <th>علت تمدید و ملاحظات نظارت</th>
+              <th style="width:15%;">تاییدکننده (مشاور)</th>
+            </tr>
+          </thead>
+          <tbody>${extRows}</tbody>
+        </table>
+      </section>
+    `);
+  }
+
   // 5. Close-Out & Metre Handover
   if (cfg.includeCloseOut && p.closeOut) {
     const co = p.closeOut;
     sections.push(`
       <section class="block-gap keep-together">
-        <div class="section-bar">${formatFaNumber(secNum++)}. وضعیت اختتام مجوز کار و اتصال به صورت‌جلسه کارگاهی / ریزمتره</div>
+        <div class="section-bar">${formatFaNumber(secNum++)}. وضعیت اختتام مجوز کار (مخصوص مهندس مشاور) و اتصال به صورت‌جلسه / ریزمتره</div>
         <table class="formal-table compact-table center-cells">
           <thead>
             <tr>
               <th>وضعیت اختتام</th>
+              <th>تاریخ بسته شدن مجوز</th>
               <th>اجرا منطبق با نقشه IFC</th>
               <th>رعایت شروط QC و نظارت</th>
               <th>مجاز به درج در صورت‌جلسه و متره</th>
@@ -594,7 +661,8 @@ const renderSinglePermitReport = (
           </thead>
           <tbody>
             <tr>
-              <td class="strong">${co.isClosed ? 'مختومه و تحویل‌شده ✓' : 'در حال اجرا'}</td>
+              <td class="strong">${co.isClosed ? 'مختومه و بسته شده ✓' : 'در حال اجرا'}</td>
+              <td class="num-inline strong">${escapeHtml(co.closedDate || (co.isClosed ? p.endDate : '') || '—')}${co.closedTime ? ` (${escapeHtml(co.closedTime)})` : ''}</td>
               <td>${co.executedPerIfc ? 'بله ✓' : 'خیر / نامشخص'}</td>
               <td>${co.qcInspectionPassed ? 'بله ✓' : 'خیر / نامشخص'}</td>
               <td class="strong highlight-col">${co.readyForMetre ? 'آماده متره ✓' : 'غیرمجاز / منتظر'}</td>
@@ -603,8 +671,9 @@ const renderSinglePermitReport = (
           </tbody>
         </table>
         <div class="sub-note-bar">
-          ${co.closedBy ? `<strong>ثبت‌کننده اختتام:</strong> ${escapeHtml(co.closedBy)} ` : ''}
-          ${co.closedAt ? `| <strong>زمان ثبت:</strong> ${escapeHtml(co.closedAt)} ` : ''}
+          ${co.closedBy ? `<strong>ثبت‌کننده اختتام (مشاور):</strong> ${escapeHtml(co.closedBy)} ` : ''}
+          ${co.closedAt ? `| <strong>زمان ثبت اختتام:</strong> ${escapeHtml(co.closedAt)} ` : ''}
+          ${co.originalEndDate && co.originalEndDate !== co.closedDate ? `| <strong>تاریخ انقضای اولیه پیش از اختتام:</strong> ${escapeHtml(co.originalEndDate)} ` : ''}
           ${co.remarks ? `| <strong>توضیحات اختتام:</strong> ${escapeHtml(co.remarks)}` : ''}
         </div>
       </section>
@@ -673,6 +742,7 @@ const renderSummaryAllReport = (
           </td>
           <td class="desc-cell">
             <div>IFC: ${escapeHtml(p.linkedDrawingNumber || '—')} ${p.drawingRevision ? `(${escapeHtml(p.drawingRevision)})` : ''}</div>
+            ${p.estimateItemCode ? `<div class="row-subnote">فهرست بها: ${escapeHtml(p.estimateItemCode)}${p.estimatedVolume ? ` (${formatFaNumber(p.estimatedVolume)} ${escapeHtml(p.volumeUnit || '')})` : ''}${p.linkedMaterialRef ? ` · MIV: ${escapeHtml(p.linkedMaterialRef)}` : ''}</div>` : p.linkedMaterialRef ? `<div class="row-subnote">حواله MIV: ${escapeHtml(p.linkedMaterialRef)}</div>` : ''}
             <div class="row-subnote">${prereqNo ? `پیش‌نیاز: ${escapeHtml(prereqNo)} (${e.prerequisiteCleared === false ? 'ناقص ✕' : 'تایید ✓'})` : 'اولین مرحله (بدون پیش‌نیاز)'}</div>
           </td>
           <td class="center-cell">${formatFaNumber(e.passedChecklistCount)} / ${formatFaNumber(e.checklistTotal)}</td>
@@ -1048,8 +1118,10 @@ export const exportWorkPermitsReportCsv = (
   config: WorkPermitsReportConfig,
 ): void => {
   const escapeCsvCell = (val: unknown) => {
-    const str = String(val ?? '');
-    if (str.includes(',') || str.includes('"') || str.includes('\n')) {
+    const raw = String(val ?? '');
+    // Neutralize spreadsheet formula injection (=, +, -, @, tab, carriage return)
+    const str = /^[\s\uFEFF]*[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+    if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
       return `"${str.replace(/"/g, '""')}"`;
     }
     return str;
@@ -1070,6 +1142,9 @@ export const exportWorkPermitsReportCsv = (
     rows.push(['بازه تاریخ و ساعت اعتبار', `${p.date} تا ${p.endDate || p.date}`, `${p.startTime || '08:00'} تا ${p.endTime || '17:00'}`]);
     rows.push(['موقعیت / آکس / تراز', p.location, [p.axisRange, p.elevationLevel].filter(Boolean).join(' · ')]);
     rows.push(['نقشه اجرایی مرجع (IFC)', p.linkedDrawingNumber || '', p.drawingRevision || '']);
+    rows.push(['ردیف فهرست بها و حجم برآوردی', p.estimateItemCode || '', p.estimatedVolume ? `${p.estimatedVolume} ${p.volumeUnit || ''}`.trim() : '']);
+    rows.push(['کد WBS و حواله مصالح (MIV)', p.wbsCode || '', p.linkedMaterialRef || '']);
+    rows.push(['مجوز ایمنی (HSE) و صورت‌جلسه متصل', e.hsePermitNumber || p.linkedHsePermitNumber || '', p.linkedMinuteNumber || e.hseLabel]);
     rows.push([
       'مجوز کار مرحله پیش‌نیاز',
       e.prerequisiteNumber || p.prerequisitePermitNumber || 'اولین مرحله (ندارد)',
@@ -1152,7 +1227,7 @@ export const exportWorkPermitsReportCsv = (
     });
   } else {
     filePrefix = 'WorkPermits_Registry';
-    headers = ['ردیف', 'شماره مجوز', 'نوع عملیات مهندسی', 'تاریخ شروع اعتبار', 'تاریخ پایان اعتبار', 'ساعت مجاز', 'وضعیت اعتبار', 'موقعیت', 'آکس و تراز', 'نقشه IFC', 'مجوز مرحله پیش‌نیاز', 'چک‌لیست مشاور', 'دیسیپلین‌های پیمانکار', 'دیسیپلین‌های مشاور', 'وضعیت گردش کار'];
+    headers = ['ردیف', 'شماره مجوز', 'نوع عملیات مهندسی', 'تاریخ شروع اعتبار', 'تاریخ پایان اعتبار', 'ساعت مجاز', 'وضعیت اعتبار', 'موقعیت', 'آکس و تراز', 'نقشه IFC', 'ردیف فهرست بها', 'حجم برآوردی', 'کد WBS', 'حواله مصالح (MIV)', 'مجوز ایمنی HSE', 'شماره صورت‌جلسه', 'مجوز مرحله پیش‌نیاز', 'چک‌لیست مشاور', 'دیسیپلین‌های پیمانکار', 'دیسیپلین‌های مشاور', 'وضعیت گردش کار'];
     ws.scopedItems.forEach((e, idx) => {
       const p = e.permit;
       const opTitle = (p.operationTypeCustom || '').trim() || e.catLabel;
@@ -1177,6 +1252,12 @@ export const exportWorkPermitsReportCsv = (
         p.location,
         [p.axisRange, p.elevationLevel].filter(Boolean).join(' · '),
         [p.linkedDrawingNumber, p.drawingRevision].filter(Boolean).join(' '),
+        p.estimateItemCode || '',
+        p.estimatedVolume ? `${p.estimatedVolume} ${p.volumeUnit || ''}`.trim() : '',
+        p.wbsCode || '',
+        p.linkedMaterialRef || '',
+        e.hsePermitNumber || p.linkedHsePermitNumber || '',
+        p.linkedMinuteNumber || '',
         e.prerequisiteNumber || p.prerequisitePermitNumber || 'ندارد',
         `${e.passedChecklistCount} از ${e.checklistTotal}`,
         `${contCnt} از 6`,

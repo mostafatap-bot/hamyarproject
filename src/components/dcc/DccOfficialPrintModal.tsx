@@ -324,7 +324,7 @@ const DccOfficialPrintModal: React.FC<DccOfficialPrintModalProps> = ({
               className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-stone-950 text-xs font-black flex items-center gap-1.5 whitespace-nowrap shadow-xs transition-colors cursor-pointer"
             >
               <Printer size={15} />
-              چاپ رسمی (پرینتر)
+              چاپ رسمی
             </button>
             <button
               type="button"

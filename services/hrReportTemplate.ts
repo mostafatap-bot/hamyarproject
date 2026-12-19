@@ -143,41 +143,41 @@ const getHrExtraCss = (prefix: string): string => `
   ${prefix} .hr-kpi-grid {
     display: grid;
     grid-template-columns: repeat(5, 1fr);
-    gap: 6px;
-    margin-bottom: 12px;
+    gap: 4px;
+    margin-bottom: 4px;
   }
   ${prefix} .hr-kpi-card {
     border: 1px solid #94a3b8;
     background: #f8fafc;
-    padding: 6px 8px;
+    padding: 3px 6px;
     text-align: center;
   }
   ${prefix} .hr-kpi-val {
-    font-size: 12pt;
+    font-size: 9.5pt;
     font-weight: 800;
     color: #0f172a;
     font-variant-numeric: tabular-nums;
   }
   ${prefix} .hr-kpi-lbl {
-    font-size: 7.2pt;
+    font-size: 6.7pt;
     color: #475569;
     font-weight: 600;
-    margin-top: 2px;
+    margin-top: 1px;
   }
   ${prefix} .hr-dossier-hero {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    border: 1.5px solid #0f172a;
+    gap: 8px;
+    border: 1.3px solid #0f172a;
     background: #f8fafc;
-    padding: 10px 12px;
-    margin-bottom: 10px;
+    padding: 5px 8px;
+    margin-bottom: 4px;
   }
   ${prefix} .hr-photo-box {
-    width: 78px;
-    height: 92px;
-    border: 1.5px solid #334155;
+    width: 58px;
+    height: 68px;
+    border: 1.2px solid #334155;
     background: #ffffff;
     display: flex;
     align-items: center;
@@ -191,15 +191,15 @@ const getHrExtraCss = (prefix: string): string => `
     object-fit: cover;
   }
   ${prefix} .hr-photo-fallback {
-    font-size: 20pt;
+    font-size: 16pt;
     font-weight: 800;
     color: #334155;
   }
   ${prefix} .hr-sig-box {
     border: 1px solid #64748b;
     background: #ffffff;
-    padding: 8px;
-    min-height: 76px;
+    padding: 4px;
+    min-height: 48px;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -207,29 +207,29 @@ const getHrExtraCss = (prefix: string): string => `
     text-align: center;
   }
   ${prefix} .hr-sig-img {
-    max-height: 54px;
-    max-width: 170px;
+    max-height: 36px;
+    max-width: 130px;
     object-fit: contain;
   }
   ${prefix} .hr-analytics-two-col {
     display: grid;
     grid-template-columns: repeat(2, 1fr);
-    gap: 10px;
-    margin-top: 10px;
+    gap: 5px;
+    margin-top: 4px;
   }
   ${prefix} .hr-signoff-grid {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
-    gap: 8px;
+    gap: 4px;
     border: 1px solid #334155;
     border-top: none;
-    padding: 8px;
+    padding: 4px;
     background: #ffffff;
   }
   ${prefix} .hr-signoff-cell {
     border: 1px dashed #94a3b8;
-    padding: 6px;
-    min-height: 74px;
+    padding: 4px;
+    min-height: 54px;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
@@ -237,10 +237,10 @@ const getHrExtraCss = (prefix: string): string => `
   }
   ${prefix} .hr-badge {
     display: inline-block;
-    padding: 1px 6px;
+    padding: 0.5px 4px;
     border: 1px solid #cbd5e1;
     background: #f1f5f9;
-    font-size: 7.2pt;
+    font-size: 6.8pt;
     font-weight: 700;
     color: #0f172a;
     white-space: nowrap;
@@ -263,20 +263,20 @@ const getHrExtraCss = (prefix: string): string => `
   ${prefix} .id-cards-grid {
     display: grid;
     grid-template-columns: repeat(2, 1fr);
-    gap: 12px;
-    margin-top: 8px;
+    gap: 6px;
+    margin-top: 4px;
   }
   ${prefix} .id-cards-grid.landscape-cards {
     grid-template-columns: repeat(3, 1fr);
   }
   ${prefix} .id-card {
-    border: 1.5px solid #0f172a;
+    border: 1.3px solid #0f172a;
     background: #ffffff;
     padding: 0;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    min-height: 205px;
+    min-height: 165px;
     break-inside: avoid;
     page-break-inside: avoid;
     position: relative;
@@ -284,39 +284,39 @@ const getHrExtraCss = (prefix: string): string => `
   ${prefix} .id-card-header {
     background: #0f172a;
     color: #ffffff;
-    padding: 6px 10px;
+    padding: 4px 8px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 6px;
   }
   ${prefix} .id-card-org {
-    font-size: 8pt;
+    font-size: 7.5pt;
     font-weight: 800;
-    line-height: 1.3;
+    line-height: 1.25;
   }
   ${prefix} .id-card-sub {
-    font-size: 6.5pt;
+    font-size: 6.2pt;
     color: #cbd5e1;
   }
   ${prefix} .id-card-logo {
-    height: 24px;
-    max-width: 56px;
+    height: 20px;
+    max-width: 48px;
     object-fit: contain;
     background: #ffffff;
-    padding: 2px 4px;
-    border-radius: 3px;
+    padding: 1px 3px;
+    border-radius: 2px;
   }
   ${prefix} .id-card-body {
-    padding: 8px 10px;
+    padding: 5px 8px;
     display: flex;
-    gap: 10px;
+    gap: 8px;
     align-items: flex-start;
     flex: 1;
   }
   ${prefix} .id-card-photo {
-    width: 64px;
-    height: 78px;
+    width: 54px;
+    height: 66px;
     border: 1px solid #475569;
     background: #f8fafc;
     display: flex;
@@ -328,29 +328,29 @@ const getHrExtraCss = (prefix: string): string => `
   ${prefix} .id-card-info {
     flex: 1;
     min-width: 0;
-    font-size: 7.4pt;
-    line-height: 1.55;
+    font-size: 7pt;
+    line-height: 1.4;
   }
   ${prefix} .id-card-name {
-    font-size: 9.5pt;
+    font-size: 8.8pt;
     font-weight: 800;
     color: #0f172a;
-    margin-bottom: 2px;
+    margin-bottom: 1px;
   }
   ${prefix} .id-card-role {
-    font-size: 7.6pt;
+    font-size: 7.2pt;
     font-weight: 700;
     color: #92400e;
-    margin-bottom: 4px;
+    margin-bottom: 2px;
   }
   ${prefix} .id-card-footer {
     border-top: 1px dashed #94a3b8;
     background: #f8fafc;
-    padding: 4px 10px;
+    padding: 3px 8px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 6.8pt;
+    font-size: 6.4pt;
     color: #334155;
   }
 `;
@@ -401,7 +401,7 @@ export const buildHrOfficialReportParts = (params: BuildHrReportParams): HrRepor
     .join('');
 
   const defaultCrestSvg = `
-    <svg width="30" height="30" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <svg width="24" height="24" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
       <rect x="1" y="1" width="30" height="30" rx="5" stroke="#0f172a" stroke-width="1.6" fill="#f8fafc"/>
       <path d="M9 9V23M23 9V23M9 16H23" stroke="#0f172a" stroke-width="2.2" stroke-linecap="round"/>
     </svg>
@@ -472,7 +472,9 @@ export const buildHrOfficialReportParts = (params: BuildHrReportParams): HrRepor
     return renderFormalSignaturesMatrix(sigs, pseudoProject);
   };
 
+  let headerHtml = '';
   let bodyInnerHtml = '';
+  let footerHtml = '';
   const scopeDesc =
     config.scopeMode === 'ACTIVE_FILTERS' && config.activeFiltersSummary
       ? `مطابق فیلتر فعال (${config.activeFiltersSummary})`
@@ -480,10 +482,9 @@ export const buildHrOfficialReportParts = (params: BuildHrReportParams): HrRepor
 
   if (config.kind === 'DOSSIER') {
     if (!targetPersonnel) {
-      bodyInnerHtml = `
-        ${renderHeader('شناسنامه جامع پرسنل', '۰ پرونده', scopeDesc)}
-        <div class="empty-box">هیچ پرونده پرسنلی برای چاپ انتخاب نشده است.</div>
-      `;
+      headerHtml = renderHeader('شناسنامه جامع پرسنل', '۰ پرونده', scopeDesc);
+      bodyInnerHtml = `<div class="empty-box">هیچ پرونده پرسنلی برای چاپ انتخاب نشده است.</div>`;
+      footerHtml = renderSignoffFooter();
     } else {
       const orgName = getOrgName(targetPersonnel.orgId);
       const linkedUser = systemUsers.find(
@@ -492,15 +493,16 @@ export const buildHrOfficialReportParts = (params: BuildHrReportParams): HrRepor
       const projNames = resolvePersonnelProjectTitles(targetPersonnel, projects);
       const completeness = calculatePersonnelCompleteness(targetPersonnel);
 
-      bodyInnerHtml = `
-        ${renderHeader(
-          `سازمان متبوع: ${orgName}`,
-          `#${targetPersonnel.personnelCode} — تکمیل ${formatFaNumber(completeness.score)}٪`,
-          'پرونده انفرادی',
-        )}
+      headerHtml = renderHeader(
+        `سازمان متبوع: ${orgName}`,
+        `#${targetPersonnel.personnelCode} — تکمیل ${formatFaNumber(completeness.score)}٪`,
+        'پرونده انفرادی',
+      );
+      footerHtml = renderSignoffFooter(orgName);
 
+      bodyInnerHtml = `
         <div class="hr-dossier-hero keep-together">
-          <div style="display:flex;align-items:center;gap:12px;">
+          <div style="display:flex;align-items:center;gap:8px;">
             <div class="hr-photo-box">
               ${
                 targetPersonnel.photo
@@ -509,22 +511,22 @@ export const buildHrOfficialReportParts = (params: BuildHrReportParams): HrRepor
               }
             </div>
             <div>
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <span style="font-size:13pt;font-weight:800;color:#0f172a;">${escapeHtml(targetPersonnel.fullName)}</span>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span style="font-size:10.5pt;font-weight:800;color:#0f172a;">${escapeHtml(targetPersonnel.fullName)}</span>
                 ${renderBadge(targetPersonnel.employmentStatus)}
               </div>
-              <div style="font-size:9pt;font-weight:700;color:#92400e;margin-top:4px;">
+              <div style="font-size:8pt;font-weight:700;color:#92400e;margin-top:2px;">
                 ${escapeHtml(targetPersonnel.jobLevel)}${targetPersonnel.jobTitle ? ` — ${escapeHtml(targetPersonnel.jobTitle)}` : ''}
                 (${escapeHtml(targetPersonnel.department || 'عمومی')})
               </div>
-              <div style="font-size:8pt;color:#475569;margin-top:3px;">
+              <div style="font-size:7.4pt;color:#475569;margin-top:2px;">
                 سازمان: <strong>${escapeHtml(orgName)}</strong> |
                 پروژه‌های تخصیصی: <strong>${projNames.length > 0 ? escapeHtml(projNames.join('، ')) : 'سطح سازمان / عمومی'}</strong>
               </div>
             </div>
           </div>
 
-          <table class="meta-inner-table" style="width:220px;border:1px solid #cbd5e1;background:#ffffff;">
+          <table class="meta-inner-table" style="width:195px;border:1px solid #cbd5e1;background:#ffffff;">
             <tbody>
               <tr>
                 <td class="meta-lbl">کد پرسنلی</td>
@@ -624,10 +626,10 @@ export const buildHrOfficialReportParts = (params: BuildHrReportParams): HrRepor
               <table class="formal-table">
                 <thead>
                   <tr>
-                    <th style="width:36px;">ردیف</th>
+                    <th style="width:32px;">ردیف</th>
                     <th>سمت / عنوان شغلی</th>
                     <th>نام شرکت / کارفرما / پروژه</th>
-                    <th style="width:140px;">دوره اشتغال</th>
+                    <th style="width:125px;">دوره اشتغال</th>
                     <th>شرح وظایف و دستاوردها</th>
                   </tr>
                 </thead>
@@ -660,9 +662,9 @@ export const buildHrOfficialReportParts = (params: BuildHrReportParams): HrRepor
               <table class="formal-table">
                 <thead>
                   <tr>
-                    <th style="width:36px;">ردیف</th>
+                    <th style="width:32px;">ردیف</th>
                     <th>عنوان مهارت / تخصص</th>
-                    <th style="width:120px;">سطح تسلط</th>
+                    <th style="width:110px;">سطح تسلط</th>
                     <th>توضیحات تکمیلی</th>
                   </tr>
                 </thead>
@@ -693,7 +695,7 @@ export const buildHrOfficialReportParts = (params: BuildHrReportParams): HrRepor
             ? `
           <section class="keep-together block-gap">
             <div class="section-bar">۵. وضعیت قرارداد کار، بیمه و گواهینامه‌های تخصصی / ایمنی (${formatFaNumber((targetPersonnel.certificates || []).length)} گواهینامه)</div>
-            <table class="project-spec-table" style="margin-bottom:4px;">
+            <table class="project-spec-table" style="margin-bottom:2px;">
               <tbody>
                 <tr>
                   <td class="spec-lbl">نوع و شماره قرارداد</td>
@@ -715,12 +717,12 @@ export const buildHrOfficialReportParts = (params: BuildHrReportParams): HrRepor
               <table class="formal-table compact-table">
                 <thead>
                   <tr>
-                    <th style="width:32px;">ردیف</th>
+                    <th style="width:28px;">ردیف</th>
                     <th>عنوان گواهینامه / دوره</th>
                     <th>گروه</th>
                     <th>صادرکننده</th>
-                    <th style="width:90px;">تاریخ انقضا</th>
-                    <th style="width:110px;">وضعیت اعتبار</th>
+                    <th style="width:82px;">تاریخ انقضا</th>
+                    <th style="width:100px;">وضعیت اعتبار</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -750,21 +752,21 @@ export const buildHrOfficialReportParts = (params: BuildHrReportParams): HrRepor
 
           <section class="keep-together block-gap">
             <div class="section-bar">۶. وضعیت حساب کاربری و نمونه امضای رسمی پرسنل</div>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;border:1px solid #334155;border-top:none;padding:8px;background:#ffffff;">
-              <div style="border:1px solid #cbd5e1;padding:8px;font-size:8pt;line-height:1.8;">
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:5px;border:1px solid #334155;border-top:none;padding:4px;background:#ffffff;">
+              <div style="border:1px solid #cbd5e1;padding:4px 6px;font-size:7.3pt;line-height:1.45;">
                 <div><strong>نام کاربری در سامانه:</strong> <span class="mono-code">${escapeHtml(linkedUser?.username || 'فاقد حساب کاربری')}</span></div>
                 <div><strong>نقش و سطح دسترسی:</strong> ${linkedUser ? (linkedUser.role === 'ORG_ADMIN' ? 'مدیر ارشد سازمان' : linkedUser.role === 'ORG_MANAGER' ? 'سرپرست کارگاه' : 'کاربر عادی') : '---'}</div>
                 <div><strong>وضعیت دسترسی حساب:</strong> ${linkedUser ? (linkedUser.isActive ? 'فعال' : 'غیرفعال / مسدود') : '---'}</div>
                 ${targetPersonnel.notes ? `<div><strong>یادداشت کارگزینی:</strong> ${escapeHtml(targetPersonnel.notes)}</div>` : ''}
               </div>
               <div class="hr-sig-box">
-                <div style="font-size:7.5pt;font-weight:700;color:#475569;margin-bottom:4px;">نمونه امضای الکترونیکی ثبت‌شده در سامانه</div>
+                <div style="font-size:6.8pt;font-weight:700;color:#475569;margin-bottom:2px;">نمونه امضای الکترونیکی ثبت‌شده در سامانه</div>
                 ${
                   targetPersonnel.signature
                     ? `<img src="${targetPersonnel.signature}" alt="امضا" class="hr-sig-img" />`
-                    : `<div style="font-size:8pt;color:#94a3b8;">امضای الکترونیکی ثبت نشده است</div>`
+                    : `<div style="font-size:7.2pt;color:#94a3b8;">امضای الکترونیکی ثبت نشده است</div>`
                 }
-                <div style="font-size:7pt;color:#64748b;margin-top:4px;">
+                <div style="font-size:6.5pt;color:#64748b;margin-top:2px;">
                   ${targetPersonnel.signatureDate ? `تاریخ ثبت امضا: ${escapeHtml(targetPersonnel.signatureDate)}` : ''}
                 </div>
               </div>
@@ -773,8 +775,6 @@ export const buildHrOfficialReportParts = (params: BuildHrReportParams): HrRepor
         `
             : ''
         }
-
-        ${renderSignoffFooter(orgName)}
       `;
     }
   } else if (config.kind === 'ROSTER') {
@@ -789,13 +789,14 @@ export const buildHrOfficialReportParts = (params: BuildHrReportParams): HrRepor
           )
         : 0;
 
-    bodyInnerHtml = `
-      ${renderHeader(
-        'فهرست تطبیقی مشخصات هویتی، سمت سازمانی و آمادگی کارتابل پرسنل',
-        `${formatFaNumber(activeList.length)} نفر`,
-        scopeDesc,
-      )}
+    headerHtml = renderHeader(
+      'فهرست تطبیقی مشخصات هویتی، سمت سازمانی و آمادگی کارتابل پرسنل',
+      `${formatFaNumber(activeList.length)} نفر`,
+      scopeDesc,
+    );
+    footerHtml = renderSignoffFooter(involvedOrgIds.length === 1 ? getOrgName(involvedOrgIds[0]) : undefined);
 
+    bodyInnerHtml = `
       <div class="hr-kpi-grid keep-together">
         <div class="hr-kpi-card">
           <div class="hr-kpi-val">${formatFaNumber(activeList.length)}</div>
@@ -826,14 +827,14 @@ export const buildHrOfficialReportParts = (params: BuildHrReportParams): HrRepor
         <table class="formal-table compact-table">
           <thead>
             <tr>
-              <th style="width:32px;">ردیف</th>
-              <th style="width:68px;">کد پرسنلی</th>
+              <th style="width:28px;">ردیف</th>
+              <th style="width:62px;">کد پرسنلی</th>
               <th>نام و نام خانوادگی</th>
               <th>سازمان متبوع</th>
               <th>سمت / عنوان شغلی</th>
               ${config.includeContactAndNational ? '<th>کد ملی و تماس</th>' : ''}
               ${config.includeEducationAndProjects ? '<th>تحصیلات و پروژه‌ها</th>' : ''}
-              ${config.includeAccountAndSignature ? '<th style="width:92px;">وضعیت / حساب / امضا</th>' : ''}
+              ${config.includeAccountAndSignature ? '<th style="width:88px;">وضعیت / حساب / امضا</th>' : ''}
             </tr>
           </thead>
           <tbody>
@@ -893,7 +894,6 @@ export const buildHrOfficialReportParts = (params: BuildHrReportParams): HrRepor
         </table>
       `
       }
-      ${renderSignoffFooter(involvedOrgIds.length === 1 ? getOrgName(involvedOrgIds[0]) : undefined)}
     `;
   } else if (config.kind === 'ANALYTICS_SUMMARY') {
     const total = activeList.length || 1;
@@ -922,8 +922,8 @@ export const buildHrOfficialReportParts = (params: BuildHrReportParams): HrRepor
           <thead>
             <tr>
               <th>عنوان دسته</th>
-              <th style="width:65px;">تعداد</th>
-              <th style="width:70px;">سهم (٪)</th>
+              <th style="width:60px;">تعداد</th>
+              <th style="width:65px;">سهم (٪)</th>
             </tr>
           </thead>
           <tbody>
@@ -953,13 +953,14 @@ export const buildHrOfficialReportParts = (params: BuildHrReportParams): HrRepor
     const hasAccount = activeList.filter((p) => Boolean(p.userId)).length;
     const hasExp = activeList.filter((p) => (p.workExperiences?.length || 0) > 0).length;
 
-    bodyInnerHtml = `
-      ${renderHeader(
-        'تحلیل آماری ترکیب نیروی انسانی، مدارک تحصیلی و تکمیل پرونده‌های دیجیتال',
-        `${formatFaNumber(activeList.length)} پرونده`,
-        scopeDesc,
-      )}
+    headerHtml = renderHeader(
+      'تحلیل آماری ترکیب نیروی انسانی، مدارک تحصیلی و تکمیل پرونده‌های دیجیتال',
+      `${formatFaNumber(activeList.length)} پرونده`,
+      scopeDesc,
+    );
+    footerHtml = renderSignoffFooter(involvedOrgIds.length === 1 ? getOrgName(involvedOrgIds[0]) : undefined);
 
+    bodyInnerHtml = `
       <div class="hr-kpi-grid keep-together">
         <div class="hr-kpi-card">
           <div class="hr-kpi-val">${formatFaNumber(activeList.length)}</div>
@@ -1035,17 +1036,16 @@ export const buildHrOfficialReportParts = (params: BuildHrReportParams): HrRepor
           </tbody>
         </table>
       </section>
-
-      ${renderSignoffFooter(involvedOrgIds.length === 1 ? getOrgName(involvedOrgIds[0]) : undefined)}
     `;
   } else if (config.kind === 'ID_CARDS') {
-    bodyInnerHtml = `
-      ${renderHeader(
-        'چاپ کارت شناسایی استاندارد کارگاهی و پرسنلی (قطع آماده برش)',
-        `${formatFaNumber(activeList.length)} کارت`,
-        scopeDesc,
-      )}
+    headerHtml = renderHeader(
+      'چاپ کارت شناسایی استاندارد کارگاهی و پرسنلی (قطع آماده برش)',
+      `${formatFaNumber(activeList.length)} کارت`,
+      scopeDesc,
+    );
+    footerHtml = renderSignoffFooter(involvedOrgIds.length === 1 ? getOrgName(involvedOrgIds[0]) : undefined);
 
+    bodyInnerHtml = `
       ${
         activeList.length === 0
           ? `<div class="empty-box">هیچ پرسنلی در دامنه انتخاب‌شده برای صدور کارت یافت نشد.</div>`
@@ -1069,7 +1069,7 @@ export const buildHrOfficialReportParts = (params: BuildHrReportParams): HrRepor
                       ${
                         p.photo
                           ? `<img src="${p.photo}" alt="${escapeHtml(p.fullName)}" class="hr-photo-img" />`
-                          : `<div class="hr-photo-fallback" style="font-size:16pt;">${escapeHtml(p.firstName.slice(0, 1))}</div>`
+                          : `<div class="hr-photo-fallback" style="font-size:14pt;">${escapeHtml(p.firstName.slice(0, 1))}</div>`
                       }
                     </div>
                     <div class="id-card-info">
@@ -1092,18 +1092,35 @@ export const buildHrOfficialReportParts = (params: BuildHrReportParams): HrRepor
         </div>
       `
       }
-      ${renderSignoffFooter(involvedOrgIds.length === 1 ? getOrgName(involvedOrgIds[0]) : undefined)}
     `;
   }
 
   const buildShell = (_prefix: string) => `
     <div class="sheet-container">
-      <div class="running-header">
-        <span>${escapeHtml(reportTitle)}</span>
-        <span>کد مدرک: ${escapeHtml(docCode)} | تاریخ: ${escapeHtml(nowDate)}</span>
-      </div>
       <div class="report-body-flow">
-        ${bodyInnerHtml}
+        <table class="official-page-shell-table">
+          <thead class="official-page-thead">
+            <tr>
+              <td class="official-page-shell-cell">
+                ${headerHtml}
+              </td>
+            </tr>
+          </thead>
+          <tbody class="official-page-tbody">
+            <tr>
+              <td class="official-page-shell-cell">
+                ${bodyInnerHtml}
+              </td>
+            </tr>
+          </tbody>
+          <tfoot class="official-page-tfoot">
+            <tr>
+              <td class="official-page-shell-cell">
+                ${footerHtml}
+              </td>
+            </tr>
+          </tfoot>
+        </table>
       </div>
     </div>
   `;

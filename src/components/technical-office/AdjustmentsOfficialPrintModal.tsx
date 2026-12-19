@@ -15,6 +15,7 @@ import {
   Project,
   ProjectMinute,
   Statement,
+  VariationOrder,
 } from '../../../types';
 import {
   OfficialPrintOrientation,
@@ -47,6 +48,7 @@ interface AdjustmentsOfficialPrintModalProps {
   minutes: ProjectMinute[];
   metres: MetreRow[];
   estimates?: EstimateItem[];
+  variations?: VariationOrder[];
   cbsNodes?: any[];
   getRowEffectivePrice: (row: any) => number;
   getMultipliers: MultiplierResolver;
@@ -106,6 +108,7 @@ const AdjustmentsOfficialPrintModal: React.FC<AdjustmentsOfficialPrintModalProps
   minutes,
   metres,
   estimates = [],
+  variations = [],
   cbsNodes = [],
   getRowEffectivePrice,
   getMultipliers,
@@ -265,6 +268,7 @@ const AdjustmentsOfficialPrintModal: React.FC<AdjustmentsOfficialPrintModalProps
       minutes,
       metres,
       estimates,
+      variations,
       cbsNodes,
       config: reportConfig,
       getRowEffectivePrice,
@@ -281,6 +285,7 @@ const AdjustmentsOfficialPrintModal: React.FC<AdjustmentsOfficialPrintModalProps
     minutes,
     metres,
     estimates,
+    variations,
     cbsNodes,
     reportConfig,
     getRowEffectivePrice,

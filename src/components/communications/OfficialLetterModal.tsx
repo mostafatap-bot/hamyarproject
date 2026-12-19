@@ -22,6 +22,15 @@ import {
   isAuthorizedLetterSignatory,
   getOrganizationSignatoryManagers
 } from '../../utils/secretariatUtils';
+import { AnimatePresence, motion } from 'framer-motion';
+import {
+  Button,
+  MODAL_OVERLAY_VARIANTS,
+  MODAL_CONTENT_VARIANTS,
+  SPRING_UNIFIED,
+  appToast,
+} from '../../../components/ui';
+import { escapeHtml, sanitizeReportHtml } from '../../../services/officialReportTemplate';
 
 export type LetterSubmissionMode =
   | 'DRAFT'
@@ -143,6 +152,7 @@ export const OfficialLetterModal: React.FC<OfficialLetterModalProps> = ({
   const [activeTab, setActiveTab] = useState<'DETAILS_RECIPIENT' | 'ATTACH_CC'>('DETAILS_RECIPIENT');
   const [registrationMode, setRegistrationMode] = useState<'OUTGOING' | 'INCOMING_EXTERNAL'>(initialRegistrationMode);
   const [formError, setFormError] = useState<string | null>(null);
+  const [submittingMode, setSubmittingMode] = useState<LetterSubmissionMode | null>(null);
 
   // Toggle for custom overriding recipient titles (collapsed by default to avoid redundant boxes)
   const [isCustomRecipientEditOpen, setIsCustomRecipientEditOpen] = useState(false);
@@ -294,12 +304,13 @@ export const OfficialLetterModal: React.FC<OfficialLetterModalProps> = ({
       setParentLetterId(initialLetter.parentLetterId || '');
       setFontFamily(initialLetter.fontFamily || 'Vazirmatn');
       setFontSize(initialLetter.fontSize || '14px');
-      setContent(c);
+      const safeLoadedContent = sanitizeReportHtml(c);
+      setContent(safeLoadedContent);
       setAttachments(initialLetter.attachments || []);
       setTranscripts(initialLetter.transcripts || []);
 
       if (editorRef.current) {
-        editorRef.current.innerHTML = c;
+        editorRef.current.innerHTML = safeLoadedContent;
       }
     } else {
       const todayFa = new Date().toLocaleDateString('fa-IR');
@@ -370,12 +381,13 @@ export const OfficialLetterModal: React.FC<OfficialLetterModalProps> = ({
       setParentLetterId(initialLetter?.parentLetterId || '');
       setFontFamily(initialLetter?.fontFamily || 'Vazirmatn');
       setFontSize(initialLetter?.fontSize || '14px');
-      setContent(defaultContent);
+      const safeDefaultContent = sanitizeReportHtml(defaultContent);
+      setContent(safeDefaultContent);
       setAttachments(initialLetter?.attachments || []);
       setTranscripts(initialLetter?.transcripts || []);
 
       if (editorRef.current) {
-        editorRef.current.innerHTML = defaultContent;
+        editorRef.current.innerHTML = safeDefaultContent;
       }
     }
   }, [initialLetter, initialRegistrationMode, isOpen, selectedProjectId]);
@@ -421,8 +433,9 @@ export const OfficialLetterModal: React.FC<OfficialLetterModalProps> = ({
   };
 
   useEffect(() => {
-    if (editorRef.current && content !== editorRef.current.innerHTML) {
-      editorRef.current.innerHTML = content;
+    const safeContent = sanitizeReportHtml(content);
+    if (editorRef.current && safeContent !== editorRef.current.innerHTML) {
+      editorRef.current.innerHTML = safeContent;
     }
   }, [isOpen, initialLetter]);
 
@@ -459,18 +472,21 @@ export const OfficialLetterModal: React.FC<OfficialLetterModalProps> = ({
 
   // Apply standard correspondence template
   const handleApplyTemplate = (tpl: typeof LETTER_TEMPLATES[0]) => {
+    const safeTplContent = sanitizeReportHtml(tpl.content);
     setLetterType(tpl.type);
     setSubject(tpl.subject);
-    setContent(tpl.content);
+    setContent(safeTplContent);
     if (editorRef.current) {
-      editorRef.current.innerHTML = tpl.content;
+      editorRef.current.innerHTML = safeTplContent;
     }
     if (formError) setFormError(null);
   };
 
   // Insert reference sentence into letter body
   const handleInsertParentRefText = (parentLet: OfficialLetter) => {
-    const refHtml = `<p><strong>با سلام و احترام؛</strong></p><p>بازگشت / پیرو نامه شماره <strong>${parentLet.letterNumber}</strong> مورخ <strong>${parentLet.date}</strong> در خصوص <em>«${parentLet.subject}»</em>، به استحضار می‌رساند:</p><p><br></p>`;
+    const refHtml = sanitizeReportHtml(
+      `<p><strong>با سلام و احترام؛</strong></p><p>بازگشت / پیرو نامه شماره <strong>${escapeHtml(parentLet.letterNumber || '')}</strong> مورخ <strong>${escapeHtml(parentLet.date || '')}</strong> در خصوص <em>«${escapeHtml(parentLet.subject || '')}»</em>، به استحضار می‌رساند:</p><p><br></p>`
+    );
     setContent(refHtml);
     if (editorRef.current) {
       editorRef.current.innerHTML = refHtml;
@@ -545,34 +561,45 @@ export const OfficialLetterModal: React.FC<OfficialLetterModalProps> = ({
   };
 
   // Unified Submit Handler supporting Outgoing (DRAFT / SUBMIT_FOR_SIGNATURE / SIGN_AND_ISSUE) and Incoming External (REGISTER_INCOMING)
-  const handleExecuteSubmission = (mode: LetterSubmissionMode) => {
+  const handleExecuteSubmission = async (mode: LetterSubmissionMode) => {
+    if (submittingMode) return;
+
     if (registrationMode === 'INCOMING_EXTERNAL') {
       if (!letterNumber.trim()) {
-        setFormError('لطفاً شماره نامه درج‌شده روی سربرگ سازمان فرستنده را وارد نمایید.');
+        const msg = 'لطفاً شماره نامه درج‌شده روی سربرگ سازمان فرستنده را وارد نمایید.';
+        setFormError(msg);
+        appToast.error(msg);
         setActiveTab('DETAILS_RECIPIENT');
         return;
       }
       if (!externalSenderOrgName.trim()) {
-        setFormError('لطفاً نام سازمان یا مقام فرستنده نامه وارده را وارد نمایید.');
+        const msg = 'لطفاً نام سازمان یا مقام فرستنده نامه وارده را وارد نمایید.';
+        setFormError(msg);
+        appToast.error(msg);
         setActiveTab('DETAILS_RECIPIENT');
         return;
       }
     }
 
     if (!subject.trim()) {
-      setFormError('لطفاً موضوع رسمی نامه را وارد نمایید.');
+      const msg = 'لطفاً موضوع رسمی نامه را وارد نمایید.';
+      setFormError(msg);
+      appToast.error(msg);
       setActiveTab('DETAILS_RECIPIENT');
       return;
     }
 
     const calculatedTitle = [receiverNameTitle.trim(), receiverJobTitle.trim()].filter(Boolean).join(' - ') || receiverTitle.trim();
     if (!calculatedTitle && !receiverJobTitle.trim() && !receiverNameTitle.trim()) {
-      setFormError('لطفاً مخاطب / گیرنده نامه را از چارت سازمانی انتخاب نمایید.');
+      const msg = 'لطفاً مخاطب / گیرنده نامه را از چارت سازمانی انتخاب نمایید.';
+      setFormError(msg);
+      appToast.error(msg);
       setActiveTab('DETAILS_RECIPIENT');
       return;
     }
 
     setFormError(null);
+    setSubmittingMode(mode);
 
     const currentSenderOrg = currentUser?.orgId ? SystemAdminService.getOrganization(currentUser.orgId) : undefined;
     const senderUserTitle = currentUser?.jobTitle || currentUser?.jobLevel || 'کارشناس';
@@ -622,7 +649,7 @@ export const OfficialLetterModal: React.FC<OfficialLetterModalProps> = ({
       receiverUserName: receiverUser ? formatUserDisplayFormal(receiverUser, SystemAdminService.getOrganization(receiverUser.orgId)) : undefined,
       attentionTo: attentionTo.trim() || undefined,
       parentLetterId: parentLetterId || undefined,
-      content,
+      content: sanitizeReportHtml(content),
       fontFamily,
       fontSize,
       senderOrgId: registrationMode === 'INCOMING_EXTERNAL' ? 'EXTERNAL_ORG' : (currentUser?.orgId || 'org-1'),
@@ -641,10 +668,23 @@ export const OfficialLetterModal: React.FC<OfficialLetterModalProps> = ({
       isIncomingExternal: registrationMode === 'INCOMING_EXTERNAL'
     };
 
-    onSave(payload);
+    try {
+      await Promise.resolve(onSave(payload));
+      const successMsg =
+        mode === 'REGISTER_INCOMING'
+          ? 'نامه وارده در دفتر اندیکاتور ثبت و به کارتابل گیرنده ارجاع شد.'
+          : mode === 'DRAFT'
+          ? 'پیش‌نویس نامه با موفقیت ذخیره شد.'
+          : mode === 'SUBMIT_FOR_SIGNATURE'
+          ? 'نامه جهت بررسی و امضا به کارتابل سرپرست / مدیر ارسال شد.'
+          : 'نامه رسمی با امضای دیجیتال ثبت اندیکاتور و ارسال گردید.';
+      appToast.success(successMsg);
+    } catch (err: any) {
+      appToast.error(err?.message || 'خطا در ثبت مکاتبه رسمی.');
+    } finally {
+      setSubmittingMode(null);
+    }
   };
-
-  if (!isOpen) return null;
 
   const userSignatureImg = currentUser
     ? (HRService.getUserSignature(currentUser) || currentUser.signature || HRService.generateDefaultSignature(currentUser))
@@ -673,8 +713,25 @@ export const OfficialLetterModal: React.FC<OfficialLetterModalProps> = ({
   const nextIncomingIndicator = incomingIndicatorNumber.trim() || generateNextIndicatorNumber(existingLetters, 'IN');
 
   return (
-    <div className="fixed inset-0 z-[150] flex items-center justify-center p-2 md:p-3 bg-stone-950/75 backdrop-blur-md overflow-hidden" dir="rtl">
-      <div className="bg-[#f7f4ee] rounded-3xl shadow-2xl border border-stone-300 w-full max-w-[1440px] h-[94vh] flex flex-col overflow-hidden animate-fadeIn">
+    <AnimatePresence>
+      {isOpen && (
+        <motion.div
+          variants={MODAL_OVERLAY_VARIANTS}
+          initial="hidden"
+          animate="visible"
+          exit="exit"
+          transition={{ duration: 0.16 }}
+          className="fixed inset-0 z-[150] flex items-center justify-center p-2 md:p-3 bg-stone-950/75 backdrop-blur-md overflow-hidden"
+          dir="rtl"
+        >
+          <motion.div
+            variants={MODAL_CONTENT_VARIANTS}
+            initial="hidden"
+            animate="visible"
+            exit="exit"
+            transition={SPRING_UNIFIED}
+            className="bg-[#f7f4ee] rounded-2xl shadow-2xl border border-stone-300 w-full max-w-[1440px] h-[94vh] flex flex-col overflow-hidden"
+          >
         
         {/* Top Studio Header */}
         <div className="px-5 py-3 bg-stone-900 text-white border-b border-stone-800 flex flex-wrap justify-between items-center gap-3 shrink-0">
@@ -696,24 +753,26 @@ export const OfficialLetterModal: React.FC<OfficialLetterModalProps> = ({
                     <button
                       type="button"
                       onClick={() => handleSwitchRegistrationMode('OUTGOING')}
-                      className={`px-2.5 py-1 rounded-lg font-black transition-all cursor-pointer ${
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-black transition-all cursor-pointer ${
                         registrationMode === 'OUTGOING'
                           ? 'bg-amber-500 text-stone-950 shadow-xs'
                           : 'text-stone-300 hover:text-white'
                       }`}
                     >
-                      📤 تدوین نامه صادره / داخلی
+                      <Send size={12} />
+                      <span>تدوین نامه صادره / داخلی</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => handleSwitchRegistrationMode('INCOMING_EXTERNAL')}
-                      className={`px-2.5 py-1 rounded-lg font-black transition-all cursor-pointer ${
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-black transition-all cursor-pointer ${
                         registrationMode === 'INCOMING_EXTERNAL'
                           ? 'bg-emerald-500 text-stone-950 shadow-xs'
                           : 'text-stone-300 hover:text-white'
                       }`}
                     >
-                      📥 ثبت نامه وارده (خارج از سامانه)
+                      <Inbox size={12} />
+                      <span>ثبت نامه وارده (خارج از سامانه)</span>
                     </button>
                   </div>
                 )}
@@ -847,8 +906,8 @@ export const OfficialLetterModal: React.FC<OfficialLetterModalProps> = ({
                             }}
                             className="w-full bg-white border border-stone-300 rounded-xl px-3 py-2 text-xs font-black text-stone-800 outline-none focus:border-amber-500"
                           >
-                            <option value="EXTERNAL">🌐 برون‌سازمانی (مشاور / کارفرما / پیمانکار)</option>
-                            <option value="INTERNAL">🔒 درون‌سازمانی (بین واحدهای همین شرکت)</option>
+                            <option value="EXTERNAL">برون‌سازمانی (مشاور / کارفرما / پیمانکار)</option>
+                            <option value="INTERNAL">درون‌سازمانی (بین واحدهای همین شرکت)</option>
                           </select>
                         </div>
                       ) : (
@@ -1026,7 +1085,7 @@ export const OfficialLetterModal: React.FC<OfficialLetterModalProps> = ({
                             const uOrg = organizations.find(o => o.id === u.orgId);
                             return (
                               <option key={u.id} value={u.id}>
-                                👤 {formatUserDisplayFormal(u, uOrg)}
+                                {formatUserDisplayFormal(u, uOrg)}
                               </option>
                             );
                           })}
@@ -1044,8 +1103,9 @@ export const OfficialLetterModal: React.FC<OfficialLetterModalProps> = ({
                               {receiverNameTitle} {receiverOrgName ? `• ${receiverOrgName}` : ''}
                             </div>
                           </div>
-                          <span className="text-[10px] font-black text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md shrink-0">
-                            ✓ درج روی سربرگ
+                          <span className="inline-flex items-center gap-1 text-[10px] font-black text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md shrink-0">
+                            <Check size={11} />
+                            <span>درج روی سربرگ</span>
                           </span>
                         </div>
                       )}
@@ -1746,54 +1806,69 @@ export const OfficialLetterModal: React.FC<OfficialLetterModalProps> = ({
           )}
 
           <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto justify-end">
-            <button
+            <Button
               type="button"
+              variant="outline"
               onClick={onClose}
-              className="px-4 py-2.5 rounded-xl bg-stone-100 text-stone-600 font-bold hover:bg-stone-200 transition-colors text-xs cursor-pointer"
+              disabled={!!submittingMode}
             >
               انصراف
-            </button>
+            </Button>
 
             {registrationMode === 'INCOMING_EXTERNAL' ? (
-              <button
+              <Button
                 type="button"
+                variant="primary"
+                isLoading={submittingMode === 'REGISTER_INCOMING'}
+                loadingText="در حال ثبت اندیکاتور..."
+                disabled={!!submittingMode}
+                leftIcon={<Stamp size={16} />}
                 onClick={() => handleExecuteSubmission('REGISTER_INCOMING')}
-                className="px-5 py-2.5 rounded-xl bg-emerald-600 text-white font-black hover:bg-emerald-700 shadow-md transition-all text-xs flex items-center gap-1.5 cursor-pointer"
+                className="bg-emerald-600 hover:bg-emerald-700 text-white"
               >
-                <Stamp size={16} />
-                <span>ثبت در دفتر اندیکاتور وارده و ارجاع به کارتابل گیرنده</span>
-              </button>
+                ثبت در دفتر اندیکاتور وارده و ارجاع به کارتابل گیرنده
+              </Button>
             ) : (
               <>
                 {/* Action 1: Save as Draft (No Indicator Number yet) */}
-                <button
+                <Button
                   type="button"
+                  variant="outline"
+                  isLoading={submittingMode === 'DRAFT'}
+                  loadingText="در حال ذخیره..."
+                  disabled={!!submittingMode}
+                  leftIcon={<Save size={15} />}
                   onClick={() => handleExecuteSubmission('DRAFT')}
-                  className="px-4 py-2.5 rounded-xl bg-stone-200 text-stone-800 font-black hover:bg-stone-300 transition-all text-xs flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Save size={15} />
-                  <span>ذخیره پیش‌نویس (بدون ثبت اندیکاتور)</span>
-                </button>
+                  ذخیره پیش‌نویس (بدون ثبت اندیکاتور)
+                </Button>
 
                 {/* Action 2: RBAC-aware Formal Submission */}
                 {!canSignDirectly && scope === 'EXTERNAL' ? (
-                  <button
+                  <Button
                     type="button"
+                    variant="primary"
+                    isLoading={submittingMode === 'SUBMIT_FOR_SIGNATURE'}
+                    loadingText="در حال ارسال..."
+                    disabled={!!submittingMode}
+                    leftIcon={<Send size={15} />}
                     onClick={() => handleExecuteSubmission('SUBMIT_FOR_SIGNATURE')}
-                    className="px-5 py-2.5 rounded-xl bg-indigo-600 text-white font-black hover:bg-indigo-700 shadow-md transition-all text-xs flex items-center gap-1.5 cursor-pointer"
+                    className="bg-indigo-600 hover:bg-indigo-700 text-white"
                   >
-                    <Send size={15} />
-                    <span>ثبت و ارسال به سرپرست کارگاه / مدیر پروژه جهت امضا</span>
-                  </button>
+                    ثبت و ارسال به سرپرست کارگاه / مدیر پروژه جهت امضا
+                  </Button>
                 ) : (
-                  <button
+                  <Button
                     type="button"
+                    variant="primary"
+                    isLoading={submittingMode === 'SIGN_AND_ISSUE'}
+                    loadingText="در حال امضا و صدور..."
+                    disabled={!!submittingMode}
+                    leftIcon={<Check size={16} />}
                     onClick={() => handleExecuteSubmission('SIGN_AND_ISSUE')}
-                    className="px-5 py-2.5 rounded-xl bg-amber-600 text-white font-black hover:bg-stone-900 shadow-md transition-all text-xs flex items-center gap-1.5 cursor-pointer"
                   >
-                    <Check size={16} />
-                    <span>امضای دیجیتال، ثبت در دفتر اندیکاتور و ارسال رسمی</span>
-                  </button>
+                    امضای دیجیتال، ثبت در دفتر اندیکاتور و ارسال رسمی
+                  </Button>
                 )}
               </>
             )}
@@ -1801,63 +1876,91 @@ export const OfficialLetterModal: React.FC<OfficialLetterModalProps> = ({
         </div>
 
         {/* Table Generator Sub-Modal */}
-        {isTableModalOpen && (
-          <div className="fixed inset-0 z-[170] flex items-center justify-center bg-black/50 backdrop-blur-xs p-4">
-            <div className="bg-white rounded-2xl p-5 w-full max-w-xs shadow-2xl border border-stone-200 space-y-4">
-              <div className="flex justify-between items-center border-b border-stone-100 pb-2">
-                <h4 className="font-black text-stone-800 text-xs flex items-center gap-1.5">
-                  <TableIcon size={15} className="text-amber-600" />
-                  درج جدول در متن نامه
-                </h4>
-                <button type="button" onClick={() => setIsTableModalOpen(false)} className="text-stone-400 hover:text-stone-700">
-                  <X size={16} />
-                </button>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-[11px] font-bold text-stone-600 block mb-1">تعداد سطرها:</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={20}
-                    value={tableRows}
-                    onChange={(e) => setTableRows(Number(e.target.value) || 3)}
-                    className="w-full border border-stone-300 rounded-xl px-3 py-1.5 text-xs font-bold text-center"
-                  />
+        <AnimatePresence>
+          {isTableModalOpen && (
+            <motion.div
+              variants={MODAL_OVERLAY_VARIANTS}
+              initial="hidden"
+              animate="visible"
+              exit="exit"
+              transition={{ duration: 0.14 }}
+              className="fixed inset-0 z-[170] flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
+            >
+              <motion.div
+                variants={MODAL_CONTENT_VARIANTS}
+                initial="hidden"
+                animate="visible"
+                exit="exit"
+                transition={SPRING_UNIFIED}
+                className="bg-white rounded-2xl p-5 w-full max-w-xs shadow-2xl border border-stone-200 space-y-4"
+              >
+                <div className="flex justify-between items-center border-b border-stone-100 pb-2">
+                  <h4 className="font-black text-stone-800 text-xs flex items-center gap-1.5">
+                    <TableIcon size={15} className="text-amber-600" />
+                    درج جدول در متن نامه
+                  </h4>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    onClick={() => setIsTableModalOpen(false)}
+                    aria-label="بستن"
+                  >
+                    <X size={16} />
+                  </Button>
                 </div>
-                <div>
-                  <label className="text-[11px] font-bold text-stone-600 block mb-1">تعداد ستون‌ها:</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={10}
-                    value={tableCols}
-                    onChange={(e) => setTableCols(Number(e.target.value) || 3)}
-                    className="w-full border border-stone-300 rounded-xl px-3 py-1.5 text-xs font-bold text-center"
-                  />
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="text-[11px] font-bold text-stone-600 block mb-1">تعداد سطرها:</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={20}
+                      value={tableRows}
+                      onChange={(e) => setTableRows(Number(e.target.value) || 3)}
+                      className="w-full border border-stone-300 rounded-lg px-3 py-1.5 text-xs font-bold text-center"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[11px] font-bold text-stone-600 block mb-1">تعداد ستون‌ها:</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={10}
+                      value={tableCols}
+                      onChange={(e) => setTableCols(Number(e.target.value) || 3)}
+                      className="w-full border border-stone-300 rounded-lg px-3 py-1.5 text-xs font-bold text-center"
+                    />
+                  </div>
                 </div>
-              </div>
-              <div className="flex gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setIsTableModalOpen(false)}
-                  className="flex-1 py-2 rounded-xl bg-stone-100 text-stone-600 text-xs font-bold"
-                >
-                  انصراف
-                </button>
-                <button
-                  type="button"
-                  onClick={handleInsertTable}
-                  className="flex-1 py-2 rounded-xl bg-amber-600 text-white text-xs font-black"
-                >
-                  درج جدول
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
+                <div className="flex gap-2 pt-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    fullWidth
+                    onClick={() => setIsTableModalOpen(false)}
+                  >
+                    انصراف
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    fullWidth
+                    onClick={handleInsertTable}
+                  >
+                    درج جدول
+                  </Button>
+                </div>
+              </motion.div>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
-      </div>
-    </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 };

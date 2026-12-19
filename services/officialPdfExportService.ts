@@ -1,5 +1,19 @@
-import html2canvas from 'html2canvas';
-import { jsPDF } from 'jspdf';
+let pdfExportLibsPromise: Promise<{
+  html2canvas: typeof import('html2canvas')['default'];
+  jsPDF: typeof import('jspdf')['jsPDF'];
+}> | null = null;
+
+const loadPdfExportLibraries = () => {
+  if (!pdfExportLibsPromise) {
+    pdfExportLibsPromise = Promise.all([import('html2canvas'), import('jspdf')]).then(
+      ([html2canvasMod, jspdfMod]) => ({
+        html2canvas: html2canvasMod.default,
+        jsPDF: jspdfMod.jsPDF,
+      }),
+    );
+  }
+  return pdfExportLibsPromise;
+};
 
 export interface PrintableReportPayload {
   title?: string;
@@ -170,32 +184,34 @@ const waitForIframeResources = async (iframeDoc: Document): Promise<void> => {
 };
 
 /**
- * Compensates for html2canvas v1.4.1's downward text baseline offset on Persian web fonts
- * (Vazirmatn) inside table cells, bars, badges, and signature lines.
- * Preserves total vertical padding (padTop + padBottom) so pagination & row heights stay intact,
- * while shifting text layout upward just enough so html2canvas paints it dead-center vertically.
+ * Ensures clean symmetric vertical padding and middle alignment inside the off-screen PDF iframe.
+ * Combined with the host-document Tailwind `img { display: inline }` fix for html2canvas's
+ * internal FontMetrics probe, this aligns PDF text vertically dead-center just like native print.
  */
 const calibratePersianVerticalAlignmentForPdf = (iframeDoc: Document): void => {
   const win = iframeDoc.defaultView;
-  if (!win) return;
+  if (!win || !iframeDoc.body) return;
 
-  const targetSelector = [
+  const cellAndBoxSelector = [
     'td',
     'th',
+    '.spec-lbl',
+    '.spec-val',
+    '.meta-lbl',
+    '.meta-val',
+    '.desc-cell',
     '.section-bar',
+    '.sec-title',
+    '.sub-note-bar',
     '.pricelist-banner',
-    '.type-tag',
-    '.status-badge',
-    '.badge',
     '.kpi-box',
     '.kpi-label',
+    '.kpi-lbl',
     '.kpi-val',
     '.hr-kpi-card',
     '.hr-kpi-val',
     '.hr-kpi-lbl',
     '.hr-section-title',
-    '.hr-badge',
-    '.hr-tag',
     '.sig-tier-head',
     '.sig-role',
     '.sig-person',
@@ -205,26 +221,39 @@ const calibratePersianVerticalAlignmentForPdf = (iframeDoc: Document): void => {
     '.sig-placeholder',
     '.doc-main-title',
     '.doc-sub-title',
+    '.system-name',
     '.empty-cell',
     '.empty-box',
+    '.resolution-box',
     '.running-header',
   ].join(', ');
 
-  const elements = Array.from(iframeDoc.querySelectorAll<HTMLElement>(targetSelector));
+  const elements = Array.from(iframeDoc.querySelectorAll<HTMLElement>(cellAndBoxSelector));
 
   elements.forEach((el) => {
-    // Skip container cells that wrap nested tables (their inner cells are calibrated directly)
-    if ((el.tagName === 'TD' || el.tagName === 'TH') && el.querySelector('table')) {
+    if (el.classList.contains('official-page-shell-cell') || el.classList.contains('meta-cell')) {
       return;
     }
-    // Skip elements containing only images with no meaningful text
-    const textContent = (el.textContent || '').trim();
-    if (!textContent && el.querySelector('img')) {
+    if ((el.tagName === 'TD' || el.tagName === 'TH') && el.querySelector('table')) {
       return;
     }
 
     const computed = win.getComputedStyle(el);
     if (computed.display === 'none') return;
+
+    // Enforce horizontal and vertical centering inside table cells and field boxes
+    if (
+      el.tagName === 'TD' ||
+      el.tagName === 'TH' ||
+      el.classList.contains('spec-lbl') ||
+      el.classList.contains('spec-val') ||
+      el.classList.contains('meta-lbl') ||
+      el.classList.contains('meta-val') ||
+      el.classList.contains('desc-cell')
+    ) {
+      el.style.setProperty('text-align', 'center', 'important');
+      el.style.setProperty('vertical-align', 'middle', 'important');
+    }
 
     const isSignatureInnerLine =
       el.classList.contains('sig-role') ||
@@ -235,31 +264,26 @@ const calibratePersianVerticalAlignmentForPdf = (iframeDoc: Document): void => {
       el.classList.contains('sig-placeholder');
 
     if (isSignatureInnerLine) {
-      // Shift baseline upward without inflating vertical padding inside the fixed-size .sig-cell
-      if (el.classList.contains('sig-role')) {
-        el.style.setProperty('padding-top', '0px', 'important');
-        el.style.setProperty('padding-bottom', '3px', 'important');
-      }
+      el.style.setProperty('text-align', 'center', 'important');
       el.style.setProperty('overflow', 'visible', 'important');
       return;
     }
 
-    const fontSizePx = parseFloat(computed.fontSize) || 11;
-    // Vazirmatn ascender/descender offset in html2canvas is ~28% of fontSize
-    const shiftPx = Math.max(2.0, Math.min(4.8, Number((fontSizePx * 0.28).toFixed(1))));
-
+    // Keep vertical padding symmetric with a subtle 0.5px balance for html2canvas's +1px baseline constant
     const padTop = parseFloat(computed.paddingTop) || 0;
     const padBottom = parseFloat(computed.paddingBottom) || 0;
+    const isMetaOrTableCell =
+      el.tagName === 'TD' ||
+      el.tagName === 'TH' ||
+      el.classList.contains('section-bar') ||
+      el.classList.contains('sec-title');
+    const minPad = isMetaOrTableCell ? 3 : 2;
+    const symmetricPad = Math.max(minPad, Number(((padTop + padBottom) / 2).toFixed(1)));
+    const nextTop = Math.max(2, Number((symmetricPad - 0.5).toFixed(1)));
+    const nextBottom = Number((symmetricPad + 0.5).toFixed(1));
 
-    // For html2canvas vertical centering: (P_bottom - P_top) must equal 2 * shiftPx so that
-    // the painted text center (which html2canvas shifts down by +shiftPx) lands at the exact vertical midpoint.
-    const nextPadTop = Math.max(0, Number((padTop - shiftPx).toFixed(1)));
-    const nextPadBottom = Number(
-      Math.max(padBottom + shiftPx, nextPadTop + shiftPx * 2).toFixed(1),
-    );
-
-    el.style.setProperty('padding-top', `${nextPadTop}px`, 'important');
-    el.style.setProperty('padding-bottom', `${nextPadBottom}px`, 'important');
+    el.style.setProperty('padding-top', `${nextTop}px`, 'important');
+    el.style.setProperty('padding-bottom', `${nextBottom}px`, 'important');
 
     if (el.classList.contains('sig-tier-head')) {
       el.style.setProperty('overflow', 'visible', 'important');
@@ -336,6 +360,9 @@ export const downloadOfficialReportPdf = async (
     showFloatingPrintToast('در حال تولید فایل PDF رسمی با وضوح بالا (A4)...', 'info', 0);
   }
 
+  // Start loading html2canvas & jsPDF in parallel with off-screen iframe rendering
+  const pdfLibsTask = loadPdfExportLibraries();
+
   const iframe = document.createElement('iframe');
   iframe.setAttribute('aria-hidden', 'true');
   iframe.style.cssText = [
@@ -352,7 +379,34 @@ export const downloadOfficialReportPdf = async (
 
   document.body.appendChild(iframe);
 
+  // CRITICAL FIX for html2canvas v1.4.1 + Tailwind Preflight:
+  // html2canvas measures font baselines using `new FontMetrics(document)` on the HOST document,
+  // appending `<span>Hidden Text</span><img width="1" height="1" src="data:image/gif;base64,R0lGODlhAQAB...">`.
+  // Tailwind Preflight sets `img { display: block; height: auto; }` globally on the host document,
+  // pushing that probe <img> onto a new line below <span> and inflating `baseline` by ~8-12px!
+  // Temporarily forcing ONLY that hidden 1x1 probe <img> back to `display: inline; width: 1px; height: 1px;`
+  // restores exact browser-accurate vertical centering for every text node in the generated PDF.
+  const hostFontMetricsFixStyle = document.createElement('style');
+  hostFontMetricsFixStyle.id = 'hamyar-html2canvas-fontmetrics-fix';
+  hostFontMetricsFixStyle.textContent = `
+    body > div > img[src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"] {
+      display: inline !important;
+      width: 1px !important;
+      height: 1px !important;
+      max-width: none !important;
+    }
+  `;
+  document.head.appendChild(hostFontMetricsFixStyle);
+
   try {
+    try {
+      const hostFonts = (document as unknown as { fonts?: { ready?: Promise<unknown> } }).fonts?.ready;
+      if (hostFonts && typeof hostFonts.then === 'function') {
+        await Promise.race([hostFonts, new Promise((resolve) => setTimeout(resolve, 1200))]);
+      }
+    } catch {
+      // ignore host font ready errors
+    }
     await new Promise<void>((resolve) => {
       const done = () => resolve();
       iframe.addEventListener('load', done, { once: true });
@@ -387,7 +441,7 @@ export const downloadOfficialReportPdf = async (
       .sheet-container {
         width: ${paperWidthPx}px !important;
         max-width: ${paperWidthPx}px !important;
-        padding: 10px 14px !important;
+        padding: 4px 8px !important;
         box-sizing: border-box !important;
         background: #ffffff !important;
       }
@@ -413,7 +467,7 @@ export const downloadOfficialReportPdf = async (
     const fullHeight = Math.max(
       targetEl.scrollHeight,
       iframeDoc.documentElement.scrollHeight,
-      600,
+      400,
     );
     iframe.style.height = `${fullHeight + 80}px`;
 
@@ -430,22 +484,30 @@ export const downloadOfficialReportPdf = async (
     const avoidZones: BreakZone[] = [];
 
     const atomicElements = targetEl.querySelectorAll<HTMLElement>(
-      '.sig-tier-card, .sig-section, .keep-together, .doc-header-table, .project-spec-table, table.formal-table tr, .id-card, .hr-dossier-hero',
+      '.sig-tier-card, .sig-section, .doc-header-table, .project-spec-table, table tr, .id-card, .hr-dossier-hero',
     );
     atomicElements.forEach((el) => {
+      if (
+        el.classList.contains('official-page-shell-row') ||
+        el.parentElement?.classList.contains('official-page-thead') ||
+        el.parentElement?.classList.contains('official-page-tbody') ||
+        el.parentElement?.classList.contains('official-page-tfoot')
+      ) {
+        return;
+      }
       const rect = el.getBoundingClientRect();
-      if (rect.height <= 2) return;
+      if (rect.height <= 2 || rect.height > 260) return;
       const top = rect.top - targetRect.top;
       const bottom = rect.bottom - targetRect.top;
       avoidZones.push({ top, bottom });
     });
 
     // Prevent orphaned section headers at page bottom
-    targetEl.querySelectorAll<HTMLElement>('.section-bar, .pricelist-banner').forEach((el) => {
+    targetEl.querySelectorAll<HTMLElement>('.section-bar, .sec-title, .pricelist-banner').forEach((el) => {
       const rect = el.getBoundingClientRect();
       if (rect.height <= 2) return;
       const top = rect.top - targetRect.top;
-      avoidZones.push({ top, bottom: top + rect.height + 70 });
+      avoidZones.push({ top, bottom: top + rect.height + 28 });
     });
 
     // Always render at 3x (~288 DPI) lossless PNG so small Persian text & signatures remain crystal-clear
@@ -454,7 +516,7 @@ export const downloadOfficialReportPdf = async (
     const pageH = isLandscape ? 210 : 297;
     const marginX = 10;
     const marginTop = 10;
-    const marginBottom = 14;
+    const marginBottom = 12;
     const contentW = pageW - marginX * 2;
     const contentH = pageH - marginTop - marginBottom;
 
@@ -467,42 +529,14 @@ export const downloadOfficialReportPdf = async (
       .slice()
       .sort((a, b) => a.top - b.top);
 
-    const cssSlices: { start: number; end: number }[] = [];
-    let cursor = 0;
+    const theadEl = targetEl.querySelector<HTMLElement>('.official-page-thead');
+    const tbodyEl = targetEl.querySelector<HTMLElement>('.official-page-tbody');
+    const tfootEl = targetEl.querySelector<HTMLElement>('.official-page-tfoot');
 
-    while (cursor < cssHeightPx - 2) {
-      let targetEnd = Math.min(cssHeightPx, cursor + maxSliceHeightCssPx);
+    const hasRepeatingPageShell = Boolean(theadEl && tbodyEl && tfootEl);
+    const fitsOnSinglePage = cssHeightPx <= maxSliceHeightCssPx + 6;
 
-      if (targetEnd < cssHeightPx) {
-        for (let pass = 0; pass < 5; pass++) {
-          let adjusted = false;
-          for (const zone of sortedZones) {
-            if (zone.top < targetEnd && zone.bottom > targetEnd) {
-              const zoneH = zone.bottom - zone.top;
-              const fitsOnSinglePage = zoneH <= maxSliceHeightCssPx * 0.92;
-              const leavesReasonableContent = zone.top - cursor >= maxSliceHeightCssPx * 0.2;
-              if (fitsOnSinglePage && leavesReasonableContent) {
-                targetEnd = Math.max(cursor + 20, Math.floor(zone.top) - 2);
-                adjusted = true;
-                break;
-              }
-            }
-          }
-          if (!adjusted) break;
-        }
-      }
-
-      if (targetEnd <= cursor) {
-        targetEnd = Math.min(cssHeightPx, cursor + maxSliceHeightCssPx);
-      }
-
-      cssSlices.push({ start: cursor, end: targetEnd });
-      cursor = targetEnd;
-    }
-
-    if (cssSlices.length === 0) {
-      cssSlices.push({ start: 0, end: cssHeightPx });
-    }
+    const { html2canvas, jsPDF } = await pdfLibsTask;
 
     const pdf = new jsPDF({
       orientation: isLandscape ? 'landscape' : 'portrait',
@@ -511,11 +545,8 @@ export const downloadOfficialReportPdf = async (
       compress: true,
     });
 
-    const totalPages = cssSlices.length;
     const footerBrand = `سامانه جامع مدیریت و کنترل پروژه همیار${payload.docCode ? ` | کد مدرک: ${payload.docCode}` : ''}`;
 
-    // Single-pass 3x capture if total height fits comfortably inside browser canvas limits (<= 4400 CSS px),
-    // otherwise per-page 3x slice capture so every page (including final signature page) stays at full 3x DPI.
     const canCaptureInSinglePass = cssHeightPx * FIXED_SCALE <= 13200;
     const masterCanvas = canCaptureInSinglePass
       ? await html2canvas(targetEl, {
@@ -533,19 +564,12 @@ export const downloadOfficialReportPdf = async (
         })
       : null;
 
-    for (let idx = 0; idx < cssSlices.length; idx++) {
-      const slice = cssSlices[idx];
-      if (idx > 0) {
-        pdf.addPage('a4', isLandscape ? 'landscape' : 'portrait');
-      }
-
-      const sliceCssH = Math.max(1, slice.end - slice.start);
-      let imgData = '';
-
+    const cropSliceToDataUrl = async (startCssY: number, endCssY: number): Promise<string> => {
+      const sliceCssH = Math.max(1, endCssY - startCssY);
       if (masterCanvas) {
         const ratio = masterCanvas.width / cssWidthPx;
-        const startPx = Math.round(slice.start * ratio);
-        const endPx = Math.min(masterCanvas.height, Math.round(slice.end * ratio));
+        const startPx = Math.max(0, Math.round(startCssY * ratio));
+        const endPx = Math.min(masterCanvas.height, Math.round(endCssY * ratio));
         const sliceH = Math.max(1, endPx - startPx);
 
         const pageCanvas = document.createElement('canvas');
@@ -570,55 +594,243 @@ export const downloadOfficialReportPdf = async (
             sliceH,
           );
         }
-        imgData = pageCanvas.toDataURL('image/png');
-      } else {
-        const sliceCanvas = await html2canvas(targetEl, {
-          scale: FIXED_SCALE,
-          useCORS: true,
-          allowTaint: true,
-          backgroundColor: '#ffffff',
-          x: 0,
-          y: slice.start,
-          width: cssWidthPx,
-          height: sliceCssH,
-          windowWidth: paperWidthPx,
-          windowHeight: cssHeightPx + 80,
-          logging: false,
-          scrollX: 0,
-          scrollY: 0,
-        });
-        imgData = sliceCanvas.toDataURL('image/png');
+        return pageCanvas.toDataURL('image/png');
       }
 
-      const renderedHeightMm = sliceCssH / cssPxPerMm;
-      pdf.addImage(
-        imgData,
-        'PNG',
-        marginX,
-        marginTop,
-        contentW,
-        renderedHeightMm,
-        undefined,
-        'MEDIUM',
+      const sliceCanvas = await html2canvas(targetEl, {
+        scale: FIXED_SCALE,
+        useCORS: true,
+        allowTaint: true,
+        backgroundColor: '#ffffff',
+        x: 0,
+        y: startCssY,
+        width: cssWidthPx,
+        height: sliceCssH,
+        windowWidth: paperWidthPx,
+        windowHeight: cssHeightPx + 80,
+        logging: false,
+        scrollX: 0,
+        scrollY: 0,
+      });
+      return sliceCanvas.toDataURL('image/png');
+    };
+
+    let totalPages = 1;
+
+    if (hasRepeatingPageShell && !fitsOnSinglePage && theadEl && tbodyEl && tfootEl) {
+      const theadRect = theadEl.getBoundingClientRect();
+      const tbodyRect = tbodyEl.getBoundingClientRect();
+      const tfootRect = tfootEl.getBoundingClientRect();
+
+      const theadStart = Math.max(0, theadRect.top - targetRect.top);
+      const theadEnd = Math.max(theadStart + 1, theadRect.bottom - targetRect.top);
+      const theadCssH = theadEnd - theadStart;
+
+      const tfootStart = Math.max(0, tfootRect.top - targetRect.top);
+      const tfootEnd = Math.max(tfootStart + 1, tfootRect.bottom - targetRect.top);
+      const tfootCssH = tfootEnd - tfootStart;
+
+      const tbodyStart = Math.max(theadEnd, tbodyRect.top - targetRect.top);
+      const tbodyEnd = Math.max(tbodyStart + 1, Math.min(tfootStart, tbodyRect.bottom - targetRect.top));
+
+      const maxBodySliceCssH = Math.max(
+        120,
+        Math.floor(maxSliceHeightCssPx - theadCssH - tfootCssH - 3),
       );
 
-      const pageCounterText = `صفحه ${(idx + 1).toLocaleString('fa-IR')} از ${totalPages.toLocaleString('fa-IR')}`;
-      const footerUrl = createRtlFooterDataUrl(
-        pageCounterText,
-        footerBrand,
-        isLandscape ? 1020 : 700,
-      );
-      if (footerUrl) {
+      const bodySlices: { start: number; end: number }[] = [];
+      let cursor = tbodyStart;
+
+      while (cursor < tbodyEnd - 2) {
+        let targetEnd = Math.min(tbodyEnd, cursor + maxBodySliceCssH);
+
+        if (targetEnd < tbodyEnd) {
+          for (let pass = 0; pass < 5; pass++) {
+            let adjusted = false;
+            for (const zone of sortedZones) {
+              if (zone.top < tbodyStart || zone.bottom > tbodyEnd) continue;
+              if (zone.top < targetEnd && zone.bottom > targetEnd) {
+                const zoneH = zone.bottom - zone.top;
+                const zoneFits = zoneH <= maxBodySliceCssH * 0.45;
+                const leavesFullPageContent = zone.top - cursor >= maxBodySliceCssH * 0.55;
+                if (zoneFits && leavesFullPageContent) {
+                  targetEnd = Math.max(cursor + 16, Math.floor(zone.top) - 1);
+                  adjusted = true;
+                  break;
+                }
+              }
+            }
+            if (!adjusted) break;
+          }
+        }
+
+        if (targetEnd <= cursor) {
+          targetEnd = Math.min(tbodyEnd, cursor + maxBodySliceCssH);
+        }
+
+        bodySlices.push({ start: cursor, end: targetEnd });
+        cursor = targetEnd;
+      }
+
+      if (bodySlices.length === 0) {
+        bodySlices.push({ start: tbodyStart, end: tbodyEnd });
+      }
+
+      totalPages = bodySlices.length;
+      const theadImgData = await cropSliceToDataUrl(theadStart, theadEnd);
+      const tfootImgData = await cropSliceToDataUrl(tfootStart, tfootEnd);
+      const theadMm = theadCssH / cssPxPerMm;
+      const tfootMm = tfootCssH / cssPxPerMm;
+
+      for (let idx = 0; idx < bodySlices.length; idx++) {
+        const slice = bodySlices[idx];
+        if (idx > 0) {
+          pdf.addPage('a4', isLandscape ? 'landscape' : 'portrait');
+        }
+
+        const bodySliceCssH = Math.max(1, slice.end - slice.start);
+        const bodyImgData = await cropSliceToDataUrl(slice.start, slice.end);
+        const bodyMm = bodySliceCssH / cssPxPerMm;
+
+        // 1. Fixed Form Header at top of every page
         pdf.addImage(
-          footerUrl,
+          theadImgData,
           'PNG',
           marginX,
-          pageH - 11.5,
+          marginTop,
           contentW,
-          6.2,
+          theadMm,
           undefined,
           'MEDIUM',
         );
+
+        // 2. Page Body Slice immediately below Header
+        const bodyTopMm = marginTop + theadMm + 0.5;
+        pdf.addImage(
+          bodyImgData,
+          'PNG',
+          marginX,
+          bodyTopMm,
+          contentW,
+          bodyMm,
+          undefined,
+          'MEDIUM',
+        );
+
+        // 3. Signature Boxes attached directly to the bottom of the last table on the page (zero empty gap)
+        const tfootTopMm = bodyTopMm + bodyMm + 0.6;
+        pdf.addImage(
+          tfootImgData,
+          'PNG',
+          marginX,
+          tfootTopMm,
+          contentW,
+          tfootMm,
+          undefined,
+          'MEDIUM',
+        );
+
+        const pageCounterText = `صفحه ${(idx + 1).toLocaleString('fa-IR')} از ${totalPages.toLocaleString('fa-IR')}`;
+        const footerUrl = createRtlFooterDataUrl(
+          pageCounterText,
+          footerBrand,
+          isLandscape ? 1020 : 700,
+        );
+        if (footerUrl) {
+          pdf.addImage(
+            footerUrl,
+            'PNG',
+            marginX,
+            pageH - 9.5,
+            contentW,
+            5.8,
+            undefined,
+            'MEDIUM',
+          );
+        }
+      }
+    } else {
+      const cssSlices: { start: number; end: number }[] = [];
+      if (fitsOnSinglePage) {
+        cssSlices.push({ start: 0, end: cssHeightPx });
+      } else {
+        let cursor = 0;
+        while (cursor < cssHeightPx - 2) {
+          let targetEnd = Math.min(cssHeightPx, cursor + maxSliceHeightCssPx);
+
+          if (targetEnd < cssHeightPx) {
+            for (let pass = 0; pass < 5; pass++) {
+              let adjusted = false;
+              for (const zone of sortedZones) {
+                if (zone.top < targetEnd && zone.bottom > targetEnd) {
+                  const zoneH = zone.bottom - zone.top;
+                  const zoneFits = zoneH <= maxSliceHeightCssPx * 0.92;
+                  const leavesReasonableContent = zone.top - cursor >= maxSliceHeightCssPx * 0.2;
+                  if (zoneFits && leavesReasonableContent) {
+                    targetEnd = Math.max(cursor + 20, Math.floor(zone.top) - 2);
+                    adjusted = true;
+                    break;
+                  }
+                }
+              }
+              if (!adjusted) break;
+            }
+          }
+
+          if (targetEnd <= cursor) {
+            targetEnd = Math.min(cssHeightPx, cursor + maxSliceHeightCssPx);
+          }
+
+          cssSlices.push({ start: cursor, end: targetEnd });
+          cursor = targetEnd;
+        }
+      }
+
+      if (cssSlices.length === 0) {
+        cssSlices.push({ start: 0, end: cssHeightPx });
+      }
+
+      totalPages = cssSlices.length;
+
+      for (let idx = 0; idx < cssSlices.length; idx++) {
+        const slice = cssSlices[idx];
+        if (idx > 0) {
+          pdf.addPage('a4', isLandscape ? 'landscape' : 'portrait');
+        }
+
+        const sliceCssH = Math.max(1, slice.end - slice.start);
+        const imgData = await cropSliceToDataUrl(slice.start, slice.end);
+        const renderedHeightMm = Math.min(contentH, sliceCssH / cssPxPerMm);
+
+        pdf.addImage(
+          imgData,
+          'PNG',
+          marginX,
+          marginTop,
+          contentW,
+          renderedHeightMm,
+          undefined,
+          'MEDIUM',
+        );
+
+        const pageCounterText = `صفحه ${(idx + 1).toLocaleString('fa-IR')} از ${totalPages.toLocaleString('fa-IR')}`;
+        const footerUrl = createRtlFooterDataUrl(
+          pageCounterText,
+          footerBrand,
+          isLandscape ? 1020 : 700,
+        );
+        if (footerUrl) {
+          pdf.addImage(
+            footerUrl,
+            'PNG',
+            marginX,
+            pageH - 9.5,
+            contentW,
+            5.8,
+            undefined,
+            'MEDIUM',
+          );
+        }
       }
     }
 
@@ -643,6 +855,9 @@ export const downloadOfficialReportPdf = async (
     }
     return false;
   } finally {
+    if (hostFontMetricsFixStyle.parentNode) {
+      hostFontMetricsFixStyle.parentNode.removeChild(hostFontMetricsFixStyle);
+    }
     if (iframe.parentNode) {
       iframe.parentNode.removeChild(iframe);
     }

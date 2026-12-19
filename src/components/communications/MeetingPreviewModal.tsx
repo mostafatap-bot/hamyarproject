@@ -10,6 +10,7 @@ import {
   PenTool,
   ShieldCheck,
   Edit3,
+  FileDown,
 } from 'lucide-react';
 import { Project, SystemUser, WorkflowStatus } from '../../../types';
 import { HRService } from '../../../services/hrService';
@@ -19,6 +20,7 @@ import { buildMeetingMinuteReportParts } from '../../../services/dccOriginPrintD
 import { MeetingMinuteRecord } from './ProjectMeetingsDashboard';
 import {
   printMeetingMinutes,
+  downloadMeetingMinutePdf,
   MeetingAttendeeItem,
 } from './MeetingMinutePrint';
 import { GuestSignaturePadModal } from './GuestSignaturePadModal';
@@ -574,6 +576,16 @@ export const MeetingPreviewModal: React.FC<MeetingPreviewModalProps> = ({
                 <span>رفع قفل (کارفرما)</span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => void downloadMeetingMinutePdf(meeting as any, activeProject)}
+              className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-black transition-all flex items-center gap-1.5 cursor-pointer shadow-sm"
+              title="ذخیره مستقیم فایل PDF رسمی صورت‌جلسه (A4)"
+            >
+              <FileDown size={15} />
+              <span>ذخیره مستقیم PDF</span>
+            </button>
 
             <button
               type="button"

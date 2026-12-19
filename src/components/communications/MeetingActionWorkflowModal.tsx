@@ -1,8 +1,8 @@
 import React, { useState, useEffect } from 'react';
+import { useForm } from 'react-hook-form';
 import {
   X,
   Check,
-  AlertCircle,
   Send,
   CornerUpLeft,
   UserX,
@@ -20,6 +20,15 @@ import { getAttendeeMatchScore } from '../../utils/meetingUtils';
 import { compressSignature } from '../../utils/safeStorage';
 import { formatUserDisplayFormal } from '../../utils/userFormatter';
 import { SignaturePreviewCard } from '../common/WorkflowIdentityBadges';
+import {
+  Button,
+  FormField,
+  Select,
+  Textarea,
+  MotionModal,
+  MotionFormContainer,
+  appToast,
+} from '../../../components/ui';
 
 export interface MeetingActionWorkflowModalProps {
   isOpen: boolean;
@@ -35,12 +44,17 @@ export interface MeetingActionWorkflowModalProps {
     attachSignature: boolean;
     signatureDataUrl?: string;
     asRole?: 'WORKSHOP_MANAGER' | 'PROJECT_MANAGER' | 'ATTENDEE';
-  }) => void;
+  }) => void | Promise<void>;
+}
+
+interface MeetingActionFormValues {
+  assigneeId: string;
+  comment: string;
 }
 
 const isUserInAttendeesList = (
   m: MeetingMinuteRecord | null,
-  user: SystemUser | null,
+  user: SystemUser | null
 ): boolean => {
   if (!m || !user) return false;
 
@@ -53,7 +67,7 @@ const isUserInAttendeesList = (
   const attNames = m.attendees || [];
   return attNames.some(
     (name) =>
-      typeof name === 'string' && getAttendeeMatchScore({ name } as any, user) > 0,
+      typeof name === 'string' && getAttendeeMatchScore({ name } as any, user) > 0
   );
 };
 
@@ -65,6 +79,24 @@ export const MeetingActionWorkflowModal: React.FC<MeetingActionWorkflowModalProp
   currentUser,
   onConfirm,
 }) => {
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const {
+    register,
+    handleSubmit,
+    reset,
+    formState: { errors },
+  } = useForm<MeetingActionFormValues>({
+    defaultValues: { assigneeId: '', comment: '' },
+    mode: 'onSubmit',
+  });
+
+  useEffect(() => {
+    if (isOpen) {
+      reset({ assigneeId: '', comment: '' });
+    }
+  }, [isOpen, actionType, meeting?.id, reset]);
+
   const isUserAttendee = meeting ? isUserInAttendeesList(meeting, currentUser) : false;
 
   const isNoSignatureAction =
@@ -82,18 +114,6 @@ export const MeetingActionWorkflowModal: React.FC<MeetingActionWorkflowModalProp
       actionType === 'APPROVE' ||
       actionType === 'FINAL_APPROVE');
 
-  const [comment, setComment] = useState('');
-  const [assigneeId, setAssigneeId] = useState('');
-  const [validationError, setValidationError] = useState<string | null>(null);
-
-  useEffect(() => {
-    setComment('');
-    setAssigneeId('');
-    setValidationError(null);
-  }, [isOpen, actionType, meeting?.id]);
-
-  if (!isOpen || !meeting) return null;
-
   const users = SystemAdminService.getUsers();
   const orgs = SystemAdminService.getOrganizations();
 
@@ -107,7 +127,7 @@ export const MeetingActionWorkflowModal: React.FC<MeetingActionWorkflowModalProp
 
   let modalTitle = 'عملیات گردش کار صورت‌جلسه';
   let confirmBtnText = 'ثبت اقدام';
-  let confirmBtnColor = 'bg-stone-900 hover:bg-stone-800 text-white';
+  let confirmVariant: 'primary' | 'destructive' = 'primary';
   let IconComponent = Send;
   let showAssignee = false;
 
@@ -119,10 +139,9 @@ export const MeetingActionWorkflowModal: React.FC<MeetingActionWorkflowModalProp
         actionType === 'SEND_TO_EMPLOYER'
           ? 'ارسال صورت‌جلسه به کارفرما'
           : actionType === 'SEND_TO_CONSULTANT'
-            ? 'ارسال صورت‌جلسه به مهندس مشاور'
-            : 'ارسال صورت‌جلسه';
+          ? 'ارسال صورت‌جلسه به مهندس مشاور'
+          : 'ارسال صورت‌جلسه';
       confirmBtnText = 'تایید و ارسال رسمی';
-      confirmBtnColor = 'bg-blue-600 hover:bg-blue-700 text-white';
       IconComponent = Send;
       break;
 
@@ -133,14 +152,13 @@ export const MeetingActionWorkflowModal: React.FC<MeetingActionWorkflowModalProp
           ? 'تصویب و ابلاغ قطعی صورت‌جلسه'
           : 'تایید صورت‌جلسه و ثبت امضا';
       confirmBtnText = 'تایید و ثبت امضای رسمی';
-      confirmBtnColor = 'bg-emerald-600 hover:bg-emerald-700 text-white';
       IconComponent = FileCheck;
       break;
 
     case 'REJECT':
       modalTitle = 'رد صورت‌جلسه';
       confirmBtnText = 'رد قطعی صورت‌جلسه';
-      confirmBtnColor = 'bg-red-600 hover:bg-red-700 text-white';
+      confirmVariant = 'destructive';
       IconComponent = UserX;
       break;
 
@@ -151,14 +169,13 @@ export const MeetingActionWorkflowModal: React.FC<MeetingActionWorkflowModalProp
           ? 'عودت صورت‌جلسه به پیمانکار جهت اصلاح'
           : 'عودت صورت‌جلسه به مشاور جهت بازبینی';
       confirmBtnText = 'عودت صورت‌جلسه';
-      confirmBtnColor = 'bg-amber-600 hover:bg-amber-700 text-white';
+      confirmVariant = 'destructive';
       IconComponent = CornerUpLeft;
       break;
 
     case 'REASSIGN':
       modalTitle = 'ارجاع صورت‌جلسه به کارشناس / همکار';
       confirmBtnText = 'ثبت ارجاع';
-      confirmBtnColor = 'bg-purple-600 hover:bg-purple-700 text-white';
       IconComponent = ArrowRightLeft;
       showAssignee = true;
       break;
@@ -168,202 +185,218 @@ export const MeetingActionWorkflowModal: React.FC<MeetingActionWorkflowModalProp
       confirmBtnText = isUserAttendee
         ? 'ثبت امضای من و ارسال به حاضرین'
         : 'ارسال سراسری به حاضرین';
-      confirmBtnColor = 'bg-amber-500 hover:bg-amber-400 text-stone-950 font-black';
       IconComponent = Send;
       break;
 
     case 'SIGN_AS_ATTENDEE':
       modalTitle = 'ثبت امضای دیجیتال در صورت‌جلسه';
       confirmBtnText = 'تایید و درج امضای دیجیتال';
-      confirmBtnColor = 'bg-emerald-600 hover:bg-emerald-700 text-white';
       IconComponent = PenTool;
       break;
 
     case 'UNFREEZE':
       modalTitle = 'رفع قفل و بازگشایی صورت‌جلسه (دستگاه کارفرما)';
       confirmBtnText = 'تایید رفع قفل و بازگشایی';
-      confirmBtnColor = 'bg-amber-600 hover:bg-amber-700 text-white';
       IconComponent = Unlock;
       break;
   }
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    setValidationError(null);
-
-    if (actionType === 'REASSIGN' && !assigneeId) {
-      setValidationError('لطفاً گیرنده ارجاع را انتخاب فرمایید.');
-      return;
-    }
-
-    if (actionType === 'UNFREEZE' && !comment.trim()) {
-      setValidationError('لطفاً دلیل بازگشایی قفل صورت‌جلسه را بنویسید.');
-      return;
-    }
-
-    const selectedUser = users.find((u) => u.id === assigneeId);
-
+  const onSubmitForm = async (values: MeetingActionFormValues) => {
+    const selectedUser = users.find((u) => u.id === values.assigneeId);
+    setIsSubmitting(true);
     try {
-      onConfirm({
-        actionType,
-        comment: comment.trim(),
-        assigneeId: selectedUser?.id,
-        assigneeName: selectedUser
-          ? formatUserDisplayFormal(
-              selectedUser,
-              orgs.find((o) => o.id === selectedUser.orgId),
-            )
-          : undefined,
-        attachSignature: willAutoSign,
-        signatureDataUrl: willAutoSign ? userSignature : undefined,
-        asRole: 'ATTENDEE',
-      });
-    } catch (error) {
-      console.error('Error submitting meeting action workflow:', error);
-    } finally {
+      await Promise.resolve(
+        onConfirm({
+          actionType,
+          comment: values.comment.trim(),
+          assigneeId: selectedUser?.id,
+          assigneeName: selectedUser
+            ? formatUserDisplayFormal(
+                selectedUser,
+                orgs.find((o) => o.id === selectedUser.orgId)
+              )
+            : undefined,
+          attachSignature: willAutoSign,
+          signatureDataUrl: willAutoSign ? userSignature : undefined,
+          asRole: 'ATTENDEE',
+        })
+      );
+      appToast.success(`${modalTitle} با موفقیت انجام شد.`);
       onClose();
+    } catch (error: any) {
+      console.error('Error submitting meeting action workflow:', error);
+      appToast.error(error?.message || 'خطا در ثبت اقدام صورت‌جلسه.');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
   return (
-    <div
-      className="fixed inset-0 z-[80] flex items-center justify-center bg-stone-900/60 backdrop-blur-xs p-4 animate-fadeIn"
-      dir="rtl"
+    <MotionModal
+      isOpen={Boolean(isOpen && meeting)}
+      onClose={() => {
+        if (!isSubmitting) onClose();
+      }}
+      overlayClassName="z-[80]"
+      maxWidthClass="max-w-lg"
+      className="overflow-hidden text-zinc-900 dark:text-zinc-50"
     >
-      <div className="bg-white rounded-3xl w-full max-w-lg shadow-2xl border border-stone-200 overflow-hidden">
-        {/* Header */}
-        <div className="bg-stone-900 text-white p-5 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-2xl bg-amber-500/20 text-amber-400 flex items-center justify-center border border-amber-500/30">
-              <IconComponent size={20} />
-            </div>
-            <div>
-              <h3 className="font-black text-sm text-white">{modalTitle}</h3>
-              <p className="text-[11px] text-stone-400 mt-0.5">
-                سند: {meeting.minuteNumber || 'MOM-PRJ'} - {meeting.title}
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1.5 hover:bg-white/10 rounded-full text-stone-400 hover:text-white transition-colors cursor-pointer"
-          >
-            <X size={18} />
-          </button>
-        </div>
-
-        {/* Body Form */}
-        <form onSubmit={handleSubmit} className="p-6 space-y-4">
-          {validationError && (
-            <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 font-bold flex items-center gap-2">
-              <AlertCircle size={16} className="text-red-600 shrink-0" />
-              <span>{validationError}</span>
-            </div>
-          )}
-
-          {actionType === 'SEND_TO_ATTENDEES' && (
-            <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-950 leading-relaxed font-bold">
-              با ارسال صورت‌جلسه به حاضرین، سند از حالت پیش‌نویس خارج شده و متن آن{' '}
-              <strong>غیرقابل ویرایش</strong> می‌گردد.
-              {isUserAttendee && (
-                <span className="block mt-1 text-emerald-800">
-                  ✓ چون شما نیز در فهرست حاضرین این جلسه هستید، امضای دیجیتال شما هم‌زمان ثبت خواهد شد.
-                </span>
-              )}
-            </div>
-          )}
-
-          {actionType === 'UNFREEZE' && (
-            <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-950 leading-relaxed font-bold">
-              با رفع قفل توسط کارفرما، صورت‌جلسه به حالت پیش‌نویس بازگشته و امکان ویرایش مجدد و ارسال دوباره به حاضرین فراهم می‌شود.
-            </div>
-          )}
-
-          {actionType === 'SIGN_AS_ATTENDEE' && (
-            <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-950 leading-relaxed font-bold flex items-center gap-2">
-              <CheckCircle2 size={18} className="text-emerald-600 shrink-0" />
-              <span>
-                با تأیید این پنجره، امضای دیجیتال شما با سمت سازمانی ثبت‌شده در چارت پروژه پای صورت‌جلسه درج می‌شود. پس از تکمیل امضای کلیه حاضرین، سند به‌صورت خودکار مصوب و قفل خواهد شد.
-              </span>
-            </div>
-          )}
-
-          {showAssignee && (
-            <div>
-              <label className="text-xs font-black text-stone-700 block mb-1">
-                انتخاب گیرنده ارجاع <span className="text-red-500">*</span>
-              </label>
-              <select
-                value={assigneeId}
-                onChange={(e) => setAssigneeId(e.target.value)}
-                className="w-full p-2.5 bg-stone-50 border border-stone-200 rounded-xl text-xs font-bold text-stone-900 outline-none focus:border-amber-500"
-                required
-              >
-                <option value="">-- انتخاب کاربر / مسئول --</option>
-                {users.map((u) => {
-                  const uOrg = orgs.find((o) => o.id === u.orgId);
-                  return (
-                    <option key={u.id} value={u.id}>
-                      {formatUserDisplayFormal(u, uOrg)}
-                    </option>
-                  );
-                })}
-              </select>
-            </div>
-          )}
-
-          {/* Auto Signature Preview Card (No redundant checkboxes or role questions) */}
-          {willAutoSign && (
-            <div className="p-3 bg-stone-50 border border-stone-200 rounded-2xl space-y-1.5">
-              <div className="text-[11px] font-black text-stone-700 flex items-center justify-between">
-                <span>امضای دیجیتال قابل درج در سند:</span>
-                <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800">
-                  درج خودکار با تایید
-                </span>
+      {meeting && (
+        <>
+          {/* Header */}
+          <div className="px-5 py-4 border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 flex items-center justify-between">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400 flex items-center justify-center border border-amber-200 dark:border-amber-900/60 shrink-0">
+                <IconComponent size={19} />
               </div>
-              <SignaturePreviewCard user={currentUser} signature={hrSig} />
+              <div className="min-w-0">
+                <h3 className="font-semibold text-sm text-zinc-900 dark:text-zinc-50 truncate">
+                  {modalTitle}
+                </h3>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5 truncate">
+                  سند: {meeting.minuteNumber || 'MOM-PRJ'} - {meeting.title}
+                </p>
+              </div>
             </div>
-          )}
-
-          {/* Optional Remark / Note */}
-          <div>
-            <label className="text-xs font-black text-stone-700 block mb-1">
-              یادداشت / هامش {actionType === 'UNFREEZE' ? <span className="text-red-500">*</span> : '(اختیاری)'}
-            </label>
-            <textarea
-              placeholder={
-                actionType === 'UNFREEZE'
-                  ? 'علت بازگشایی قفل صورت‌جلسه را بنویسید...'
-                  : 'توضیح یا ملاحظه اختیاری پیرامون امضا یا ارسال...'
-              }
-              value={comment}
-              onChange={(e) => setComment(e.target.value)}
-              rows={2}
-              className="w-full p-3 bg-stone-50 border border-stone-200 rounded-xl text-xs font-bold text-stone-900 outline-none focus:bg-white focus:border-amber-500"
-              required={actionType === 'UNFREEZE'}
-            />
-          </div>
-
-          {/* Buttons */}
-          <div className="flex items-center justify-end gap-2 pt-3 border-t border-stone-200">
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="icon"
               onClick={onClose}
-              className="px-4 py-2 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-xl text-xs font-bold transition-all cursor-pointer"
+              disabled={isSubmitting}
+              className="h-8 w-8 shrink-0"
+              title="بستن"
             >
-              انصراف
-            </button>
-            <button
-              type="submit"
-              className={`px-5 py-2.5 rounded-xl text-xs font-black shadow-md transition-all flex items-center gap-2 cursor-pointer ${confirmBtnColor}`}
-            >
-              <Check size={16} />
-              <span>{confirmBtnText}</span>
-            </button>
+              <X size={16} />
+            </Button>
           </div>
-        </form>
-      </div>
-    </div>
+
+          {/* Body Form */}
+          <MotionFormContainer>
+            <form
+              noValidate
+              onSubmit={handleSubmit(onSubmitForm)}
+              className="p-6 space-y-4"
+            >
+              {actionType === 'SEND_TO_ATTENDEES' && (
+                <div className="p-3.5 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 rounded-xl text-xs text-amber-950 dark:text-amber-200 leading-relaxed font-medium">
+                  با ارسال صورت‌جلسه به حاضرین، سند از حالت پیش‌نویس خارج شده و متن آن{' '}
+                  <strong>غیرقابل ویرایش</strong> می‌گردد.
+                  {isUserAttendee && (
+                    <span className="block mt-1 text-emerald-700 dark:text-emerald-400 font-semibold">
+                      چون شما نیز در فهرست حاضرین این جلسه هستید، امضای دیجیتال شما هم‌زمان ثبت خواهد شد.
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {actionType === 'UNFREEZE' && (
+                <div className="p-3.5 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 rounded-xl text-xs text-amber-950 dark:text-amber-200 leading-relaxed font-medium">
+                  با رفع قفل توسط کارفرما، صورت‌جلسه به حالت پیش‌نویس بازگشته و امکان ویرایش مجدد و ارسال دوباره به حاضرین فراهم می‌شود.
+                </div>
+              )}
+
+              {actionType === 'SIGN_AS_ATTENDEE' && (
+                <div className="p-3.5 bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/60 rounded-xl text-xs text-emerald-900 dark:text-emerald-200 leading-relaxed font-medium flex items-start gap-2.5">
+                  <CheckCircle2 size={17} className="text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                  <span>
+                    با تأیید این پنجره، امضای دیجیتال شما با سمت سازمانی ثبت‌شده در چارت پروژه پای صورت‌جلسه درج می‌شود. پس از تکمیل امضای کلیه حاضرین، سند به‌صورت خودکار مصوب و قفل خواهد شد.
+                  </span>
+                </div>
+              )}
+
+              {showAssignee && (
+                <FormField
+                  label="انتخاب گیرنده ارجاع"
+                  htmlFor="meeting-action-assignee"
+                  required
+                  error={errors.assigneeId?.message}
+                >
+                  <Select
+                    id="meeting-action-assignee"
+                    hasError={Boolean(errors.assigneeId)}
+                    {...register('assigneeId', {
+                      validate: (val) =>
+                        actionType !== 'REASSIGN' ||
+                        Boolean(val) ||
+                        'لطفاً گیرنده ارجاع را انتخاب فرمایید.',
+                    })}
+                  >
+                    <option value="">-- انتخاب کاربر / مسئول --</option>
+                    {users.map((u) => {
+                      const uOrg = orgs.find((o) => o.id === u.orgId);
+                      return (
+                        <option key={u.id} value={u.id}>
+                          {formatUserDisplayFormal(u, uOrg)}
+                        </option>
+                      );
+                    })}
+                  </Select>
+                </FormField>
+              )}
+
+              {/* Auto Signature Preview Card */}
+              {willAutoSign && (
+                <div className="p-3.5 bg-zinc-50 dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800 rounded-xl space-y-2">
+                  <div className="text-[11px] font-semibold text-zinc-700 dark:text-zinc-300 flex items-center justify-between">
+                    <span>امضای دیجیتال قابل درج در سند</span>
+                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800">
+                      درج خودکار با تایید
+                    </span>
+                  </div>
+                  <SignaturePreviewCard user={currentUser} signature={hrSig} />
+                </div>
+              )}
+
+              {/* Remark / Note */}
+              <FormField
+                label={actionType === 'UNFREEZE' ? 'علت بازگشایی و هامش' : 'یادداشت / هامش (اختیاری)'}
+                htmlFor="meeting-action-comment"
+                required={actionType === 'UNFREEZE'}
+                error={errors.comment?.message}
+              >
+                <Textarea
+                  id="meeting-action-comment"
+                  rows={2}
+                  hasError={Boolean(errors.comment)}
+                  placeholder={
+                    actionType === 'UNFREEZE'
+                      ? 'علت بازگشایی قفل صورت‌جلسه را بنویسید...'
+                      : 'توضیح یا ملاحظه اختیاری پیرامون امضا یا ارسال...'
+                  }
+                  {...register('comment', {
+                    validate: (val) =>
+                      actionType !== 'UNFREEZE' ||
+                      val.trim().length > 0 ||
+                      'لطفاً دلیل بازگشایی قفل صورت‌جلسه را بنویسید.',
+                  })}
+                />
+              </FormField>
+
+              {/* Buttons */}
+              <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-zinc-200 dark:border-zinc-800">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={onClose}
+                  disabled={isSubmitting}
+                >
+                  انصراف
+                </Button>
+                <Button
+                  type="submit"
+                  variant={confirmVariant}
+                  isLoading={isSubmitting}
+                  loadingText="در حال ثبت اقدام..."
+                  leftIcon={<Check size={15} />}
+                >
+                  {confirmBtnText}
+                </Button>
+              </div>
+            </form>
+          </MotionFormContainer>
+        </>
+      )}
+    </MotionModal>
   );
 };

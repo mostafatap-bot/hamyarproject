@@ -4,40 +4,122 @@
 
 @layer base {
   :root {
-    --bg-main: #f5f5f7;
-    --bg-card: #ffffff;
-    --border-subtle: rgba(60, 60, 67, 0.14);
-    --text-primary: #1d1d1f;
-    --text-secondary: #6e6e73;
-    --accent-gold: var(--primary-accent-color, #007aff);
-    --accent-gold-hover: var(--primary-accent-hover, #0062cc);
-    --primary-accent-color: #007aff;
-    --primary-accent-hover: #0062cc;
-    --primary-accent-contrast: #ffffff;
-    --primary-accent-light: rgba(0, 122, 255, 0.12);
-    --primary-accent-lighter: rgba(0, 122, 255, 0.06);
-    --primary-accent-border: rgba(0, 122, 255, 0.32);
-    --primary-accent-ring: rgba(0, 122, 255, 0.35);
-    --primary-accent-rgb: 0, 122, 255;
+    /* Efferd radix-nova Pure Neutral Monochrome Light Tokens */
+    --background: 0 0% 100%;
+    --foreground: 0 0% 3.9%;
+    --card: 0 0% 100%;
+    --card-foreground: 0 0% 3.9%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 0 0% 3.9%;
+    --primary: 0 0% 9%;
+    --primary-foreground: 0 0% 98%;
+    --secondary: 0 0% 96.1%;
+    --secondary-foreground: 0 0% 9%;
+    --muted: 0 0% 96.1%;
+    --muted-foreground: 0 0% 45.1%;
+    --accent: 0 0% 96.1%;
+    --accent-foreground: 0 0% 9%;
+    --destructive: 0 72.2% 50.6%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 0 0% 89.8%;
+    --input: 0 0% 89.8%;
+    --ring: 0 0% 63.9%;
+    --radius: 0.625rem;
 
-    /* Apple macOS Font Stacks */
-    --font-sf-display: 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Inter', 'Vazirmatn', sans-serif;
-    --font-sf-text: 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Inter', 'Vazirmatn', sans-serif;
-    --font-sf-mono: 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Vazirmatn', monospace;
+    /* Inset Sidebar Outer Shell Tokens */
+    --sidebar: 0 0% 98%;
+    --sidebar-foreground: 0 0% 3.9%;
+    --sidebar-primary: 0 0% 9%;
+    --sidebar-primary-foreground: 0 0% 98%;
+    --sidebar-accent: 0 0% 96.1%;
+    --sidebar-accent-foreground: 0 0% 9%;
+    --sidebar-border: 0 0% 89.8%;
+    --sidebar-ring: 0 0% 63.9%;
+
+    /* Monochrome Chart Ramp (Efferd dashboard-3) */
+    --chart-1: #a3a3a3;
+    --chart-2: #525252;
+    --chart-3: #404040;
+    --chart-4: #262626;
+    --chart-5: #171717;
+
+    /* Legacy & Customizable Theme Accent Tokens */
+    --bg-main: #fafafa;
+    --bg-card: #ffffff;
+    --border-subtle: #e5e5e5;
+    --text-primary: #0a0a0a;
+    --text-secondary: #737373;
+    --accent-gold: var(--primary-accent-color, #171717);
+    --accent-gold-hover: var(--primary-accent-hover, #262626);
+    --primary-accent-color: #171717;
+    --primary-accent-hover: #262626;
+    --primary-accent-contrast: #ffffff;
+    --primary-accent-light: rgba(23, 23, 23, 0.08);
+    --primary-accent-lighter: rgba(23, 23, 23, 0.04);
+    --primary-accent-border: rgba(23, 23, 23, 0.18);
+    --primary-accent-ring: rgba(163, 163, 163, 0.45);
+    --primary-accent-rgb: 23, 23, 23;
+
+    /* Modern SaaS Persian + Latin Typography */
+    --font-display: 'Vazirmatn', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-sans: 'Vazirmatn', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Vazirmatn', monospace;
   }
 
   .dark {
-    --bg-main: #121214;
-    --bg-card: #1c1c1e;
-    --border-subtle: rgba(255, 255, 255, 0.12);
-    --text-primary: #f5f5f7;
-    --text-secondary: #98989d;
-    --accent-gold: var(--primary-accent-color, #0a84ff);
-    --accent-gold-hover: var(--primary-accent-hover, #007aff);
+    /* Efferd radix-nova Pure Neutral Monochrome Dark Tokens */
+    --background: 0 0% 3.9%;
+    --foreground: 0 0% 98%;
+    --card: 0 0% 9%;
+    --card-foreground: 0 0% 98%;
+    --popover: 0 0% 9%;
+    --popover-foreground: 0 0% 98%;
+    --primary: 0 0% 89.8%;
+    --primary-foreground: 0 0% 9%;
+    --secondary: 0 0% 14.9%;
+    --secondary-foreground: 0 0% 98%;
+    --muted: 0 0% 14.9%;
+    --muted-foreground: 0 0% 63.9%;
+    --accent: 0 0% 18%;
+    --accent-foreground: 0 0% 98%;
+    --destructive: 0 72.2% 55%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 0 0% 16%;
+    --input: 0 0% 18%;
+    --ring: 0 0% 45.1%;
+
+    /* Inset Sidebar Outer Shell Tokens (Dark) */
+    --sidebar: 0 0% 9%;
+    --sidebar-foreground: 0 0% 98%;
+    --sidebar-primary: 0 0% 89.8%;
+    --sidebar-primary-foreground: 0 0% 9%;
+    --sidebar-accent: 0 0% 14.9%;
+    --sidebar-accent-foreground: 0 0% 98%;
+    --sidebar-border: 0 0% 16%;
+    --sidebar-ring: 0 0% 45.1%;
+
+    /* Monochrome Chart Ramp (Dark) */
+    --chart-1: #d4d4d4;
+    --chart-2: #a3a3a3;
+    --chart-3: #737373;
+    --chart-4: #525252;
+    --chart-5: #404040;
+
+    --bg-main: #0a0a0a;
+    --bg-card: #171717;
+    --border-subtle: #262626;
+    --text-primary: #fafafa;
+    --text-secondary: #a3a3a3;
+    --accent-gold: var(--primary-accent-color, #e5e5e5);
+    --accent-gold-hover: var(--primary-accent-hover, #ffffff);
+  }
+
+  * {
+    border-color: hsl(var(--border));
   }
 
   html {
-    font-family: var(--font-sf-text);
+    font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     font-optical-sizing: auto;
@@ -46,15 +128,11 @@
   }
 
   body {
-    @apply bg-[var(--bg-main)] text-[var(--text-primary)] antialiased transition-colors duration-200;
-    font-family: var(--font-sf-text);
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
-    letter-spacing: -0.011em;
-    line-height: 1.5;
+    @apply bg-sidebar text-foreground antialiased transition-colors duration-200;
+    font-family: var(--font-sans);
+    line-height: 1.55;
   }
 
-  /* Prioritize SF Pro Display for all Headers & Display Titles (20pt+ optical sizing) */
   h1,
   h2,
   h3,
@@ -62,15 +140,11 @@
   h5,
   h6,
   .font-display {
-    font-family: var(--font-sf-display) !important;
-    font-optical-sizing: auto;
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
-    letter-spacing: -0.022em;
-    line-height: 1.25;
+    font-family: var(--font-display) !important;
+    letter-spacing: -0.018em;
+    line-height: 1.3;
   }
 
-  /* Prioritize SF Pro Text for all Body Copy, UI Controls, Forms, Labels & Tables */
   p,
   span,
   label,
@@ -82,25 +156,27 @@
   td,
   th,
   a {
-    font-family: var(--font-sf-text);
-    letter-spacing: -0.011em;
+    font-family: var(--font-sans);
+  }
+
+  svg.lucide {
+    stroke-width: 1.75;
   }
 
   .dark body,
   body.dark {
-    background-color: var(--bg-main) !important;
+    background-color: #171717 !important;
     background-image: none !important;
-    color: var(--text-primary) !important;
+    color: #fafafa !important;
   }
 }
 
 /* =========================================================================
-   1. APPLE macOS TYPOGRAPHY DISCIPLINE (SF Pro Display vs. SF Pro Text)
-   Refines heavy 900/800 weights into crisp Apple SF Pro / Vazirmatn weights
+   1. SHADCN/UI TYPOGRAPHY & TABULAR NUMERALS
    ========================================================================= */
 .font-sans,
 .font-\[\'Vazirmatn\'\] {
-  font-family: var(--font-sf-text) !important;
+  font-family: var(--font-sans) !important;
 }
 
 .text-xl,
@@ -108,8 +184,8 @@
 .text-3xl,
 .text-4xl,
 .text-5xl {
-  font-family: var(--font-sf-display) !important;
-  letter-spacing: -0.022em;
+  font-family: var(--font-display) !important;
+  letter-spacing: -0.02em;
 }
 
 .font-black {
@@ -123,16 +199,22 @@
 .font-mono,
 code,
 pre,
-kbd {
-  font-family: var(--font-sf-mono) !important;
+kbd,
+td,
+.tabular-nums {
   font-variant-numeric: tabular-nums;
-  letter-spacing: -0.005em;
+}
+
+.font-mono,
+code,
+pre,
+kbd {
+  font-family: var(--font-mono) !important;
 }
 
 /* =========================================================================
-   2. APPLE macOS SYSTEM ACCENT COLOR MAPPING & PUSH BUTTONS
-   Maps all primary accent classes to macOS System Accent (Blue #007AFF by default)
-   with crisp white text and Apple specular button highlights
+   2. MINIMALIST SHADCN/UI ACCENT MAPPING & FLAT PRECISION BUTTONS
+   Clean solid surfaces with hairline borders and zero glossy gradients
    ========================================================================= */
 .bg-amber-500:not(.semantic-amber),
 .bg-amber-600:not(.semantic-amber),
@@ -149,12 +231,11 @@ kbd {
 .bg-\[\#ffc745\]:not(.semantic-amber),
 .bg-\[\#f7a41b\]:not(.semantic-amber) {
   background-color: var(--primary-accent-color) !important;
-  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0) 100%) !important;
+  background-image: none !important;
   color: var(--primary-accent-contrast, #ffffff) !important;
-  box-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.28) !important;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08) !important;
 }
 
-/* Ensure text and icons inside primary macOS accent buttons/badges use accessible contrast */
 .bg-amber-500:not(.semantic-amber).text-stone-950,
 .bg-amber-500:not(.semantic-amber).text-stone-900,
 .bg-amber-400:not(.semantic-amber).text-stone-950,
@@ -266,38 +347,38 @@ kbd {
   --tw-ring-color: var(--primary-accent-ring) !important;
 }
 
-.bg-amber-50,
-.bg-amber-100,
-.bg-amber-50\/40,
-.bg-amber-50\/50,
-.bg-amber-50\/70,
-.bg-amber-500\/5,
-.bg-amber-500\/10,
-.bg-amber-500\/15,
-.bg-amber-500\/20,
-.bg-gold-400\/5,
-.bg-gold-400\/10,
-.bg-gold-400\/50,
-.dark\:bg-amber-400\/10,
-.dark\:bg-amber-950\/10,
-.dark\:bg-amber-950\/20,
-.dark\:bg-amber-950\/30,
-.dark\:bg-amber-950\/40,
-.dark\:bg-amber-950\/60,
-.bg-orange-50,
-.bg-orange-100,
-.bg-orange-50\/40,
-.bg-orange-50\/50,
-.bg-orange-50\/70,
-.bg-orange-500\/5,
-.bg-orange-500\/10,
-.bg-orange-500\/20,
-.dark\:bg-orange-400\/10,
-.dark\:bg-orange-950\/10,
-.dark\:bg-orange-950\/20,
-.dark\:bg-orange-950\/30,
-.dark\:bg-orange-950\/40,
-.dark\:bg-orange-950\/60 {
+.bg-amber-50:not(.semantic-amber),
+.bg-amber-100:not(.semantic-amber),
+.bg-amber-50\/40:not(.semantic-amber),
+.bg-amber-50\/50:not(.semantic-amber),
+.bg-amber-50\/70:not(.semantic-amber),
+.bg-amber-500\/5:not(.semantic-amber),
+.bg-amber-500\/10:not(.semantic-amber),
+.bg-amber-500\/15:not(.semantic-amber),
+.bg-amber-500\/20:not(.semantic-amber),
+.bg-gold-400\/5:not(.semantic-amber),
+.bg-gold-400\/10:not(.semantic-amber),
+.bg-gold-400\/50:not(.semantic-amber),
+.dark\:bg-amber-400\/10:not(.semantic-amber),
+.dark\:bg-amber-950\/10:not(.semantic-amber),
+.dark\:bg-amber-950\/20:not(.semantic-amber),
+.dark\:bg-amber-950\/30:not(.semantic-amber),
+.dark\:bg-amber-950\/40:not(.semantic-amber),
+.dark\:bg-amber-950\/60:not(.semantic-amber),
+.bg-orange-50:not(.semantic-amber),
+.bg-orange-100:not(.semantic-amber),
+.bg-orange-50\/40:not(.semantic-amber),
+.bg-orange-50\/50:not(.semantic-amber),
+.bg-orange-50\/70:not(.semantic-amber),
+.bg-orange-500\/5:not(.semantic-amber),
+.bg-orange-500\/10:not(.semantic-amber),
+.bg-orange-500\/20:not(.semantic-amber),
+.dark\:bg-orange-400\/10:not(.semantic-amber),
+.dark\:bg-orange-950\/10:not(.semantic-amber),
+.dark\:bg-orange-950\/20:not(.semantic-amber),
+.dark\:bg-orange-950\/30:not(.semantic-amber),
+.dark\:bg-orange-950\/40:not(.semantic-amber),
+.dark\:bg-orange-950\/60:not(.semantic-amber) {
   background-color: var(--primary-accent-light) !important;
 }
 
@@ -334,88 +415,133 @@ kbd {
 }
 
 /* =========================================================================
-   3. APPLE macOS FORM CONTROLS (AppKit / SwiftUI TextFields, Selects, Checkboxes)
+   3. EFFERD RADIX-NOVA FORM CONTROLS (Flat Neutral Surfaces & Neutral Ring)
    ========================================================================= */
 input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]):not([type="file"]),
 select,
 textarea {
-  border-radius: 10px !important;
-  transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease !important;
+  border-radius: 0.5rem !important;
+  border-width: 1px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease !important;
+}
+
+input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]):not([type="file"])::placeholder,
+textarea::placeholder {
+  color: #a3a3a3;
+  font-weight: 400;
+}
+
+html.dark input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]):not([type="file"])::placeholder,
+html.dark textarea::placeholder {
+  color: #737373;
 }
 
 html:not(.dark) input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]):not([type="file"]),
 html:not(.dark) select,
 html:not(.dark) textarea {
   background-color: #ffffff;
-  border-color: rgba(60, 60, 67, 0.2) !important;
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.03);
-  color: #1d1d1f;
+  border-color: #e5e5e5 !important;
+  box-shadow: none;
+  color: #0a0a0a;
 }
 
-html.dark input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]):not([type="file"]):not(.login-input),
-html.dark select:not(.login-input),
-html.dark textarea:not(.login-input) {
-  background-color: #2c2c2e !important;
-  border-color: rgba(255, 255, 255, 0.14) !important;
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.2);
-  color: #f5f5f7 !important;
+html.dark input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]):not([type="file"]),
+html.dark select,
+html.dark textarea {
+  background-color: #171717 !important;
+  border-color: #2e2e2e !important;
+  box-shadow: none;
+  color: #fafafa !important;
 }
 
-/* Authentic macOS Focus Ring on all Inputs, Selects, and Textareas */
 input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]):focus,
 select:focus,
 textarea:focus {
-  border-color: var(--primary-accent-color) !important;
-  box-shadow: 0 0 0 3.5px var(--primary-accent-ring) !important;
+  border-color: hsl(var(--ring)) !important;
+  box-shadow: 0 0 0 3px hsl(var(--ring) / 0.25) !important;
   outline: none !important;
+}
+
+input[aria-invalid="true"],
+select[aria-invalid="true"],
+textarea[aria-invalid="true"] {
+  border-color: #dc2626 !important;
+}
+
+input[aria-invalid="true"]:focus,
+select[aria-invalid="true"]:focus,
+textarea[aria-invalid="true"]:focus {
+  border-color: #dc2626 !important;
+  box-shadow: 0 0 0 3px rgba(220, 38, 38, 0.2) !important;
 }
 
 input[type="checkbox"],
 input[type="radio"] {
-  accent-color: var(--primary-accent-color);
-  border-radius: 5px;
+  accent-color: #171717;
+  border-radius: 4px;
   cursor: pointer;
 }
 
-/* =========================================================================
-   4. APPLE macOS BUTTONS & SEGMENTED CONTROLS
-   ========================================================================= */
-button {
-  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease, transform 0.15s ease;
+html.dark input[type="checkbox"],
+html.dark input[type="radio"] {
+  accent-color: #e5e5e5;
 }
 
-/* Convert heavy dark stone buttons into sleek macOS dark/accent push buttons */
+/* =========================================================================
+   4. EFFERD RADIX-NOVA BUTTONS & UNIFIED MICRO-TAP
+   ========================================================================= */
+button {
+  transition: background-color 0.15s cubic-bezier(0.16, 1, 0.3, 1),
+              color 0.15s cubic-bezier(0.16, 1, 0.3, 1),
+              border-color 0.15s cubic-bezier(0.16, 1, 0.3, 1),
+              box-shadow 0.15s cubic-bezier(0.16, 1, 0.3, 1),
+              opacity 0.15s ease,
+              transform 0.12s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+button:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px hsl(var(--ring) / 0.35);
+}
+
+button:not(:disabled):active {
+  transform: scale(0.98);
+}
+
+/* Primary Solid Neutral Button */
 html:not(.dark) button.bg-stone-900,
 html:not(.dark) .bg-stone-900.text-white:is(button, a) {
-  background-color: var(--primary-accent-color) !important;
-  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.18) 0%, rgba(255, 255, 255, 0) 100%) !important;
-  color: #ffffff !important;
-  border-color: transparent !important;
-  box-shadow: 0 2px 6px var(--primary-accent-ring), inset 0 1px 0 rgba(255, 255, 255, 0.3) !important;
+  background-color: #171717 !important;
+  background-image: none !important;
+  color: #fafafa !important;
+  border: 1px solid #171717 !important;
+  border-radius: 0.5rem;
+  box-shadow: none !important;
 }
 
 html:not(.dark) button.bg-stone-900:hover,
 html:not(.dark) .bg-stone-900.text-white:is(button, a):hover {
-  background-color: var(--primary-accent-hover) !important;
+  background-color: #262626 !important;
 }
 
-/* Secondary macOS Push Buttons in Light Mode */
+/* Secondary Outline Button in Light Mode */
 html:not(.dark) button.bg-stone-100,
 html:not(.dark) button.bg-stone-50 {
-  background-color: #f2f2f7 !important;
-  border: 1px solid rgba(60, 60, 67, 0.14) !important;
-  color: #1d1d1f !important;
-  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.03), inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  background-color: #ffffff !important;
+  border: 1px solid #e5e5e5 !important;
+  border-radius: 0.5rem;
+  color: #171717 !important;
+  box-shadow: none;
 }
 
 html:not(.dark) button.bg-stone-100:hover,
 html:not(.dark) button.bg-stone-50:hover {
-  background-color: #e5e5ea !important;
+  background-color: #f5f5f5 !important;
+  border-color: #d4d4d4 !important;
 }
 
 /* =========================================================================
-   5. APPLE macOS NEUTRAL SURFACES, CARDS, WINDOWS & TABLES (LIGHT MODE)
-   Replaces legacy warm beige/stone tints with Apple Neutral System Grays
+   5. FLAT MONOCHROME SURFACES, CARDS, MODALS & DATA TABLES (LIGHT MODE)
    ========================================================================= */
 html:not(.dark) .bg-\[\#faf8f4\],
 html:not(.dark) .bg-\[\#faf8f4\]\/30,
@@ -431,7 +557,7 @@ html:not(.dark) .bg-stone-50\/60,
 html:not(.dark) .bg-stone-50\/70,
 html:not(.dark) .bg-stone-50\/80,
 html:not(.dark) .bg-stone-50\/90 {
-  background-color: #f5f5f7 !important;
+  background-color: #fafafa !important;
 }
 
 html:not(.dark) .bg-\[\#efe8db\],
@@ -442,7 +568,7 @@ html:not(.dark) .bg-stone-100\/60,
 html:not(.dark) .bg-stone-100\/70,
 html:not(.dark) .bg-stone-100\/80,
 html:not(.dark) .bg-stone-100\/90 {
-  background-color: #efeff4 !important;
+  background-color: #f5f5f5 !important;
 }
 
 html:not(.dark) .border-\[\#ece5d8\],
@@ -454,65 +580,73 @@ html:not(.dark) .border-stone-200\/60,
 html:not(.dark) .border-stone-200\/70,
 html:not(.dark) .border-stone-200\/80,
 html:not(.dark) .border-stone-100 {
-  border-color: rgba(60, 60, 67, 0.13) !important;
+  border-color: #e5e5e5 !important;
 }
 
-/* macOS Modal & Sheet Windows Elevation */
+/* Crisp Dialog & Modal Elevation */
 [role="dialog"] > div:not(.absolute),
 [data-modal="true"] > div:not(.absolute),
 .fixed.inset-0 > div:not(.absolute):not([id]) {
-  border-radius: 20px !important;
-  box-shadow: 0 28px 80px -12px rgba(0, 0, 0, 0.36), 0 0 0 0.5px rgba(60, 60, 67, 0.18) !important;
+  border-radius: 0.75rem !important;
+  box-shadow: 0 18px 40px -12px rgba(0, 0, 0, 0.14), 0 0 0 1px #e5e5e5 !important;
 }
 
-/* macOS Tables (Finder / Numbers List View Style) */
+html.dark [role="dialog"] > div:not(.absolute),
+html.dark [data-modal="true"] > div:not(.absolute),
+html.dark .fixed.inset-0 > div:not(.absolute):not([id]) {
+  box-shadow: 0 24px 56px -16px rgba(0, 0, 0, 0.7), 0 0 0 1px #262626 !important;
+}
+
+/* Crisp Monochrome Data Tables */
 table thead th {
-  font-weight: 600 !important;
-  letter-spacing: -0.01em;
+  font-weight: 500 !important;
+  letter-spacing: -0.005em;
 }
 
 html:not(.dark) table thead,
 html:not(.dark) table thead tr,
 html:not(.dark) table thead th {
-  background-color: #f2f2f7 !important;
-  color: #6e6e73 !important;
-  border-color: rgba(60, 60, 67, 0.12) !important;
+  background-color: #fafafa !important;
+  color: #737373 !important;
+  border-color: #e5e5e5 !important;
 }
 
 html:not(.dark) table tbody tr:hover {
-  background-color: var(--primary-accent-lighter) !important;
+  background-color: rgba(245, 245, 245, 0.7) !important;
 }
 
 /* =========================================================================
-   6. macOS VIBRANCY & CARDS UTILITIES
+   6. EFFERD FLAT MONOCHROME COMPONENT UTILITIES
    ========================================================================= */
 .glass-panel {
-  @apply bg-white/95 dark:bg-[#1c1c1e]/95 backdrop-blur-md border border-stone-200/70 dark:border-white/10 shadow-[0_8px_30px_rgba(0,0,0,0.06)];
+  @apply bg-card border border-border;
 }
 
 .glass-header {
-  @apply bg-white/90 dark:bg-[#1c1c1e]/90 backdrop-blur-md border-b border-stone-200/70 dark:border-white/10;
+  @apply bg-background border-b border-border;
 }
 
 .card-dashboard {
-  @apply bg-white dark:bg-[#1c1c1e] border border-stone-200/70 dark:border-white/10 rounded-[20px] p-6 shadow-[0_2px_12px_rgba(0,0,0,0.04)] hover:shadow-[0_10px_28px_rgba(0,0,0,0.08)] transition-shadow duration-200;
+  @apply bg-card border border-border rounded-xl p-4 md:p-5 transition-colors duration-150;
 }
 
-/* Animations */
-@keyframes pulseGlow {
-  0%, 100% { opacity: 0.6; transform: scale(1); }
-  50% { opacity: 1; transform: scale(1.05); }
+.shadcn-btn-primary {
+  @apply inline-flex items-center justify-center gap-2 rounded-lg text-xs font-medium px-3.5 py-2 bg-primary text-primary-foreground hover:opacity-90 transition-all cursor-pointer whitespace-nowrap;
 }
 
-.animate-pulse-glow {
-  animation: pulseGlow 3s ease-in-out infinite;
+.shadcn-btn-outline {
+  @apply inline-flex items-center justify-center gap-2 rounded-lg text-xs font-medium px-3 py-2 bg-background text-foreground border border-border hover:bg-muted transition-all cursor-pointer whitespace-nowrap;
+}
+
+.shadcn-btn-ghost {
+  @apply inline-flex items-center justify-center gap-2 rounded-lg text-xs font-medium px-2.5 py-2 text-muted-foreground hover:text-foreground hover:bg-muted transition-all cursor-pointer whitespace-nowrap;
 }
 
 /* =========================================================================
-   7. DARK MODE macOS SEQUOIA APPEARANCE OVERRIDES (#121214 / #1C1C1E / #2C2C2E)
+   7. DARK MODE EFFERD FLAT NEUTRAL ADAPTIVE OVERRIDES (#0A0A0A + #171717)
    ========================================================================= */
 .dark .theme-adaptive-module {
-  color: #f5f5f7;
+  color: #fafafa;
 }
 
 .dark .theme-adaptive-module .bg-white,
@@ -525,7 +659,10 @@ html:not(.dark) table tbody tr:hover {
 .dark .theme-adaptive-module .bg-\[\#faf8f4\]\/70,
 .dark .theme-adaptive-module .bg-\[\#faf8f4\]\/80,
 .dark .bg-slate-900 {
-  background-color: #1c1c1e !important;
+  background-color: #171717 !important;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: none;
 }
 
 .dark .theme-adaptive-module .bg-stone-50,
@@ -538,7 +675,7 @@ html:not(.dark) table tbody tr:hover {
 .dark .theme-adaptive-module .bg-slate-50\/50,
 .dark .theme-adaptive-module .bg-slate-50\/80,
 .dark .bg-slate-950 {
-  background-color: #121214 !important;
+  background-color: #09090b !important;
 }
 
 .dark .theme-adaptive-module .bg-stone-100,
@@ -553,45 +690,45 @@ html:not(.dark) table tbody tr:hover {
 .dark .theme-adaptive-module .bg-slate-100\/50,
 .dark .theme-adaptive-module .bg-slate-100\/80,
 .dark .bg-slate-800 {
-  background-color: #2c2c2e !important;
+  background-color: #18181b !important;
 }
 
 .dark .theme-adaptive-module .bg-stone-200,
 .dark .theme-adaptive-module .bg-slate-200 {
-  background-color: #3a3a3c !important;
+  background-color: #27272a !important;
 }
 
 .dark .theme-adaptive-module .bg-stone-100\/80,
 .dark .theme-adaptive-module .bg-stone-100\/50 {
-  background-color: rgba(44, 44, 46, 0.85) !important;
+  background-color: rgba(24, 24, 27, 0.85) !important;
 }
 
 .dark .theme-adaptive-module .bg-stone-900.text-white,
 .dark .theme-adaptive-module button.bg-stone-900 {
-  background-color: var(--primary-accent-color, #0a84ff) !important;
-  color: var(--primary-accent-contrast, #ffffff) !important;
-  box-shadow: 0 4px 14px -2px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.25) !important;
+  background-color: var(--primary-accent-color, #fafafa) !important;
+  color: var(--primary-accent-contrast, #09090b) !important;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3) !important;
 }
 
 .dark .theme-adaptive-module .text-stone-500.hover\:text-stone-900,
 .dark .theme-adaptive-module .text-stone-600.hover\:text-stone-900,
 .dark .theme-adaptive-module .text-stone-500.hover\:text-stone-800 {
-  color: #98989d !important;
+  color: #a1a1aa !important;
 }
 
 .dark .theme-adaptive-module .text-stone-500.hover\:text-stone-900:hover,
 .dark .theme-adaptive-module .text-stone-600.hover\:text-stone-900:hover,
 .dark .theme-adaptive-module .text-stone-500.hover\:text-stone-800:hover {
-  color: #ffffff !important;
+  color: #fafafa !important;
 }
 
 .dark .theme-adaptive-module .w-16.h-16.bg-stone-900,
 .dark .theme-adaptive-module .w-14.h-14.bg-stone-900,
 .dark .theme-adaptive-module .w-12.h-12.bg-stone-900,
 .dark .theme-adaptive-module .w-10.h-10.bg-stone-900 {
-  background-color: #2c2c2e !important;
-  border: 1px solid rgba(255, 255, 255, 0.12) !important;
-  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.5) !important;
+  background-color: #18181b !important;
+  border: 1px solid #27272a !important;
+  box-shadow: none !important;
 }
 
 .dark .theme-adaptive-module .text-stone-900,
@@ -599,37 +736,37 @@ html:not(.dark) table tbody tr:hover {
 .dark .theme-adaptive-module .text-slate-900,
 .dark .theme-adaptive-module .text-black,
 .dark .theme-adaptive-module .dark\:text-stone-900 {
-  color: #f5f5f7 !important;
+  color: #fafafa !important;
 }
 
 .dark .theme-adaptive-module .text-stone-800,
 .dark .theme-adaptive-module .text-slate-800 {
-  color: #f2f2f7 !important;
+  color: #f4f4f5 !important;
 }
 
 .dark .theme-adaptive-module .text-stone-700,
 .dark .theme-adaptive-module .text-slate-700 {
-  color: #e5e5ea !important;
+  color: #e4e4e7 !important;
 }
 
 .dark .theme-adaptive-module .text-stone-600,
 .dark .theme-adaptive-module .text-slate-600 {
-  color: #d1d1d6 !important;
+  color: #d4d4d8 !important;
 }
 
 .dark .theme-adaptive-module .text-stone-500,
 .dark .theme-adaptive-module .text-slate-500 {
-  color: #98989d !important;
+  color: #a1a1aa !important;
 }
 
 .dark .theme-adaptive-module .text-stone-400,
 .dark .theme-adaptive-module .text-slate-400 {
-  color: #8e8e93 !important;
+  color: #71717a !important;
 }
 
 .dark .theme-adaptive-module .text-stone-300,
 .dark .theme-adaptive-module .text-slate-300 {
-  color: #636366 !important;
+  color: #52525b !important;
 }
 
 .dark .theme-adaptive-module .border-stone-200,
@@ -648,14 +785,14 @@ html:not(.dark) table tbody tr:hover {
 .dark .theme-adaptive-module .border-\[\#d6cebf\],
 .dark .theme-adaptive-module .border-\[\#cbd5e1\],
 .dark .border-slate-800 {
-  border-color: rgba(255, 255, 255, 0.11) !important;
+  border-color: rgba(255, 255, 255, 0.08) !important;
 }
 
 .dark .theme-adaptive-module .border-stone-300,
 .dark .theme-adaptive-module .border-stone-400,
 .dark .theme-adaptive-module .border-slate-300,
 .dark .border-slate-700 {
-  border-color: rgba(255, 255, 255, 0.16) !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
 }
 
 .dark .theme-adaptive-module .divide-stone-100 > :not([hidden]) ~ :not([hidden]),
@@ -666,62 +803,62 @@ html:not(.dark) table tbody tr:hover {
 .dark .theme-adaptive-module .divide-slate-300 > :not([hidden]) ~ :not([hidden]),
 .dark .theme-adaptive-module .divide-\[\#ece5d8\] > :not([hidden]) ~ :not([hidden]),
 .dark .theme-adaptive-module .divide-\[\#e5ded0\] > :not([hidden]) ~ :not([hidden]) {
-  border-color: rgba(255, 255, 255, 0.1) !important;
+  border-color: rgba(255, 255, 255, 0.08) !important;
 }
 
 .dark .theme-adaptive-module select option {
-  background-color: #1c1c1e !important;
-  color: #ffffff !important;
+  background-color: #18181b !important;
+  color: #fafafa !important;
 }
 
 .dark .theme-adaptive-module input::placeholder,
 .dark .theme-adaptive-module textarea::placeholder {
-  color: #8e8e93 !important;
+  color: #71717a !important;
 }
 
 .dark .theme-adaptive-module table {
-  color: #e5e5ea;
+  color: #e4e4e7;
 }
 
 .dark .theme-adaptive-module thead,
 .dark .theme-adaptive-module thead tr {
-  background-color: #2c2c2e !important;
-  border-color: rgba(255, 255, 255, 0.12) !important;
+  background-color: #18181b !important;
+  border-color: #27272a !important;
 }
 
 .dark .theme-adaptive-module thead th {
-  color: #98989d !important;
-  background-color: #2c2c2e !important;
-  border-color: rgba(255, 255, 255, 0.12) !important;
+  color: #a1a1aa !important;
+  background-color: #18181b !important;
+  border-color: #27272a !important;
 }
 
 .dark .theme-adaptive-module tbody tr {
-  border-color: rgba(255, 255, 255, 0.08) !important;
+  border-color: #27272a !important;
 }
 
 .dark .theme-adaptive-module tbody tr:hover {
-  background-color: rgba(255, 255, 255, 0.05) !important;
+  background-color: rgba(39, 39, 42, 0.45) !important;
 }
 
 .dark .theme-adaptive-module td {
-  border-color: rgba(255, 255, 255, 0.08) !important;
+  border-color: #27272a !important;
 }
 
 /* Badges & Status Chips in Dark Mode */
 .dark .theme-adaptive-module .bg-emerald-50,
 .dark .theme-adaptive-module .bg-emerald-100 {
-  background-color: rgba(48, 209, 88, 0.16) !important;
-  color: #30d158 !important;
-  border-color: rgba(48, 209, 88, 0.35) !important;
+  background-color: rgba(16, 185, 129, 0.14) !important;
+  color: #34d399 !important;
+  border-color: rgba(16, 185, 129, 0.3) !important;
 }
 
 .dark .theme-adaptive-module .bg-rose-50,
 .dark .theme-adaptive-module .bg-rose-100,
 .dark .theme-adaptive-module .bg-red-50,
 .dark .theme-adaptive-module .bg-red-100 {
-  background-color: rgba(255, 69, 58, 0.16) !important;
-  color: #ff453a !important;
-  border-color: rgba(255, 69, 58, 0.35) !important;
+  background-color: rgba(244, 63, 94, 0.14) !important;
+  color: #fb7185 !important;
+  border-color: rgba(244, 63, 94, 0.3) !important;
 }
 
 .dark .theme-adaptive-module .bg-amber-50,
@@ -737,29 +874,29 @@ html:not(.dark) table tbody tr:hover {
 .dark .theme-adaptive-module .bg-blue-100,
 .dark .theme-adaptive-module .bg-indigo-50,
 .dark .theme-adaptive-module .bg-indigo-100 {
-  background-color: rgba(10, 132, 255, 0.16) !important;
-  color: #0a84ff !important;
-  border-color: rgba(10, 132, 255, 0.35) !important;
+  background-color: rgba(59, 130, 246, 0.14) !important;
+  color: #60a5fa !important;
+  border-color: rgba(59, 130, 246, 0.3) !important;
 }
 
 .dark .theme-adaptive-module .bg-purple-50,
 .dark .theme-adaptive-module .bg-purple-100 {
-  background-color: rgba(191, 90, 242, 0.16) !important;
-  color: #bf5af2 !important;
-  border-color: rgba(191, 90, 242, 0.35) !important;
+  background-color: rgba(168, 85, 247, 0.14) !important;
+  color: #c084fc !important;
+  border-color: rgba(168, 85, 247, 0.3) !important;
 }
 
 .dark .theme-adaptive-module .bg-teal-50,
 .dark .theme-adaptive-module .bg-teal-100 {
-  background-color: rgba(100, 210, 255, 0.16) !important;
-  color: #64d2ff !important;
-  border-color: rgba(100, 210, 255, 0.35) !important;
+  background-color: rgba(20, 184, 166, 0.14) !important;
+  color: #2dd4bf !important;
+  border-color: rgba(20, 184, 166, 0.3) !important;
 }
 
 .dark .theme-adaptive-module .text-emerald-700,
 .dark .theme-adaptive-module .text-emerald-800,
 .dark .theme-adaptive-module .text-emerald-600 {
-  color: #30d158 !important;
+  color: #34d399 !important;
 }
 
 .dark .theme-adaptive-module .text-rose-700,
@@ -767,19 +904,19 @@ html:not(.dark) table tbody tr:hover {
 .dark .theme-adaptive-module .text-rose-600,
 .dark .theme-adaptive-module .text-red-700,
 .dark .theme-adaptive-module .text-red-600 {
-  color: #ff453a !important;
+  color: #fb7185 !important;
 }
 
 .dark .theme-adaptive-module .text-blue-700,
 .dark .theme-adaptive-module .text-blue-800,
 .dark .theme-adaptive-module .text-blue-600 {
-  color: #0a84ff !important;
+  color: #60a5fa !important;
 }
 
 .dark .theme-adaptive-module .text-purple-700,
 .dark .theme-adaptive-module .text-purple-800,
 .dark .theme-adaptive-module .text-purple-600 {
-  color: #bf5af2 !important;
+  color: #c084fc !important;
 }
 
 .dark .theme-adaptive-module .hover\:bg-stone-50:hover,
@@ -788,46 +925,49 @@ html:not(.dark) table tbody tr:hover {
 .dark .theme-adaptive-module .hover\:bg-gray-100:hover,
 .dark .theme-adaptive-module .hover\:bg-slate-50:hover,
 .dark .theme-adaptive-module .hover\:bg-slate-100:hover {
-  background-color: #2c2c2e !important;
+  background-color: #18181b !important;
 }
 
 .dark .theme-adaptive-module .hover\:bg-stone-200:hover,
 .dark .theme-adaptive-module .hover\:bg-slate-200:hover {
-  background-color: #3a3a3c !important;
+  background-color: #27272a !important;
 }
 
 .dark .theme-adaptive-module .hover\:text-stone-900:hover,
 .dark .theme-adaptive-module .hover\:text-stone-800:hover,
 .dark .theme-adaptive-module .hover\:text-black:hover {
-  color: #ffffff !important;
+  color: #fafafa !important;
 }
 
 .dark .theme-adaptive-module .bg-stone-900\/60,
 .dark .theme-adaptive-module .bg-stone-900\/80,
 .dark .theme-adaptive-module .bg-black\/50 {
-  background-color: rgba(0, 0, 0, 0.68) !important;
+  background-color: rgba(0, 0, 0, 0.72) !important;
 }
 
 .dark .theme-adaptive-module .fixed .bg-white {
-  background-color: #1c1c1e !important;
-  border: 1px solid rgba(255, 255, 255, 0.14) !important;
-  color: #f5f5f7 !important;
+  background-color: #171717 !important;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: 1px solid #262626 !important;
+  box-shadow: none;
+  color: #fafafa !important;
 }
 
 .dark .theme-adaptive-module button.bg-stone-100,
 .dark .theme-adaptive-module .bg-stone-100.text-stone-700 {
-  background-color: #2c2c2e !important;
-  color: #f5f5f7 !important;
-  border-color: rgba(255, 255, 255, 0.14) !important;
+  background-color: #171717 !important;
+  color: #fafafa !important;
+  border-color: #262626 !important;
 }
 
 .dark .theme-adaptive-module button.bg-stone-100:hover,
 .dark .theme-adaptive-module .bg-stone-100.text-stone-700:hover {
-  background-color: #3a3a3c !important;
+  background-color: #262626 !important;
   color: #ffffff !important;
 }
 
-/* Custom Scrollbar for Notification Lists & Drawers */
+/* Custom Scrollbar for Lists & Drawers */
 .custom-scrollbar::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -836,45 +976,61 @@ html:not(.dark) table tbody tr:hover {
   background: transparent;
 }
 .custom-scrollbar::-webkit-scrollbar-thumb {
-  background: rgba(60, 60, 67, 0.25);
+  background: rgba(113, 113, 122, 0.25);
   border-radius: 9999px;
 }
 .custom-scrollbar::-webkit-scrollbar-thumb:hover {
-  background: rgba(60, 60, 67, 0.45);
+  background: rgba(113, 113, 122, 0.45);
 }
 .dark .custom-scrollbar::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.22);
+  background: rgba(161, 161, 170, 0.22);
 }
 .dark .custom-scrollbar::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.38);
+  background: rgba(161, 161, 170, 0.4);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@media (max-width: 640px) {
+  [role="dialog"] > div:not(.absolute),
+  [data-modal="true"] > div:not(.absolute) {
+    max-width: calc(100vw - 1rem);
+  }
 }
 
 /* =========================================================================
-   8. macOS SYSTEM SETTINGS TOGGLES: TRANSLUCENT BACKGROUNDS & COMPACT MODE
+   8. SYSTEM SETTINGS TOGGLES: TRANSLUCENT BACKGROUNDS, COMPACT & ACCESSIBILITY
    ========================================================================= */
-
-/* Translucent Backgrounds ON (Lightweight macOS Vibrancy without heavy per-card GPU blur) */
 html.macos-translucent:not(.dark) .card-dashboard {
-  background-color: rgba(255, 255, 255, 0.94) !important;
+  background-color: rgba(255, 255, 255, 0.82) !important;
+  backdrop-filter: blur(20px) saturate(140%) !important;
+  -webkit-backdrop-filter: blur(20px) saturate(140%) !important;
 }
 
 html.macos-translucent:not(.dark) .glass-panel {
-  background-color: rgba(255, 255, 255, 0.88) !important;
-  backdrop-filter: blur(12px) saturate(140%) !important;
-  -webkit-backdrop-filter: blur(12px) saturate(140%) !important;
+  background-color: rgba(255, 255, 255, 0.8) !important;
+  backdrop-filter: blur(20px) saturate(140%) !important;
+  -webkit-backdrop-filter: blur(20px) saturate(140%) !important;
 }
 
 html.macos-translucent.dark .card-dashboard {
-  background-color: rgba(28, 28, 30, 0.94) !important;
+  background-color: rgba(24, 24, 27, 0.65) !important;
+  backdrop-filter: blur(20px) saturate(140%) !important;
+  -webkit-backdrop-filter: blur(20px) saturate(140%) !important;
 }
 
 html.macos-translucent.dark .glass-panel {
-  background-color: rgba(28, 28, 30, 0.88) !important;
-  backdrop-filter: blur(12px) saturate(140%) !important;
-  -webkit-backdrop-filter: blur(12px) saturate(140%) !important;
+  background-color: rgba(24, 24, 27, 0.68) !important;
+  backdrop-filter: blur(20px) saturate(140%) !important;
+  -webkit-backdrop-filter: blur(20px) saturate(140%) !important;
 }
 
-/* Translucent Backgrounds OFF (macOS Reduce Transparency / Opaque Mode) */
 html.macos-opaque header,
 html.macos-opaque aside,
 html.macos-opaque .glass-panel,
@@ -893,17 +1049,17 @@ html.macos-opaque:not(.dark) .glass-panel {
 }
 
 html.macos-opaque:not(.dark) aside {
-  background-color: #f2f2f7 !important;
+  background-color: #fafafa !important;
 }
 
 html.macos-opaque.dark header,
 html.macos-opaque.dark aside,
 html.macos-opaque.dark .card-dashboard,
 html.macos-opaque.dark .glass-panel {
-  background-color: #1c1c1e !important;
+  background-color: #111113 !important;
 }
 
-/* Compact Mode ON (macOS High-Density Engineering Layout) */
+/* Compact Mode ON (High-Density Engineering Layout) */
 html.macos-compact main > div {
   padding: 0.75rem 1rem !important;
 }
@@ -911,8 +1067,8 @@ html.macos-compact main > div {
 html.macos-compact .card-dashboard,
 html.macos-compact .theme-adaptive-module .p-6,
 html.macos-compact .theme-adaptive-module .p-8 {
-  padding: 0.95rem 1.1rem !important;
-  border-radius: 14px !important;
+  padding: 0.9rem 1.05rem !important;
+  border-radius: 0.75rem !important;
 }
 
 html.macos-compact .theme-adaptive-module .space-y-6 > :not([hidden]) ~ :not([hidden]),
@@ -944,12 +1100,11 @@ html.macos-compact header {
   height: 3.1rem !important;
 }
 
-/* Ensure loading spinners always rotate smoothly on GPU even if Reduce Motion is active */
 .animate-spin {
   will-change: transform;
 }
 
-/* Reduce Motion ON (macOS Accessibility Reduce Motion — preserves functional loading spinners) */
+/* Reduce Motion ON */
 html.macos-reduce-motion *:not(.animate-spin),
 html.macos-reduce-motion *::before,
 html.macos-reduce-motion *::after {
@@ -1016,6 +1171,7 @@ html.font-scale-lg {
     min-height: 0 !important;
     max-height: none !important;
     overflow: visible !important;
+    box-sizing: border-box !important;
     background: #ffffff !important;
     color: #0f172a !important;
   }
@@ -1060,5 +1216,3 @@ html.font-scale-lg {
     background-color: transparent !important;
   }
 }
-
-

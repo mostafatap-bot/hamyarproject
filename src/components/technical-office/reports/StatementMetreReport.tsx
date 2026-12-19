@@ -1,5 +1,10 @@
 import React from "react";
 import { Statement, ProjectMinute, MetreRow } from "../../../../types";
+import {
+  isBreakdownStyleContract,
+  isDocumentArchived,
+  isMinuteAllowedInStatementStatus,
+} from "../../../../services/financialCalculationEngine";
 
 interface Props {
   statement: Statement;
@@ -20,11 +25,16 @@ export const StatementMetreReport: React.FC<Props> = ({
   getCumulativeMinuteIdsForStatement,
   renderStatementReportHeader,
 }) => {
+  const isCBS = isBreakdownStyleContract(currentProject);
   const minIds = getCumulativeMinuteIdsForStatement(statement);
   const rows = minIds.flatMap((minId) => {
     const min = minutes.find((m) => m.id === minId);
+    if (!min || !isMinuteAllowedInStatementStatus(min, isCBS)) return [];
     const associatedMetres = metres.filter(
-      (m) => m.minuteId === minId && m.projectId === selectedProjectId,
+      (m) =>
+        m.minuteId === minId &&
+        m.projectId === selectedProjectId &&
+        !isDocumentArchived(m),
     );
     return associatedMetres.map((m) => ({
       ...m,

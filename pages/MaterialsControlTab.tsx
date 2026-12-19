@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { appToast } from '../components/ui';
 import { WorkflowHistoryParticipants, SignaturePreviewCard } from '../src/components/common/WorkflowIdentityBadges';
 import * as XLSX from 'xlsx';
 import {
@@ -54,12 +55,13 @@ import {
   MaterialCatalogSetting,
   WorkPermit,
   EstimateItem,
+  ProjectMinute,
   ApprovalDetail,
   WorkflowStatus,
   WorkflowAction,
 } from '../types';
 import { ModuleId, OrganizationType, SystemUser } from '../systemAdminTypes';
-import { WorkflowService } from '../services/workflowService';
+import { WorkflowService, WorkflowRecipientResolution } from '../services/workflowService';
 import { SystemAdminService } from '../services/systemAdminService';
 import { HRService } from '../services/hrService';
 import { DatabaseBackupService } from '../services/databaseBackupService';
@@ -71,6 +73,17 @@ import MaterialsOfficialPrintModal, {
   MaterialsPrintModalInitialState,
 } from '../src/components/technical-office/MaterialsOfficialPrintModal';
 import { MaterialsWorkspaceInput } from '../services/materialsReportTemplate';
+import {
+  computeMaterialsInventory,
+  extractBoqSuggestionsForCatalog,
+  FifoMaterialLot,
+  makeMaterialSkuKey,
+  normalizeMaterialText,
+  resolveInventorySkuForItem,
+  roundQty,
+  validateMivBeforeSave,
+  validateMrvBeforeSave,
+} from '../services/materialsInventoryEngine';
 import {
   WorkflowCustodyBadge,
   WorkflowActionToolbar,
@@ -170,19 +183,27 @@ export interface EnhancedMaterialBalanceRow {
   totalOut: number;
   pendingMivOut: number;
   totalReturned: number;
+  pendingMrvIn: number;
   stocktakingNet: number;
   remaining: number; // Approved Free Usable Stock
   wastageQty: number;
   weightedAvgPrice: number;
   inventoryValue: number;
+  onSiteRemainingQty: number;
   onSiteValue: number;
+  onSitePayableCap: number;
   totalInValue: number;
   minStockLevel: number;
   wastageLimitPercent: number;
   estimatedBoqQty: number;
+  boqVarianceQty?: number;
+  boqSource?: 'LINKED_BOQ' | 'CATALOG' | 'AUTO_ESTIMATE' | 'NONE';
+  linkedBoqCodes?: string[];
+  netConsumedCost?: number;
   onSiteEligible: boolean;
   healthStatus: 'OK' | 'LOW_STOCK' | 'OUT_OF_STOCK' | 'QUARANTINE_ONLY';
   kardex: KardexTransaction[];
+  onSiteLots: FifoMaterialLot[];
 }
 
 export interface MaterialsControlTabProps {
@@ -195,6 +216,7 @@ export interface MaterialsControlTabProps {
   mivList?: MivRecord[];
   setMivList?: React.Dispatch<React.SetStateAction<MivRecord[]>>;
   estimates?: EstimateItem[];
+  minutes?: ProjectMinute[];
   workPermits?: WorkPermit[];
   cbsNodes?: any[];
   currentUser?: SystemUser | null;
@@ -226,16 +248,30 @@ const toEngDigits = (str: string) =>
     .replace(/[۰-۹]/g, (d) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d).toString())
     .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString());
 
-const isDocApprovedForInventory = (item: any): boolean => {
+const matchesWorkflowFilter = (item: any, filterVal: string): boolean => {
+  if (!filterVal || filterVal === 'ALL') return true;
   const st = WorkflowService.getStatus(item);
-  return (
-    st === WorkflowStatus.APPROVED_INTERNAL ||
-    st === WorkflowStatus.APPROVED_BY_CONSULTANT ||
-    st === WorkflowStatus.APPROVED_BY_EMPLOYER ||
-    (st as any) === 'APPROVED' ||
-    !!item?.isFinalFrozen
-  );
+  const isFrozen = Boolean(item?.isFinalFrozen);
+  if (filterVal === WorkflowStatus.APPROVED_BY_EMPLOYER) {
+    return isFrozen || st === WorkflowStatus.APPROVED_BY_EMPLOYER;
+  }
+  if (filterVal === WorkflowStatus.APPROVED_INTERNAL) {
+    return st === WorkflowStatus.APPROVED_INTERNAL && !isFrozen;
+  }
+  return st === filterVal;
 };
+
+const MATERIAL_APPROVAL_ROLE_KEYS = [
+  'contractorExpert',
+  'contractorUnitHead',
+  'contractorSiteManager',
+  'consultantExpert',
+  'consultantUnitHead',
+  'consultantSiteManager',
+  'employerExpert',
+  'employerUnitHead',
+  'employerSiteManager',
+] as const;
 
 const isDocRejected = (item: any): boolean => {
   return WorkflowService.getStatus(item) === WorkflowStatus.REJECTED;
@@ -338,6 +374,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
   mivList: propMivList,
   setMivList: propSetMivList,
   estimates: propEstimates,
+  minutes: propMinutes,
   workPermits: propWorkPermits,
   cbsNodes: propCbsNodes,
   currentUser: propCurrentUser,
@@ -369,11 +406,25 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         )
       : MOCK_PROJECTS;
   });
-  const projects = propProjects && propProjects.length > 0 ? propProjects : internalProjects;
+  const projects = useMemo(() => {
+    if (propProjects && propProjects.length > 0) return propProjects;
+    if (!currentUser || currentUser.role === 'SYSTEM_ADMIN') return internalProjects;
+    const accessible = internalProjects.filter((p) =>
+      SystemAdminService.canUserAccessProject(p.id, currentUser),
+    );
+    return accessible.length > 0 ? accessible : [];
+  }, [propProjects, internalProjects, currentUser]);
 
   const [internalProjectId, setInternalProjectId] = useState<string>(() => {
-    return localStorage.getItem('hamyar_selected_project_id') || projects[0]?.id || '1';
+    return localStorage.getItem('hamyar_selected_project_id') || '1';
   });
+
+  useEffect(() => {
+    if (propProjectId) return;
+    if (projects.length > 0 && !projects.some((p) => p.id === internalProjectId)) {
+      setInternalProjectId(projects[0].id);
+    }
+  }, [propProjectId, projects, internalProjectId]);
 
   useEffect(() => {
     const handleProjectChanged = (e?: Event) => {
@@ -425,15 +476,52 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
     loadSafeJson<MaterialCatalogSetting[]>('hamyar_material_catalog', []),
   );
 
-  // Sync extra docs when external workflow saves happen
+  // Sync extra docs & standalone primary stores when external workflow/QC saves happen
   useEffect(() => {
     const syncExtra = () => {
       setMrvList(loadSafeJson<MrvRecord[]>('hamyar_mrvs', []));
       setStocktakingList(loadSafeJson<StocktakingRecord[]>('hamyar_stocktaking', []));
       setCatalogSettings(loadSafeJson<MaterialCatalogSetting[]>('hamyar_material_catalog', []));
     };
+    const syncPrimary = () => {
+      if (propMrsList === undefined) {
+        setInternalMrsList(
+          loadSafeJson<MrsRecord[]>('hamyar_mrs', materialsSeedDone ? [] : MOCK_MRS).filter(
+            (i) => i.id !== 'mrs1' && i.id !== 'mrs2',
+          ),
+        );
+      }
+      if (propMivList === undefined) {
+        setInternalMivList(
+          loadSafeJson<MivRecord[]>('hamyar_mivs', materialsSeedDone ? [] : MOCK_MIVS).filter(
+            (i) => i.id !== 'miv1' && i.id !== 'miv2',
+          ),
+        );
+      }
+    };
     window.addEventListener('hamyar-materials-extra-updated', syncExtra);
-    return () => window.removeEventListener('hamyar-materials-extra-updated', syncExtra);
+    window.addEventListener('mrs-updated', syncPrimary);
+    window.addEventListener('miv-updated', syncPrimary);
+    window.addEventListener('materials-updated', syncPrimary);
+    return () => {
+      window.removeEventListener('hamyar-materials-extra-updated', syncExtra);
+      window.removeEventListener('mrs-updated', syncPrimary);
+      window.removeEventListener('miv-updated', syncPrimary);
+      window.removeEventListener('materials-updated', syncPrimary);
+    };
+  }, [propMrsList, propMivList, materialsSeedDone]);
+
+  const emitMaterialSync = useCallback((storageKey: string, events: string[]) => {
+    queueMicrotask(() => {
+      try {
+        DatabaseBackupService.flushPendingSync([storageKey]);
+      } catch {}
+      events.forEach((ev) => {
+        try {
+          window.dispatchEvent(new Event(ev));
+        } catch {}
+      });
+    });
   }, []);
 
   const persistMrs = useCallback(
@@ -443,8 +531,9 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         localStorage.setItem('hamyar_mrs', JSON.stringify(resolved));
         return resolved;
       });
+      emitMaterialSync('hamyar_mrs', ['mrs-updated', 'materials-updated', 'hamyar-materials-extra-updated']);
     },
-    [setMrsList],
+    [setMrsList, emitMaterialSync],
   );
 
   const persistMiv = useCallback(
@@ -454,17 +543,22 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         localStorage.setItem('hamyar_mivs', JSON.stringify(resolved));
         return resolved;
       });
+      emitMaterialSync('hamyar_mivs', ['miv-updated', 'materials-updated', 'hamyar-materials-extra-updated']);
     },
-    [setMivList],
+    [setMivList, emitMaterialSync],
   );
 
-  const persistMrv = useCallback((next: MrvRecord[] | ((prev: MrvRecord[]) => MrvRecord[])) => {
-    setMrvList((prev) => {
-      const resolved = typeof next === 'function' ? next(prev) : next;
-      localStorage.setItem('hamyar_mrvs', JSON.stringify(resolved));
-      return resolved;
-    });
-  }, []);
+  const persistMrv = useCallback(
+    (next: MrvRecord[] | ((prev: MrvRecord[]) => MrvRecord[])) => {
+      setMrvList((prev) => {
+        const resolved = typeof next === 'function' ? next(prev) : next;
+        localStorage.setItem('hamyar_mrvs', JSON.stringify(resolved));
+        return resolved;
+      });
+      emitMaterialSync('hamyar_mrvs', ['hamyar-materials-extra-updated', 'materials-updated']);
+    },
+    [emitMaterialSync],
+  );
 
   const persistStocktaking = useCallback(
     (next: StocktakingRecord[] | ((prev: StocktakingRecord[]) => StocktakingRecord[])) => {
@@ -473,8 +567,9 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         localStorage.setItem('hamyar_stocktaking', JSON.stringify(resolved));
         return resolved;
       });
+      emitMaterialSync('hamyar_stocktaking', ['hamyar-materials-extra-updated', 'materials-updated']);
     },
-    [],
+    [emitMaterialSync],
   );
 
   const persistCatalog = useCallback(
@@ -484,12 +579,14 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         localStorage.setItem('hamyar_material_catalog', JSON.stringify(resolved));
         return resolved;
       });
+      emitMaterialSync('hamyar_material_catalog', ['hamyar-materials-extra-updated', 'materials-updated']);
     },
-    [],
+    [emitMaterialSync],
   );
 
   // Supporting domain references
   const [internalEstimates, setInternalEstimates] = useState<EstimateItem[]>(() => loadSafeJson<EstimateItem[]>('hamyar_estimates', []));
+  const [internalMinutes, setInternalMinutes] = useState<ProjectMinute[]>(() => loadSafeJson<ProjectMinute[]>('hamyar_minutes', []));
   const [internalPermits, setInternalPermits] = useState<WorkPermit[]>(() => loadSafeJson<WorkPermit[]>('hamyar_permits', []));
   const [internalCbsNodes, setInternalCbsNodes] = useState<any[]>(() => loadSafeJson<any[]>('hamyar_cbs_nodes', []));
 
@@ -497,23 +594,27 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
     const syncRefs = () => {
       setInternalCbsNodes(loadSafeJson<any[]>('hamyar_cbs_nodes', []));
       setInternalEstimates(loadSafeJson<EstimateItem[]>('hamyar_estimates', []));
+      setInternalMinutes(loadSafeJson<ProjectMinute[]>('hamyar_minutes', []));
       setInternalPermits(loadSafeJson<WorkPermit[]>('hamyar_permits', []));
     };
     window.addEventListener('storage', syncRefs);
     window.addEventListener('cbs-nodes-updated', syncRefs);
+    window.addEventListener('minutes-updated', syncRefs);
     window.addEventListener('permits-updated', syncRefs);
     return () => {
       window.removeEventListener('storage', syncRefs);
       window.removeEventListener('cbs-nodes-updated', syncRefs);
+      window.removeEventListener('minutes-updated', syncRefs);
       window.removeEventListener('permits-updated', syncRefs);
     };
   }, []);
 
   const estimates = propEstimates !== undefined ? propEstimates : internalEstimates;
+  const minutes = propMinutes !== undefined ? propMinutes : internalMinutes;
   const workPermits = propWorkPermits !== undefined ? propWorkPermits : internalPermits;
   const cbsNodes = propCbsNodes !== undefined ? propCbsNodes : internalCbsNodes;
 
-  // Permissions & Authoritative HR Profile check
+  // Permissions & Authoritative HR Profile + RBAC check
   const userHrProfile = useMemo(
     () => (currentUser ? HRService.getUserHRProfile(currentUser) : null),
     [currentUser],
@@ -521,13 +622,54 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
   const userOrgType =
     userHrProfile?.orgType ||
     (currentUser?.orgId ? SystemAdminService.getOrganization(currentUser.orgId)?.type : undefined);
-  const isContractorOrAdmin =
-    !currentUser ||
-    currentUser.role === 'SYSTEM_ADMIN' ||
-    userOrgType === OrganizationType.CONTRACTOR;
-  const canCreate = propCanCreate !== undefined ? propCanCreate : isContractorOrAdmin;
-  const canEdit = propCanEdit !== undefined ? propCanEdit : true;
-  const canDelete = propCanDelete !== undefined ? propCanDelete : isContractorOrAdmin;
+  const isSystemAdmin = currentUser?.role === 'SYSTEM_ADMIN';
+  const hasTechCreatePerm = currentUser
+    ? SystemAdminService.checkPermission(currentUser.id, ModuleId.TECHNICAL_OFFICE, 'create')
+    : false;
+  const hasTechEditPerm = currentUser
+    ? SystemAdminService.checkPermission(currentUser.id, ModuleId.TECHNICAL_OFFICE, 'edit')
+    : false;
+  const hasTechDeletePerm = currentUser
+    ? SystemAdminService.checkPermission(currentUser.id, ModuleId.TECHNICAL_OFFICE, 'delete')
+    : false;
+  const hasTechApprovePerm = currentUser
+    ? SystemAdminService.checkPermission(currentUser.id, ModuleId.TECHNICAL_OFFICE, 'approve')
+    : false;
+  const hasQcEditOrApprovePerm = currentUser
+    ? SystemAdminService.checkPermission(currentUser.id, ModuleId.QUALITY_CONTROL, 'edit') ||
+      SystemAdminService.checkPermission(currentUser.id, ModuleId.QUALITY_CONTROL, 'approve')
+    : false;
+  const isOrgAllowedToCreate =
+    isSystemAdmin ||
+    userOrgType === OrganizationType.CONTRACTOR ||
+    Boolean(currentProject?.allowConsultantEmployerCreation);
+
+  const canCreate =
+    propCanCreate !== undefined
+      ? Boolean(currentUser && propCanCreate && (isSystemAdmin || hasTechCreatePerm))
+      : Boolean(currentUser && hasTechCreatePerm && isOrgAllowedToCreate);
+  const canEdit =
+    propCanEdit !== undefined
+      ? Boolean(currentUser && propCanEdit && (isSystemAdmin || hasTechEditPerm))
+      : Boolean(currentUser && (isSystemAdmin || hasTechEditPerm));
+  const canDelete =
+    propCanDelete !== undefined
+      ? Boolean(currentUser && propCanDelete && (isSystemAdmin || hasTechDeletePerm))
+      : Boolean(currentUser && (isSystemAdmin || hasTechDeletePerm));
+  const canModifyCatalog = Boolean(
+    currentUser &&
+      (isSystemAdmin ||
+        (hasTechEditPerm &&
+          (userOrgType === OrganizationType.CONTRACTOR ||
+            Boolean(currentProject?.allowConsultantEmployerCreation)))),
+  );
+  const canControlQcStatus = Boolean(
+    currentUser &&
+      (isSystemAdmin ||
+        ((userOrgType === OrganizationType.CONSULTANT ||
+          userOrgType === OrganizationType.EMPLOYER) &&
+          (hasTechEditPerm || hasTechApprovePerm || hasQcEditOrApprovePerm))),
+  );
 
   // Active sub-tab
   const [internalSubTab, setInternalSubTab] = useState<MaterialSubTabType>('MRS');
@@ -573,10 +715,10 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
     null,
   );
   const showBanner = (message: string, type: 'success' | 'error' | 'warning' = 'success') => {
-    setBannerNotice({ message, type });
-    setTimeout(() => {
-      setBannerNotice((prev) => (prev?.message === message ? null : prev));
-    }, 5000);
+    if (type === 'success') appToast.success(message);
+    else if (type === 'error') appToast.error(message);
+    else appToast.warning(message);
+    setBannerNotice(null);
   };
 
   // In-app Delete Confirmation Modal state (replaces immediate silent delete)
@@ -662,6 +804,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
     (roleId: string): boolean => {
       if (!currentUser) return false;
       if (currentUser.role === 'SYSTEM_ADMIN') return true;
+      if (!hasTechEditPerm && !hasTechApprovePerm) return false;
 
       if (
         (roleId === 'techOffice' ||
@@ -686,7 +829,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
       }
       return false;
     },
-    [currentUser, userOrgType, userApprovalTier],
+    [currentUser, userOrgType, userApprovalTier, hasTechEditPerm, hasTechApprovePerm],
   );
 
   // --- Core QC-Gated Warehouse Balance & Kardex Engine ---
@@ -698,6 +841,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
     wbsCodeOptions,
     wbsCodeRichOptions,
     projectPermits,
+    projectMinutes,
     projectMrs,
     projectMiv,
     projectMrv,
@@ -710,6 +854,13 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
     const pStock = stocktakingList.filter((s) => s.projectId === selectedProjectId);
     const pCat = catalogSettings.filter((c) => c.projectId === selectedProjectId);
     const pPermits = workPermits.filter((w) => w.projectId === selectedProjectId);
+    const pEstimates = estimates.filter((e) => String(e.projectId) === String(selectedProjectId));
+    const pMinutes = minutes.filter(
+      (m) =>
+        String(m.projectId) === String(selectedProjectId) &&
+        !(m as any).isArchived &&
+        WorkflowService.getStatus(m) !== WorkflowStatus.REJECTED,
+    );
 
     const wbsMap = new Map<string, string>();
     cbsNodes
@@ -721,374 +872,58 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
           wbsMap.set(code, title ? `${code} — ${title}` : code);
         }
       });
-    estimates
-      .filter((e) => e.projectId === selectedProjectId)
-      .forEach((e) => {
-        if (e.code) {
-          const code = String(e.code);
-          if (!wbsMap.has(code)) {
-            wbsMap.set(code, e.description ? `${code} — ${e.description}` : code);
-          }
+    pEstimates.forEach((e) => {
+      if (e.code) {
+        const code = String(e.code);
+        if (!wbsMap.has(code)) {
+          wbsMap.set(code, e.description ? `${code} — ${e.description}` : code);
         }
-      });
+      }
+    });
     const wbsSet = new Set<string>(wbsMap.keys());
 
-    const catByKey = new Map<string, MaterialCatalogSetting>();
-    pCat.forEach((c) => {
-      catByKey.set(c.materialName.trim().toLowerCase(), c);
-    });
-
-    interface Acc {
-      materialName: string;
-      materialType: string;
-      unit: string;
-      approvedIn: number;
-      quarantineIn: number;
-      rejectedIn: number;
-      totalOut: number;
-      pendingMivOut: number;
-      totalReturned: number;
-      stocktakingNet: number;
-      wastageQty: number;
-      pricedQtySum: number;
-      pricedAmountSum: number;
-      totalInValue: number;
-      onSiteInQty: number;
-      onSiteValueSum: number;
-      minStockFromMrs: number;
-      wastageLimitFromMrs: number;
-      kardex: Omit<KardexTransaction, 'runningBalance'>[];
-    }
-
-    const map = new Map<string, Acc>();
-    const getOrCreate = (name: string, type: string, unit: string): Acc => {
-      const cleanName = (name || 'کالای بدون نام').trim();
-      const k = cleanName.toLowerCase();
-      if (!map.has(k)) {
-        map.set(k, {
-          materialName: cleanName,
-          materialType: type || 'سایر',
-          unit: unit || 'واحد',
-          approvedIn: 0,
-          quarantineIn: 0,
-          rejectedIn: 0,
-          totalOut: 0,
-          pendingMivOut: 0,
-          totalReturned: 0,
-          stocktakingNet: 0,
-          wastageQty: 0,
-          pricedQtySum: 0,
-          pricedAmountSum: 0,
-          totalInValue: 0,
-          onSiteInQty: 0,
-          onSiteValueSum: 0,
-          minStockFromMrs: 0,
-          wastageLimitFromMrs: 0,
-          kardex: [],
-        });
-      }
-      const acc = map.get(k)!;
-      if (type && (!acc.materialType || acc.materialType === 'سایر')) acc.materialType = type;
-      if (unit && (!acc.unit || acc.unit === 'واحد')) acc.unit = unit;
-      return acc;
-    };
-
-    let totalInboundValue = 0;
-    let invoicedInboundValue = 0;
-    let nonInvoicedInboundValue = 0;
-    let approvedQcCount = 0;
-    let conditionalQcCount = 0;
-    let pendingLabQcCount = 0;
-    let rejectedQcCount = 0;
-
-    // 1. Process MRS (any non-rejected MRS with QC APPROVED/CONDITIONAL enters usable stock; PENDING_LAB & REJECTED remain gated)
-    pMrs.forEach((rec) => {
-      const docRejected = isDocRejected(rec);
-
-      (rec.items || []).forEach((it) => {
-        const qty = Number(it.quantity) || 0;
-        const unitPrice = Number(it.unitPrice) || 0;
-        const linePrice = Number(it.totalPrice) || qty * unitPrice;
-        const qc = it.qcStatus || 'APPROVED';
-
-        if (!docRejected) {
-          if (qc === 'APPROVED') approvedQcCount++;
-          else if (qc === 'CONDITIONAL') conditionalQcCount++;
-          else if (qc === 'PENDING_LAB') pendingLabQcCount++;
-          else if (qc === 'REJECTED') rejectedQcCount++;
-        }
-
-        const acc = getOrCreate(it.materialName, it.materialType, it.unit);
-        if (it.minStockLevel && it.minStockLevel > acc.minStockFromMrs) {
-          acc.minStockFromMrs = it.minStockLevel;
-        }
-        if (it.wastagePercent && it.wastagePercent > acc.wastageLimitFromMrs) {
-          acc.wastageLimitFromMrs = it.wastagePercent;
-        }
-
-        if (qc === 'REJECTED') {
-          if (!docRejected) acc.rejectedIn += qty;
-          acc.kardex.push({
-            id: `mrs-${rec.id}-${it.id}`,
-            date: rec.entryDate,
-            docType: 'MRS',
-            serialNumber: rec.serialNumber,
-            partyOrLocation: it.supplier || rec.supplierName || rec.storageLocation || 'انبار',
-            wbsCode: it.wbsCode || rec.targetWbsCode,
-            qcStatus: qc,
-            deltaQty: 0,
-            unit: it.unit || acc.unit,
-            unitPrice,
-            totalPrice: linePrice,
-            statusLabel: 'مردود کیفی (بدون ورود به موجودی آزاد)',
-            remarks: it.testSheetNo ? `شیت: ${it.testSheetNo}` : undefined,
-          });
-          return;
-        }
-
-        if (qc === 'PENDING_LAB') {
-          if (!docRejected) acc.quarantineIn += qty;
-          acc.kardex.push({
-            id: `mrs-${rec.id}-${it.id}`,
-            date: rec.entryDate,
-            docType: 'MRS',
-            serialNumber: rec.serialNumber,
-            partyOrLocation: it.supplier || rec.supplierName || rec.storageLocation || 'انبار قرنطینه',
-            wbsCode: it.wbsCode || rec.targetWbsCode,
-            qcStatus: qc,
-            deltaQty: 0,
-            unit: it.unit || acc.unit,
-            unitPrice,
-            totalPrice: linePrice,
-            statusLabel: 'قرنطینه QC (در انتظار تایید آزمایشگاه)',
-            remarks: it.testSheetNo ? `شیت: ${it.testSheetNo}` : undefined,
-          });
-          return;
-        }
-
-        // APPROVED or CONDITIONAL on any non-rejected MRS enters available stock
-        if (!docRejected) {
-          acc.approvedIn += qty;
-          acc.totalInValue += linePrice;
-          totalInboundValue += linePrice;
-          if (rec.hasInvoiceVoucher || rec.invoiceNumber) invoicedInboundValue += linePrice;
-          else nonInvoicedInboundValue += linePrice;
-
-          if (unitPrice > 0 && qty > 0) {
-            acc.pricedQtySum += qty;
-            acc.pricedAmountSum += qty * unitPrice;
-          }
-          if (rec.isOnSitePayable || it.onSiteEligible) {
-            acc.onSiteInQty += qty;
-            acc.onSiteValueSum += linePrice;
-          }
-          acc.kardex.push({
-            id: `mrs-${rec.id}-${it.id}`,
-            date: rec.entryDate,
-            docType: 'MRS',
-            serialNumber: rec.serialNumber,
-            partyOrLocation: it.supplier || rec.supplierName || rec.storageLocation || 'انبار مرکزی',
-            wbsCode: it.wbsCode || rec.targetWbsCode,
-            qcStatus: qc,
-            deltaQty: qty,
-            unit: it.unit || acc.unit,
-            unitPrice,
-            totalPrice: linePrice,
-            statusLabel: WorkflowService.getStatusLabel(rec),
-            remarks: it.testSheetNo ? `شیت: ${it.testSheetNo}` : undefined,
-          });
-        }
-      });
-    });
-
-    // 2. Process MIV
-    pMiv.forEach((rec) => {
-      const docApproved = isDocApprovedForInventory(rec);
-      const docRejected = isDocRejected(rec);
-
-      (rec.items || []).forEach((it) => {
-        const qty = Number(it.quantity) || 0;
-        const waste = Number(it.wastageQty) || 0;
-        const acc = getOrCreate(it.materialName, it.materialType || '', it.unit);
-
-        if (docApproved) {
-          acc.totalOut += qty;
-          acc.wastageQty += waste;
-          acc.kardex.push({
-            id: `miv-${rec.id}-${it.id}`,
-            date: rec.date,
-            docType: 'MIV',
-            serialNumber: rec.serialNumber,
-            partyOrLocation: `${rec.requestedBy || ''} ← ${rec.location || 'کارگاه'}`,
-            wbsCode: it.wbsCode || rec.targetWbsCode,
-            deltaQty: -qty,
-            unit: it.unit || acc.unit,
-            unitPrice: it.unitPrice,
-            totalPrice: it.unitPrice ? qty * it.unitPrice : undefined,
-            statusLabel: WorkflowService.getStatusLabel(rec),
-            remarks: [rec.linkedPermitNumber ? `PTW: ${rec.linkedPermitNumber}` : '', it.remarks || '']
-              .filter(Boolean)
-              .join(' | '),
-          });
-        } else if (!docRejected) {
-          acc.pendingMivOut += qty;
-        }
-      });
-    });
-
-    // 3. Process MRV (Returns to Warehouse)
-    pMrv.forEach((rec) => {
-      if (!isDocApprovedForInventory(rec)) return;
-      (rec.items || []).forEach((it) => {
-        const qty = Number(it.quantity) || 0;
-        const acc = getOrCreate(it.materialName, it.materialType || '', it.unit);
-        acc.totalReturned += qty;
-        acc.kardex.push({
-          id: `mrv-${rec.id}-${it.id}`,
-          date: rec.date,
-          docType: 'MRV',
-          serialNumber: rec.serialNumber,
-          partyOrLocation: `برگشت از ${rec.sourceLocation || 'کارگاه'} → ${rec.storageLocation || 'انبار'}`,
-          wbsCode: it.wbsCode || rec.targetWbsCode,
-          deltaQty: qty,
-          unit: it.unit || acc.unit,
-          statusLabel: WorkflowService.getStatusLabel(rec),
-          remarks: rec.reason || it.remarks,
-        });
-      });
-    });
-
-    // 4. Process Stocktaking Adjustments
-    pStock.forEach((rec) => {
-      if (!isDocApprovedForInventory(rec)) return;
-      (rec.items || []).forEach((it) => {
-        const diff = Number(it.diffQty) || 0;
-        const acc = getOrCreate(it.materialName, it.materialType || '', it.unit);
-        acc.stocktakingNet += diff;
-        acc.kardex.push({
-          id: `stk-${rec.id}-${it.id}`,
-          date: rec.date,
-          docType: 'STOCKTAKING',
-          serialNumber: rec.serialNumber,
-          partyOrLocation: `انبارگردانی: ${rec.storageLocation || 'انبار مرکزی'}`,
-          deltaQty: diff,
-          unit: it.unit || acc.unit,
-          statusLabel: WorkflowService.getStatusLabel(rec),
-          remarks: it.reason || `دفتری ${it.bookQty} ← شمارش ${it.countedQty}`,
-        });
-      });
-    });
-
-    // Include catalog items even if zero movements yet
-    pCat.forEach((cat) => {
-      getOrCreate(cat.materialName, cat.materialType, cat.unit);
-    });
-
-    let totalInventoryValue = 0;
-    let totalOnSiteRemainingValue = 0;
-    let lowStockCount = 0;
-    let outOfStockCount = 0;
-
-    const rows: EnhancedMaterialBalanceRow[] = Array.from(map.entries()).map(([k, acc]) => {
-      const cat = catByKey.get(k);
-      const remaining = Math.round((acc.approvedIn + acc.totalReturned + acc.stocktakingNet - acc.totalOut) * 1000) / 1000;
-      const weightedAvgPrice =
-        acc.pricedQtySum > 0
-          ? Math.round(acc.pricedAmountSum / acc.pricedQtySum)
-          : cat?.standardUnitPrice || 0;
-      const inventoryValue = Math.max(0, remaining) * weightedAvgPrice;
-      totalInventoryValue += inventoryValue;
-
-      const onSiteEligible = cat ? cat.onSiteEligible : acc.onSiteInQty > 0;
-      const onSiteValue = onSiteEligible ? inventoryValue : 0;
-      totalOnSiteRemainingValue += onSiteValue;
-
-      const minStockLevel = cat?.minStockLevel ?? acc.minStockFromMrs ?? 0;
-      const wastageLimitPercent = cat?.wastageLimitPercent ?? acc.wastageLimitFromMrs ?? 5;
-      const estimatedBoqQty = cat?.estimatedBoqQty ?? 0;
-
-      let healthStatus: EnhancedMaterialBalanceRow['healthStatus'] = 'OK';
-      if (remaining <= 0 && acc.quarantineIn > 0) {
-        healthStatus = 'QUARANTINE_ONLY';
-      } else if (remaining <= 0 && (acc.approvedIn > 0 || acc.totalOut > 0 || minStockLevel > 0)) {
-        healthStatus = 'OUT_OF_STOCK';
-        outOfStockCount++;
-      } else if (minStockLevel > 0 && remaining <= minStockLevel) {
-        healthStatus = 'LOW_STOCK';
-        lowStockCount++;
-      }
-
-      // Chronological sort of Kardex & calculate running balance
-      const sortedKardexRaw = [...acc.kardex].sort((a, b) => a.date.localeCompare(b.date));
-      let running = 0;
-      const kardex: KardexTransaction[] = sortedKardexRaw.map((entry) => {
-        running = Math.round((running + entry.deltaQty) * 1000) / 1000;
-        return { ...entry, runningBalance: running };
-      });
-
-      return {
-        key: k,
-        materialName: acc.materialName,
-        materialType: acc.materialType,
-        unit: acc.unit,
-        approvedIn: acc.approvedIn,
-        quarantineIn: acc.quarantineIn,
-        rejectedIn: acc.rejectedIn,
-        totalOut: acc.totalOut,
-        pendingMivOut: acc.pendingMivOut,
-        totalReturned: acc.totalReturned,
-        stocktakingNet: acc.stocktakingNet,
-        remaining,
-        wastageQty: acc.wastageQty,
-        weightedAvgPrice,
-        inventoryValue,
-        onSiteValue,
-        totalInValue: acc.totalInValue,
-        minStockLevel,
-        wastageLimitPercent,
-        estimatedBoqQty,
-        onSiteEligible,
-        healthStatus,
-        kardex,
-      };
+    const computed = computeMaterialsInventory({
+      mrsList: pMrs,
+      mivList: pMiv,
+      mrvList: pMrv,
+      stocktakingList: pStock,
+      catalogList: pCat,
+      estimates: pEstimates,
+      defaultOnSitePayablePercent: currentProject?.materialsOnSitePercent ?? 70,
     });
 
     return {
-      balanceRows: rows,
-      financialStats: {
-        totalInboundValue,
-        invoicedInboundValue,
-        nonInvoicedInboundValue,
-        totalInventoryValue,
-        totalOnSiteRemainingValue,
-      },
-      qcStats: {
-        approvedQcCount,
-        conditionalQcCount,
-        pendingLabQcCount,
-        rejectedQcCount,
-      },
-      healthStats: {
-        totalItemsCount: rows.length,
-        lowStockCount,
-        outOfStockCount,
-        mrvCount: pMrv.length,
-        stocktakingCount: pStock.length,
-      },
+      balanceRows: computed.balanceRows as EnhancedMaterialBalanceRow[],
+      financialStats: computed.financialStats,
+      qcStats: computed.qcStats,
+      healthStats: computed.healthStats,
       wbsCodeOptions: Array.from(wbsSet),
       wbsCodeRichOptions: Array.from(wbsMap.entries()).map(([code, label]) => ({ code, label })),
       projectPermits: pPermits,
+      projectMinutes: pMinutes,
       projectMrs: pMrs,
       projectMiv: pMiv,
       projectMrv: pMrv,
       projectStocktaking: pStock,
       projectCatalog: pCat,
     };
-  }, [mrsList, mivList, mrvList, stocktakingList, catalogSettings, selectedProjectId, cbsNodes, estimates, workPermits]);
+  }, [
+    mrsList,
+    mivList,
+    mrvList,
+    stocktakingList,
+    catalogSettings,
+    selectedProjectId,
+    cbsNodes,
+    estimates,
+    minutes,
+    workPermits,
+    currentProject?.materialsOnSitePercent,
+  ]);
 
-  const balanceByName = useMemo(() => {
+  const balanceByKey = useMemo(() => {
     const m = new Map<string, EnhancedMaterialBalanceRow>();
-    balanceRows.forEach((r) => m.set(r.materialName.trim().toLowerCase(), r));
+    balanceRows.forEach((r) => m.set(r.key, r));
     return m;
   }, [balanceRows]);
 
@@ -1109,6 +944,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         (rec.driverName || '').toLowerCase().includes(q) ||
         (rec.invoiceNumber || '').toLowerCase().includes(q) ||
         (rec.targetWbsCode || '').toLowerCase().includes(q) ||
+        (rec.linkedMinuteNumber || '').toLowerCase().includes(q) ||
         (rec.items || []).some(
           (i) =>
             (i.materialName || '').toLowerCase().includes(q) ||
@@ -1124,9 +960,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         filterInvoiceMode === 'ALL' ||
         (filterInvoiceMode === 'INVOICED' && (rec.hasInvoiceVoucher || !!rec.invoiceNumber)) ||
         (filterInvoiceMode === 'NO_INVOICE' && !rec.hasInvoiceVoucher && !rec.invoiceNumber);
-      const matchWf =
-        filterWorkflowStatus === 'ALL' ||
-        WorkflowService.getStatus(rec) === filterWorkflowStatus;
+      const matchWf = matchesWorkflowFilter(rec, filterWorkflowStatus);
       return matchSearch && matchType && matchQc && matchInvoice && matchWf;
     });
   }, [projectMrs, searchTerm, filterMaterialType, filterQcStatus, filterInvoiceMode, filterWorkflowStatus]);
@@ -1140,17 +974,68 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         (rec.requestedBy || '').toLowerCase().includes(q) ||
         (rec.location || '').toLowerCase().includes(q) ||
         (rec.linkedPermitNumber || '').toLowerCase().includes(q) ||
+        (rec.linkedMinuteNumber || '').toLowerCase().includes(q) ||
         (rec.targetWbsCode || '').toLowerCase().includes(q) ||
         (rec.items || []).some((i) => (i.materialName || '').toLowerCase().includes(q));
       const matchType =
         filterMaterialType === 'ALL' ||
         (rec.items || []).some((i) => i.materialType === filterMaterialType);
-      const matchWf =
-        filterWorkflowStatus === 'ALL' ||
-        WorkflowService.getStatus(rec) === filterWorkflowStatus;
+      const matchWf = matchesWorkflowFilter(rec, filterWorkflowStatus);
       return matchSearch && matchType && matchWf;
     });
   }, [projectMiv, searchTerm, filterMaterialType, filterWorkflowStatus]);
+
+  const filteredMrv = useMemo(() => {
+    return projectMrv.filter((rec) => {
+      const q = searchTerm.trim().toLowerCase();
+      const matchSearch =
+        !q ||
+        (rec.serialNumber || '').toLowerCase().includes(q) ||
+        (rec.returnedBy || '').toLowerCase().includes(q) ||
+        (rec.sourceLocation || '').toLowerCase().includes(q) ||
+        (rec.storageLocation || '').toLowerCase().includes(q) ||
+        (rec.linkedMivSerial || '').toLowerCase().includes(q) ||
+        (rec.linkedMinuteNumber || '').toLowerCase().includes(q) ||
+        (rec.targetWbsCode || '').toLowerCase().includes(q) ||
+        (rec.items || []).some(
+          (i) =>
+            (i.materialName || '').toLowerCase().includes(q) ||
+            (i.materialType || '').toLowerCase().includes(q),
+        );
+      const matchType =
+        filterMaterialType === 'ALL' ||
+        (rec.items || []).some((i) => {
+          const itemType =
+            i.materialType ||
+            balanceByKey.get(makeMaterialSkuKey(i.materialName, i.unit))?.materialType;
+          return itemType === filterMaterialType;
+        });
+      const matchWf = matchesWorkflowFilter(rec, filterWorkflowStatus);
+      return matchSearch && matchType && matchWf;
+    });
+  }, [projectMrv, balanceByKey, searchTerm, filterMaterialType, filterWorkflowStatus]);
+
+  const filteredStocktaking = useMemo(() => {
+    return projectStocktaking.filter((rec) => {
+      const q = searchTerm.trim().toLowerCase();
+      const matchSearch =
+        !q ||
+        (rec.serialNumber || '').toLowerCase().includes(q) ||
+        (rec.countManager || '').toLowerCase().includes(q) ||
+        (rec.storageLocation || '').toLowerCase().includes(q) ||
+        (rec.description || '').toLowerCase().includes(q) ||
+        (rec.items || []).some(
+          (i) =>
+            (i.materialName || '').toLowerCase().includes(q) ||
+            (i.materialType || '').toLowerCase().includes(q),
+        );
+      const matchType =
+        filterMaterialType === 'ALL' ||
+        (rec.items || []).some((i) => i.materialType === filterMaterialType);
+      const matchWf = matchesWorkflowFilter(rec, filterWorkflowStatus);
+      return matchSearch && matchType && matchWf;
+    });
+  }, [projectStocktaking, searchTerm, filterMaterialType, filterWorkflowStatus]);
 
   const filteredBalance = useMemo(() => {
     return balanceRows.filter((row) => {
@@ -1178,55 +1063,67 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
   const [standaloneWfComment, setStandaloneWfComment] = useState('');
   const [standaloneWfAssignee, setStandaloneWfAssignee] = useState('');
   const [standaloneWfOrgUsers, setStandaloneWfOrgUsers] = useState<SystemUser[]>([]);
+  const [standaloneWfResolution, setStandaloneWfResolution] = useState<WorkflowRecipientResolution | null>(null);
   const [printModalOpen, setPrintModalOpen] = useState(false);
   const [printModalInitial, setPrintModalInitial] = useState<MaterialsPrintModalInitialState>({
     kind: 'BALANCE',
   });
 
   const triggerWorkflowAction = (item: any, action: WorkflowAction) => {
+    if (!currentUser) {
+      showBanner('ابتدا باید وارد حساب کاربری خود شوید.', 'error');
+      return;
+    }
+    if (!isSystemAdmin && item?.isFinalFrozen) {
+      showBanner('این سند تایید نهایی و منجمد شده است و امکان اجرای اقدام جدید روی آن وجود ندارد.', 'error');
+      return;
+    }
     if (propOpenWorkflowModal) {
       propOpenWorkflowModal(item, action);
       return;
     }
+    const resolution = WorkflowService.getEligibleRecipientsForAction(
+      item,
+      action,
+      currentUser,
+      selectedProjectId,
+    );
     setStandaloneWfItem(item);
     setStandaloneWfAction(action);
     setStandaloneWfComment('');
-    setStandaloneWfAssignee('');
-    const users = SystemAdminService.getUsers().filter((u) => u.isActive);
-    const orgs = SystemAdminService.getOrganizations();
-    if (action === 'SEND_TO_CONSULTANT' || action === 'RETURN_TO_CONSULTANT') {
-      const cons = orgs.find((o) => o.type === OrganizationType.CONSULTANT);
-      setStandaloneWfOrgUsers(cons ? users.filter((u) => u.orgId === cons.id) : users);
-    } else if (action === 'SEND_TO_EMPLOYER') {
-      const emp = orgs.find((o) => o.type === OrganizationType.EMPLOYER);
-      setStandaloneWfOrgUsers(emp ? users.filter((u) => u.orgId === emp.id) : users);
-    } else if (action === 'RETURN_TO_CONTRACTOR') {
-      const cont = orgs.find((o) => o.type === OrganizationType.CONTRACTOR);
-      setStandaloneWfOrgUsers(cont ? users.filter((u) => u.orgId === cont.id) : users);
-    } else {
-      setStandaloneWfOrgUsers(
-        currentUser ? users.filter((u) => u.orgId === currentUser.orgId) : users,
+    setStandaloneWfResolution(resolution);
+    setStandaloneWfOrgUsers(resolution.users);
+    setStandaloneWfAssignee(resolution.defaultAssigneeId || '');
+    setStandaloneWfOpen(true);
+
+    if (
+      (action === 'SEND_TO_CONSULTANT' || action === 'SEND_TO_EMPLOYER') &&
+      !resolution.targetOrgId &&
+      currentUser?.role !== 'SYSTEM_ADMIN'
+    ) {
+      showBanner(
+        action === 'SEND_TO_CONSULTANT'
+          ? 'سازمان مهندس مشاور برای این پروژه تعریف نشده است.'
+          : 'سازمان کارفرما برای این پروژه تعریف نشده است.',
+        'error',
       );
     }
-    setStandaloneWfOpen(true);
   };
 
   const confirmStandaloneWorkflow = () => {
     if (!standaloneWfItem || !standaloneWfAction || !currentUser) return;
+    if (standaloneWfResolution?.requiresAssignee && !standaloneWfAssignee) {
+      showBanner('لطفاً کاربر مسئول / گیرنده مرحله بعد را انتخاب کنید.', 'error');
+      return;
+    }
     try {
       const assigneeUser = standaloneWfOrgUsers.find((u) => u.id === standaloneWfAssignee);
       const assigneeOrg = assigneeUser?.orgId
         ? SystemAdminService.getOrganization(assigneeUser.orgId)
         : undefined;
-      const orgs = SystemAdminService.getOrganizations();
-      let targetOrgId: string | undefined;
-      if (standaloneWfAction === 'SEND_TO_CONSULTANT' || standaloneWfAction === 'RETURN_TO_CONSULTANT') {
-        targetOrgId = orgs.find((o) => o.type === OrganizationType.CONSULTANT)?.id;
-      } else if (standaloneWfAction === 'SEND_TO_EMPLOYER') {
-        targetOrgId = orgs.find((o) => o.type === OrganizationType.EMPLOYER)?.id;
-      } else if (standaloneWfAction === 'RETURN_TO_CONTRACTOR') {
-        targetOrgId = orgs.find((o) => o.type === OrganizationType.CONTRACTOR)?.id;
-      }
+      const targetOrgId = standaloneWfResolution?.isInterOrg
+        ? standaloneWfResolution.targetOrgId
+        : undefined;
       const isRejectAction = standaloneWfAction === 'REJECT';
       const hrSig = !isRejectAction
         ? HRService.getUserSignature(currentUser) ||
@@ -1314,7 +1211,9 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
       projectMiv,
       filteredMiv,
       projectMrv,
+      filteredMrv,
       projectStocktaking,
+      filteredStocktaking,
       projectCatalog,
       workPermits: projectPermits,
       cbsNodes,
@@ -1331,7 +1230,9 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
       projectMiv,
       filteredMiv,
       projectMrv,
+      filteredMrv,
       projectStocktaking,
+      filteredStocktaking,
       projectCatalog,
       projectPermits,
       cbsNodes,
@@ -1385,12 +1286,14 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         nextState = {
           kind: 'LEDGER_ALL',
           ledgerSubMode: 'MRV_LIST',
+          useActiveFilters: true,
         };
         break;
       case 'materials_stocktaking_list':
         nextState = {
           kind: 'LEDGER_ALL',
           ledgerSubMode: 'STOCKTAKING_LIST',
+          useActiveFilters: true,
         };
         break;
       case 'materials_wbs_analytics':
@@ -1424,8 +1327,50 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
   // Catalog Modal Draft
   const [catalogDraft, setCatalogDraft] = useState<MaterialCatalogSetting[]>([]);
 
+  const [isQcOnlyEditMode, setIsQcOnlyEditMode] = useState(false);
+
+  const canOpenMrsForQcOnly = (record: any): boolean => {
+    if (!currentUser || !record || !('entryDate' in record) || record?.isFinalFrozen) return false;
+    if (!canControlQcStatus) return false;
+    if (isSystemAdmin) return true;
+    const inUserOrg = !record.currentOrgId || record.currentOrgId === currentUser.orgId;
+    if (!inUserOrg) return false;
+    if (record.assigneeId && record.assigneeId !== currentUser.id) {
+      const lastEvt = WorkflowService.getLastHandoverEvent(record.workflowHistory);
+      if (lastEvt && lastEvt.actorUserId === currentUser.id) return false;
+      return hasQcEditOrApprovePerm || userApprovalTier === 'TOP_MANAGER';
+    }
+    return true;
+  };
+
   // --- Open Form Initializers ---
+  const canOpenDocForEdit = (record: any): boolean => {
+    if (!currentUser) {
+      showBanner('ابتدا باید وارد حساب کاربری خود شوید.', 'error');
+      return false;
+    }
+    if (isSystemAdmin) return true;
+    if (record?.isFinalFrozen) {
+      showBanner('سند تایید نهایی و منجمد شده قابل ویرایش نیست.', 'error');
+      return false;
+    }
+    if ((canEdit && WorkflowService.canEdit(record, currentUser)) || canOpenMrsForQcOnly(record)) {
+      return true;
+    }
+    showBanner('شما مجاز به ویرایش این سند نیستید.', 'error');
+    return false;
+  };
+
   const openMrsForm = (record?: MrsRecord) => {
+    if (record && !canOpenDocForEdit(record)) return;
+    if (!record && !canCreate) {
+      showBanner('شما مجاز به ثبت قبض ورود مصالح جدید نیستید.', 'error');
+      return;
+    }
+    const isFullEditAccess = Boolean(
+      isSystemAdmin || !record || (currentUser && canEdit && WorkflowService.canEdit(record, currentUser)),
+    );
+    setIsQcOnlyEditMode(!isFullEditAccess);
     setFormValidationError(null);
     setApprovalOrgTab(
       userOrgType === OrganizationType.CONSULTANT
@@ -1456,6 +1401,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         hasInvoiceVoucher: false,
         isOnSitePayable: false,
         targetWbsCode: '',
+        linkedMinuteNumber: '',
         items: [
           {
             id: Math.random().toString(36).slice(2, 11),
@@ -1464,7 +1410,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
             quantity: 0,
             unit: 'کیسه',
             supplier: '',
-            qcStatus: 'APPROVED',
+            qcStatus: 'PENDING_LAB',
             testSheetNo: '',
             batchOrHeatNo: '',
             unitPrice: 0,
@@ -1488,6 +1434,11 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
   };
 
   const openMivForm = (record?: MivRecord) => {
+    if (record && !canOpenDocForEdit(record)) return;
+    if (!record && !canCreate) {
+      showBanner('شما مجاز به صدور حواله خروج مصالح جدید نیستید.', 'error');
+      return;
+    }
     setFormValidationError(null);
     setApprovalOrgTab(
       userOrgType === OrganizationType.CONSULTANT
@@ -1542,6 +1493,11 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
   };
 
   const openMrvForm = (record?: MrvRecord) => {
+    if (record && !canOpenDocForEdit(record)) return;
+    if (!record && !canCreate) {
+      showBanner('شما مجاز به ثبت برگ برگشت مصالح جدید نیستید.', 'error');
+      return;
+    }
     setFormValidationError(null);
     if (record) {
       setEditingDocId(record.id);
@@ -1557,6 +1513,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         storageLocation: 'انبار مرکزی کارگاه',
         targetWbsCode: '',
         linkedMivSerial: '',
+        linkedMinuteNumber: '',
         reason: '',
         items: [
           {
@@ -1576,6 +1533,11 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
   };
 
   const openStocktakingForm = (record?: StocktakingRecord) => {
+    if (record && !canOpenDocForEdit(record)) return;
+    if (!record && !canCreate) {
+      showBanner('شما مجاز به ثبت صورت‌جلسه انبارگردانی جدید نیستید.', 'error');
+      return;
+    }
     setFormValidationError(null);
     if (record) {
       setEditingDocId(record.id);
@@ -1621,7 +1583,9 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
   };
 
   const openCatalogModal = () => {
-    const existingKeys = new Set(projectCatalog.map((c) => c.materialName.trim().toLowerCase()));
+    const existingKeys = new Set(
+      projectCatalog.map((c) => makeMaterialSkuKey(c.materialName, c.unit)),
+    );
     const merged: MaterialCatalogSetting[] = [...projectCatalog];
     balanceRows.forEach((b) => {
       if (!existingKeys.has(b.key)) {
@@ -1634,12 +1598,15 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
           minStockLevel: b.minStockLevel || 0,
           wastageLimitPercent: b.wastageLimitPercent || 5,
           estimatedBoqQty: b.estimatedBoqQty || 0,
+          linkedBoqCodes: b.linkedBoqCodes || [],
+          bomCoefficient: 1,
           standardUnitPrice: b.weightedAvgPrice || 0,
           onSiteEligible: b.onSiteEligible,
         });
       }
     });
     setCatalogDraft(merged);
+    setFormValidationError(null);
     setFormModalType('CATALOG');
   };
 
@@ -1647,6 +1614,30 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
   const handleSaveMrs = (e: React.FormEvent) => {
     e.preventDefault();
     setFormValidationError(null);
+    if (!currentUser) {
+      setFormValidationError('ابتدا باید وارد حساب کاربری خود شوید.');
+      return;
+    }
+
+    const existingRec = editingDocId ? mrsList.find((m) => m.id === editingDocId) : undefined;
+    const isFullMrsEdit = Boolean(
+      isSystemAdmin || (existingRec && canEdit && WorkflowService.canEdit(existingRec, currentUser)),
+    );
+    const isQcOnlyEdit = Boolean(editingDocId && existingRec && !isFullMrsEdit && canOpenMrsForQcOnly(existingRec));
+    if (editingDocId) {
+      if (!existingRec || (!isFullMrsEdit && !isQcOnlyEdit)) {
+        setFormValidationError(
+          existingRec?.isFinalFrozen
+            ? 'این قبض ورود مصالح تایید نهایی و منجمد شده است و قابل ویرایش نیست.'
+            : 'شما مجاز به ویرایش این قبض ورود مصالح نیستید.',
+        );
+        return;
+      }
+    } else if (!canCreate) {
+      setFormValidationError('شما مجاز به ثبت قبض ورود مصالح جدید نیستید.');
+      return;
+    }
+
     const items = mrsForm.items || [];
     if (items.length === 0 || items.every((i) => !i.materialName?.trim())) {
       setFormValidationError('حداقل یک ردیف مصالح با شرح کامل کالا باید وارد شود.');
@@ -1654,22 +1645,108 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
     }
     for (let idx = 0; idx < items.length; idx++) {
       const it = items[idx];
-      if (!it.materialName?.trim() || Number(it.quantity) <= 0 || !it.unit?.trim()) {
+      const qty = Number(it.quantity);
+      const unitPrice = Number(it.unitPrice || 0);
+      if (!it.materialName?.trim() || !Number.isFinite(qty) || qty <= 0 || !it.unit?.trim()) {
         setFormValidationError(`در ردیف ${(idx + 1).toLocaleString('fa-IR')}، شرح کالا، مقدار معتبر (>0) و واحد الزامی است.`);
         return;
       }
+      if (!Number.isFinite(unitPrice) || unitPrice < 0) {
+        setFormValidationError(`در ردیف ${(idx + 1).toLocaleString('fa-IR')}، بهای واحد نمی‌تواند منفی باشد.`);
+        return;
+      }
+    }
+    if (Number(mrsForm.invoiceAmount || 0) < 0) {
+      setFormValidationError('مبلغ فاکتور خرید نمی‌تواند منفی باشد.');
+      return;
     }
 
-    const currUserOrgId = currentUser?.orgId || 'org-contractor';
-    const currUserName = currentUser
-      ? formatUserDisplayFormal(currentUser, SystemAdminService.getOrganization(currUserOrgId))
-      : 'کاربر سیستم';
+    const currUserOrgId = currentUser.orgId || 'org-contractor';
+    const currUserName = formatUserDisplayFormal(
+      currentUser,
+      SystemAdminService.getOrganization(currUserOrgId),
+    );
 
-    if (editingDocId) {
+    const priorItemMap = new Map<string, MrsMaterialItem>(
+      (existingRec?.items || []).map((oldIt) => [oldIt.id, oldIt]),
+    );
+    const sanitizedItems: MrsMaterialItem[] = items.map((it) => {
+      const prior = priorItemMap.get(it.id);
+      const enforcedQcStatus = canControlQcStatus
+        ? (it.qcStatus || 'PENDING_LAB')
+        : (prior?.qcStatus || 'PENDING_LAB');
+      const enforcedTestSheetNo = canControlQcStatus
+        ? (it.testSheetNo || '')
+        : (prior?.testSheetNo || '');
+      const cleanQty = Math.max(0, Number(it.quantity) || 0);
+      const cleanUnitPrice = Math.max(0, Number(it.unitPrice) || 0);
+      const cleanTotal = Math.max(0, Number(it.totalPrice) || cleanQty * cleanUnitPrice);
+      return {
+        ...it,
+        materialName: normalizeMaterialText(it.materialName),
+        unit: normalizeMaterialText(it.unit),
+        materialType: normalizeMaterialText(it.materialType) || 'سایر',
+        qcStatus: enforcedQcStatus,
+        testSheetNo: enforcedTestSheetNo,
+        quantity: cleanQty,
+        unitPrice: cleanUnitPrice,
+        totalPrice: cleanTotal,
+      };
+    });
+
+    if (editingDocId && existingRec) {
+      const preservedApprovals: Record<string, ApprovalDetail | undefined> = {};
+      for (const roleId of MATERIAL_APPROVAL_ROLE_KEYS) {
+        const key = `${roleId}Approval`;
+        preservedApprovals[key] = canUserApproveMaterialRole(roleId)
+          ? ((mrsForm as any)[key] ?? (existingRec as any)[key])
+          : (existingRec as any)[key];
+      }
       persistMrs((prev) =>
-        prev.map((m) => (m.id === editingDocId ? ({ ...m, ...mrsForm, projectId: selectedProjectId } as MrsRecord) : m)),
+        prev.map((m) => {
+          if (m.id !== editingDocId) return m;
+          if (isQcOnlyEdit) {
+            const incomingById = new Map(sanitizedItems.map((si) => [si.id, si]));
+            const qcUpdatedItems = (m.items || []).map((orig) => {
+              const upd = incomingById.get(orig.id);
+              return upd
+                ? {
+                    ...orig,
+                    qcStatus: upd.qcStatus,
+                    testSheetNo: upd.testSheetNo,
+                  }
+                : orig;
+            });
+            return {
+              ...m,
+              ...preservedApprovals,
+              items: qcUpdatedItems,
+            } as MrsRecord;
+          }
+          return {
+            ...m,
+            ...mrsForm,
+            ...preservedApprovals,
+            items: sanitizedItems,
+            projectId: existingRec.projectId || selectedProjectId,
+            status: existingRec.status,
+            workflowStatus: (existingRec as any).workflowStatus,
+            ownerOrgId: existingRec.ownerOrgId,
+            currentOrgId: existingRec.currentOrgId,
+            assigneeId: (existingRec as any).assigneeId,
+            assigneeName: (existingRec as any).assigneeName,
+            createdById: existingRec.createdById,
+            workflowHistory: existingRec.workflowHistory,
+            isFinalFrozen: existingRec.isFinalFrozen,
+          } as MrsRecord;
+        }),
       );
-      showBanner('قبض ورود مصالح (MRS) با موفقیت ویرایش شد.', 'success');
+      showBanner(
+        isQcOnlyEdit
+          ? 'وضعیت کنترل کیفی (QC) و شماره شیت آزمایش با موفقیت ثبت شد.'
+          : 'قبض ورود مصالح (MRS) با موفقیت ویرایش شد.',
+        'success',
+      );
     } else {
       const newRec: MrsRecord = {
         id: Date.now().toString(),
@@ -1690,14 +1767,10 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         hasInvoiceVoucher: !!mrsForm.hasInvoiceVoucher,
         isOnSitePayable: !!mrsForm.isOnSitePayable,
         targetWbsCode: mrsForm.targetWbsCode,
-        items: items.map((it) => ({
-          ...it,
-          quantity: Number(it.quantity) || 0,
-          unitPrice: Number(it.unitPrice) || 0,
-          totalPrice: Number(it.totalPrice) || (Number(it.quantity) || 0) * (Number(it.unitPrice) || 0),
-        })),
+        linkedMinuteNumber: mrsForm.linkedMinuteNumber || undefined,
+        items: sanitizedItems,
         status: WorkflowStatus.DRAFT,
-        createdById: currentUser?.id || 'admin',
+        createdById: currentUser.id,
         ownerOrgId: currUserOrgId,
         currentOrgId: currUserOrgId,
         workflowHistory: [
@@ -1706,20 +1779,38 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
             timestamp: Date.now(),
             action: 'CREATE',
             toStatus: WorkflowStatus.DRAFT,
-            actorUserId: currentUser?.id || 'admin',
+            actorUserId: currentUser.id,
             actorName: currUserName,
             comment: 'ایجاد پیش‌نویس قبض ورود مصالح و نمونه QC',
           },
         ],
-        contractorExpertApproval: mrsForm.contractorExpertApproval,
-        contractorUnitHeadApproval: mrsForm.contractorUnitHeadApproval,
-        contractorSiteManagerApproval: mrsForm.contractorSiteManagerApproval,
-        consultantExpertApproval: mrsForm.consultantExpertApproval,
-        consultantUnitHeadApproval: mrsForm.consultantUnitHeadApproval,
-        consultantSiteManagerApproval: mrsForm.consultantSiteManagerApproval,
-        employerExpertApproval: mrsForm.employerExpertApproval,
-        employerUnitHeadApproval: mrsForm.employerUnitHeadApproval,
-        employerSiteManagerApproval: mrsForm.employerSiteManagerApproval,
+        contractorExpertApproval: canUserApproveMaterialRole('contractorExpert')
+          ? mrsForm.contractorExpertApproval
+          : { isApproved: false, comment: '' },
+        contractorUnitHeadApproval: canUserApproveMaterialRole('contractorUnitHead')
+          ? mrsForm.contractorUnitHeadApproval
+          : { isApproved: false, comment: '' },
+        contractorSiteManagerApproval: canUserApproveMaterialRole('contractorSiteManager')
+          ? mrsForm.contractorSiteManagerApproval
+          : { isApproved: false, comment: '' },
+        consultantExpertApproval: canUserApproveMaterialRole('consultantExpert')
+          ? mrsForm.consultantExpertApproval
+          : { isApproved: false, comment: '' },
+        consultantUnitHeadApproval: canUserApproveMaterialRole('consultantUnitHead')
+          ? mrsForm.consultantUnitHeadApproval
+          : { isApproved: false, comment: '' },
+        consultantSiteManagerApproval: canUserApproveMaterialRole('consultantSiteManager')
+          ? mrsForm.consultantSiteManagerApproval
+          : { isApproved: false, comment: '' },
+        employerExpertApproval: canUserApproveMaterialRole('employerExpert')
+          ? mrsForm.employerExpertApproval
+          : { isApproved: false, comment: '' },
+        employerUnitHeadApproval: canUserApproveMaterialRole('employerUnitHead')
+          ? mrsForm.employerUnitHeadApproval
+          : { isApproved: false, comment: '' },
+        employerSiteManagerApproval: canUserApproveMaterialRole('employerSiteManager')
+          ? mrsForm.employerSiteManagerApproval
+          : { isApproved: false, comment: '' },
       };
       persistMrs((prev) => [newRec, ...prev]);
       showBanner(`قبض ورود مصالح ${newRec.serialNumber} ثبت شد.`, 'success');
@@ -1730,69 +1821,85 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
   const handleSaveMiv = (e: React.FormEvent) => {
     e.preventDefault();
     setFormValidationError(null);
-    const items = mivForm.items || [];
-    if (items.length === 0 || items.every((i) => !i.materialName?.trim())) {
-      setFormValidationError('حداقل یک ردیف کالای مصرفی باید انتخاب شود.');
+    if (!currentUser) {
+      setFormValidationError('ابتدا باید وارد حساب کاربری خود شوید.');
       return;
     }
 
-    // Strict QC-Gate & Approved Stock validation
-    const requestedTotalsByMat = new Map<string, number>();
-    for (let idx = 0; idx < items.length; idx++) {
-      const it = items[idx];
-      if (!it.materialName?.trim() || Number(it.quantity) <= 0) {
-        setFormValidationError(`در ردیف ${(idx + 1).toLocaleString('fa-IR')}، انتخاب کالا و مقدار خروجی (>0) الزامی است.`);
-        return;
-      }
-      const key = it.materialName.trim().toLowerCase();
-      requestedTotalsByMat.set(key, (requestedTotalsByMat.get(key) || 0) + (Number(it.quantity) || 0));
-    }
-
-    // Check against QC-approved free stock (subtracting pending MIV drafts, adding back this MIV's previous qty if editing)
-    const oldNonRejectedMiv =
-      editingDocId ? projectMiv.find((m) => m.id === editingDocId && !isDocRejected(m)) : undefined;
-
-    for (const [key, reqQty] of requestedTotalsByMat.entries()) {
-      const stockRow = balanceByName.get(key);
-      const oldQtyInThisDoc =
-        oldNonRejectedMiv?.items
-          ?.filter((x) => x.materialName.trim().toLowerCase() === key)
-          .reduce((s, x) => s + (Number(x.quantity) || 0), 0) || 0;
-      const availableApproved = Math.max(
-        0,
-        (stockRow?.remaining || 0) - (stockRow?.pendingMivOut || 0) + oldQtyInThisDoc,
-      );
-      if (reqQty > availableApproved) {
-        const qInfo =
-          stockRow && stockRow.quarantineIn > 0
-            ? ` (توجه: ${stockRow.quarantineIn.toLocaleString('fa-IR')} ${stockRow.unit} در قرنطینه آزمایشگاه است و تا تایید QC قابل خروج نیست)`
-            : '';
+    const existingRec = editingDocId ? mivList.find((m) => m.id === editingDocId) : undefined;
+    if (editingDocId) {
+      if (
+        !existingRec ||
+        (!isSystemAdmin &&
+          (existingRec.isFinalFrozen || !canEdit || !WorkflowService.canEdit(existingRec, currentUser)))
+      ) {
         setFormValidationError(
-          `خطای قفل QC و موجودی انبار: مقدار درخواستی برای «${stockRow?.materialName || key}» (${reqQty.toLocaleString('fa-IR')}) بیشتر از موجودی آزاد قابل برداشت (${availableApproved.toLocaleString('fa-IR')} ${stockRow?.unit || ''}) است.${qInfo}`,
+          existingRec?.isFinalFrozen
+            ? 'این حواله خروج مصالح تایید نهایی و منجمد شده است و قابل ویرایش نیست.'
+            : 'شما مجاز به ویرایش این حواله خروج مصالح نیستید.',
         );
         return;
       }
+    } else if (!canCreate) {
+      setFormValidationError('شما مجاز به صدور حواله خروج مصالح جدید نیستید.');
+      return;
     }
 
-    const currUserOrgId = currentUser?.orgId || 'org-contractor';
-    const currUserName = currentUser
-      ? formatUserDisplayFormal(currentUser, SystemAdminService.getOrganization(currUserOrgId))
-      : 'کاربر سیستم';
+    const items = mivForm.items || [];
+    const mivCheck = validateMivBeforeSave(items, balanceRows, projectMiv, editingDocId);
+    if (!mivCheck.ok) {
+      setFormValidationError(mivCheck.error);
+      return;
+    }
+
+    const currUserOrgId = currentUser.orgId || 'org-contractor';
+    const currUserName = formatUserDisplayFormal(
+      currentUser,
+      SystemAdminService.getOrganization(currUserOrgId),
+    );
 
     const enrichedItems = items.map((it) => {
-      const stock = balanceByName.get((it.materialName || '').trim().toLowerCase());
+      const resolved = resolveInventorySkuForItem(balanceRows, it.materialName, it.unit);
+      const stock = resolved.row;
       return {
         ...it,
-        quantity: Number(it.quantity) || 0,
-        wastageQty: Number(it.wastageQty) || 0,
-        unitPrice: stock?.weightedAvgPrice || it.unitPrice || 0,
+        materialName: stock?.materialName || normalizeMaterialText(it.materialName),
+        materialType: stock?.materialType || it.materialType || '',
+        unit: stock?.unit || normalizeMaterialText(it.unit),
+        quantity: Math.max(0, Number(it.quantity) || 0),
+        wastageQty: Math.max(0, Number(it.wastageQty) || 0),
+        unitPrice: stock?.weightedAvgPrice || Math.max(0, Number(it.unitPrice) || 0),
       };
     });
 
-    if (editingDocId) {
+    if (editingDocId && existingRec) {
+      const preservedMivApprovals: Record<string, ApprovalDetail | undefined> = {};
+      for (const roleId of MATERIAL_APPROVAL_ROLE_KEYS) {
+        const key = `${roleId}Approval`;
+        preservedMivApprovals[key] = canUserApproveMaterialRole(roleId)
+          ? ((mivForm as any)[key] ?? (existingRec as any)[key])
+          : (existingRec as any)[key];
+      }
       persistMiv((prev) =>
         prev.map((m) =>
-          m.id === editingDocId ? ({ ...m, ...mivForm, items: enrichedItems, projectId: selectedProjectId } as MivRecord) : m,
+          m.id === editingDocId
+            ? ({
+                ...m,
+                ...mivForm,
+                ...preservedMivApprovals,
+                items: enrichedItems,
+                projectId: existingRec.projectId || selectedProjectId,
+                status: existingRec.status,
+                workflowStatus: (existingRec as any).workflowStatus,
+                ownerOrgId: existingRec.ownerOrgId,
+                currentOrgId: existingRec.currentOrgId,
+                assigneeId: (existingRec as any).assigneeId,
+                assigneeName: (existingRec as any).assigneeName,
+                createdById: existingRec.createdById,
+                workflowHistory: existingRec.workflowHistory,
+                isFinalFrozen: existingRec.isFinalFrozen,
+              } as MivRecord)
+            : m,
         ),
       );
       showBanner('حواله خروج مصالح (MIV) با موفقیت ویرایش شد.', 'success');
@@ -1811,17 +1918,35 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         items: enrichedItems,
         warehouseManagerApproval: mivForm.warehouseManagerApproval || { isApproved: false, comment: '' },
         siteManagerApproval: mivForm.siteManagerApproval || { isApproved: false, comment: '' },
-        contractorExpertApproval: mivForm.contractorExpertApproval,
-        contractorUnitHeadApproval: mivForm.contractorUnitHeadApproval,
-        contractorSiteManagerApproval: mivForm.contractorSiteManagerApproval,
-        consultantExpertApproval: mivForm.consultantExpertApproval,
-        consultantUnitHeadApproval: mivForm.consultantUnitHeadApproval,
-        consultantSiteManagerApproval: mivForm.consultantSiteManagerApproval,
-        employerExpertApproval: mivForm.employerExpertApproval,
-        employerUnitHeadApproval: mivForm.employerUnitHeadApproval,
-        employerSiteManagerApproval: mivForm.employerSiteManagerApproval,
+        contractorExpertApproval: canUserApproveMaterialRole('contractorExpert')
+          ? mivForm.contractorExpertApproval
+          : { isApproved: false, comment: '' },
+        contractorUnitHeadApproval: canUserApproveMaterialRole('contractorUnitHead')
+          ? mivForm.contractorUnitHeadApproval
+          : { isApproved: false, comment: '' },
+        contractorSiteManagerApproval: canUserApproveMaterialRole('contractorSiteManager')
+          ? mivForm.contractorSiteManagerApproval
+          : { isApproved: false, comment: '' },
+        consultantExpertApproval: canUserApproveMaterialRole('consultantExpert')
+          ? mivForm.consultantExpertApproval
+          : { isApproved: false, comment: '' },
+        consultantUnitHeadApproval: canUserApproveMaterialRole('consultantUnitHead')
+          ? mivForm.consultantUnitHeadApproval
+          : { isApproved: false, comment: '' },
+        consultantSiteManagerApproval: canUserApproveMaterialRole('consultantSiteManager')
+          ? mivForm.consultantSiteManagerApproval
+          : { isApproved: false, comment: '' },
+        employerExpertApproval: canUserApproveMaterialRole('employerExpert')
+          ? mivForm.employerExpertApproval
+          : { isApproved: false, comment: '' },
+        employerUnitHeadApproval: canUserApproveMaterialRole('employerUnitHead')
+          ? mivForm.employerUnitHeadApproval
+          : { isApproved: false, comment: '' },
+        employerSiteManagerApproval: canUserApproveMaterialRole('employerSiteManager')
+          ? mivForm.employerSiteManagerApproval
+          : { isApproved: false, comment: '' },
         status: WorkflowStatus.DRAFT,
-        createdById: currentUser?.id || 'admin',
+        createdById: currentUser.id,
         ownerOrgId: currUserOrgId,
         currentOrgId: currUserOrgId,
         workflowHistory: [
@@ -1830,7 +1955,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
             timestamp: Date.now(),
             action: 'CREATE',
             toStatus: WorkflowStatus.DRAFT,
-            actorUserId: currentUser?.id || 'admin',
+            actorUserId: currentUser.id,
             actorName: currUserName,
             comment: 'ایجاد پیش‌نویس حواله خروج مصالح',
           },
@@ -1845,19 +1970,76 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
   const handleSaveMrv = (e: React.FormEvent) => {
     e.preventDefault();
     setFormValidationError(null);
-    const items = mrvForm.items || [];
-    if (items.length === 0 || items.some((i) => !i.materialName?.trim() || Number(i.quantity) <= 0)) {
-      setFormValidationError('تمامی ردیف‌های برگشتی باید دارای کالا و مقدار معتبر (>0) باشند.');
+    if (!currentUser) {
+      setFormValidationError('ابتدا باید وارد حساب کاربری خود شوید.');
       return;
     }
-    const currUserOrgId = currentUser?.orgId || 'org-contractor';
-    const currUserName = currentUser
-      ? formatUserDisplayFormal(currentUser, SystemAdminService.getOrganization(currUserOrgId))
-      : 'کاربر سیستم';
 
+    const existingRec = editingDocId ? mrvList.find((m) => m.id === editingDocId) : undefined;
     if (editingDocId) {
+      if (
+        !existingRec ||
+        (!isSystemAdmin &&
+          (existingRec.isFinalFrozen || !canEdit || !WorkflowService.canEdit(existingRec, currentUser)))
+      ) {
+        setFormValidationError(
+          existingRec?.isFinalFrozen
+            ? 'این برگ برگشت مصالح تایید نهایی و منجمد شده است و قابل ویرایش نیست.'
+            : 'شما مجاز به ویرایش این برگ برگشت مصالح نیستید.',
+        );
+        return;
+      }
+    } else if (!canCreate) {
+      setFormValidationError('شما مجاز به ثبت برگ برگشت مصالح جدید نیستید.');
+      return;
+    }
+
+    const items = mrvForm.items || [];
+    const mrvCheck = validateMrvBeforeSave(items, balanceRows, projectMrv, editingDocId);
+    if (!mrvCheck.ok) {
+      setFormValidationError(mrvCheck.error);
+      return;
+    }
+    const enrichedMrvItems = items.map((it) => {
+      const resolved = resolveInventorySkuForItem(balanceRows, it.materialName, it.unit);
+      const stock = resolved.row;
+      return {
+        ...it,
+        materialName: stock?.materialName || normalizeMaterialText(it.materialName),
+        materialType: stock?.materialType || it.materialType || '',
+        unit: stock?.unit || normalizeMaterialText(it.unit),
+        quantity: Math.max(0, Number(it.quantity) || 0),
+        unitPrice: stock?.weightedAvgPrice || Math.max(0, Number((it as any).unitPrice) || 0),
+      };
+    });
+
+    const currUserOrgId = currentUser.orgId || 'org-contractor';
+    const currUserName = formatUserDisplayFormal(
+      currentUser,
+      SystemAdminService.getOrganization(currUserOrgId),
+    );
+
+    if (editingDocId && existingRec) {
       persistMrv((prev) =>
-        prev.map((m) => (m.id === editingDocId ? ({ ...m, ...mrvForm, projectId: selectedProjectId } as MrvRecord) : m)),
+        prev.map((m) =>
+          m.id === editingDocId
+            ? ({
+                ...m,
+                ...mrvForm,
+                items: enrichedMrvItems,
+                projectId: existingRec.projectId || selectedProjectId,
+                status: existingRec.status,
+                workflowStatus: (existingRec as any).workflowStatus,
+                ownerOrgId: existingRec.ownerOrgId,
+                currentOrgId: existingRec.currentOrgId,
+                assigneeId: (existingRec as any).assigneeId,
+                assigneeName: (existingRec as any).assigneeName,
+                createdById: existingRec.createdById,
+                workflowHistory: existingRec.workflowHistory,
+                isFinalFrozen: existingRec.isFinalFrozen,
+              } as MrvRecord)
+            : m,
+        ),
       );
       showBanner('برگ برگشت از مصرف (MRV) ویرایش شد.', 'success');
     } else {
@@ -1871,10 +2053,11 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         storageLocation: mrvForm.storageLocation || 'انبار مرکزی کارگاه',
         targetWbsCode: mrvForm.targetWbsCode,
         linkedMivSerial: mrvForm.linkedMivSerial,
+        linkedMinuteNumber: mrvForm.linkedMinuteNumber || undefined,
         reason: mrvForm.reason,
-        items,
+        items: enrichedMrvItems,
         status: WorkflowStatus.DRAFT,
-        createdById: currentUser?.id || 'admin',
+        createdById: currentUser.id,
         ownerOrgId: currUserOrgId,
         currentOrgId: currUserOrgId,
         workflowHistory: [
@@ -1883,7 +2066,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
             timestamp: Date.now(),
             action: 'CREATE',
             toStatus: WorkflowStatus.DRAFT,
-            actorUserId: currentUser?.id || 'admin',
+            actorUserId: currentUser.id,
             actorName: currUserName,
             comment: 'ایجاد برگ برگشت مصالح مازاد به انبار (MRV)',
           },
@@ -1898,32 +2081,80 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
   const handleSaveStocktaking = (e: React.FormEvent) => {
     e.preventDefault();
     setFormValidationError(null);
+    if (!currentUser) {
+      setFormValidationError('ابتدا باید وارد حساب کاربری خود شوید.');
+      return;
+    }
+
+    const existingRec = editingDocId ? stocktakingList.find((s) => s.id === editingDocId) : undefined;
+    if (editingDocId) {
+      if (
+        !existingRec ||
+        (!isSystemAdmin &&
+          (existingRec.isFinalFrozen || !canEdit || !WorkflowService.canEdit(existingRec, currentUser)))
+      ) {
+        setFormValidationError(
+          existingRec?.isFinalFrozen
+            ? 'این صورت‌جلسه انبارگردانی تایید نهایی و منجمد شده است و قابل ویرایش نیست.'
+            : 'شما مجاز به ویرایش این صورت‌جلسه انبارگردانی نیستید.',
+        );
+        return;
+      }
+    } else if (!canCreate) {
+      setFormValidationError('شما مجاز به ثبت صورت‌جلسه انبارگردانی جدید نیستید.');
+      return;
+    }
+
     const items = (stockForm.items || []).filter((i) => i.materialName?.trim());
     if (items.length === 0) {
       setFormValidationError('حداقل یک قلم برای انبارگردانی ثبت کنید.');
       return;
     }
+    for (let idx = 0; idx < items.length; idx++) {
+      const counted = Number(items[idx].countedQty);
+      if (!Number.isFinite(counted) || counted < 0) {
+        setFormValidationError(
+          `در ردیف ${(idx + 1).toLocaleString('fa-IR')} («${items[idx].materialName}»)، مقدار شمارش فیزیکی نمی‌تواند منفی باشد.`,
+        );
+        return;
+      }
+    }
     const normalizedItems = items.map((it) => {
       const book = Number(it.bookQty) || 0;
-      const counted = Number(it.countedQty) || 0;
+      const counted = Math.max(0, Number(it.countedQty) || 0);
       return {
         ...it,
         bookQty: book,
         countedQty: counted,
-        diffQty: Math.round((counted - book) * 1000) / 1000,
+        diffQty: roundQty(counted - book),
       };
     });
 
-    const currUserOrgId = currentUser?.orgId || 'org-contractor';
-    const currUserName = currentUser
-      ? formatUserDisplayFormal(currentUser, SystemAdminService.getOrganization(currUserOrgId))
-      : 'کاربر سیستم';
+    const currUserOrgId = currentUser.orgId || 'org-contractor';
+    const currUserName = formatUserDisplayFormal(
+      currentUser,
+      SystemAdminService.getOrganization(currUserOrgId),
+    );
 
-    if (editingDocId) {
+    if (editingDocId && existingRec) {
       persistStocktaking((prev) =>
         prev.map((s) =>
           s.id === editingDocId
-            ? ({ ...s, ...stockForm, items: normalizedItems, projectId: selectedProjectId } as StocktakingRecord)
+            ? ({
+                ...s,
+                ...stockForm,
+                items: normalizedItems,
+                projectId: existingRec.projectId || selectedProjectId,
+                status: existingRec.status,
+                workflowStatus: (existingRec as any).workflowStatus,
+                ownerOrgId: existingRec.ownerOrgId,
+                currentOrgId: existingRec.currentOrgId,
+                assigneeId: (existingRec as any).assigneeId,
+                assigneeName: (existingRec as any).assigneeName,
+                createdById: existingRec.createdById,
+                workflowHistory: existingRec.workflowHistory,
+                isFinalFrozen: existingRec.isFinalFrozen,
+              } as StocktakingRecord)
             : s,
         ),
       );
@@ -1939,7 +2170,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         description: stockForm.description,
         items: normalizedItems,
         status: WorkflowStatus.DRAFT,
-        createdById: currentUser?.id || 'admin',
+        createdById: currentUser.id,
         ownerOrgId: currUserOrgId,
         currentOrgId: currUserOrgId,
         workflowHistory: [
@@ -1948,7 +2179,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
             timestamp: Date.now(),
             action: 'CREATE',
             toStatus: WorkflowStatus.DRAFT,
-            actorUserId: currentUser?.id || 'admin',
+            actorUserId: currentUser.id,
             actorName: currUserName,
             comment: 'ثبت صورت‌جلسه شمارش فیزیکی و تعدیل انبار',
           },
@@ -1961,9 +2192,65 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
   };
 
   const handleSaveCatalog = () => {
-    const clean = catalogDraft.filter((c) => c.materialName?.trim());
+    setFormValidationError(null);
+    if (!canModifyCatalog) {
+      showBanner('شما مجاز به ویرایش تنظیمات کاتالوگ مصالح نیستید.', 'error');
+      return;
+    }
+    const nonEmpty = catalogDraft.filter((c) => c.materialName?.trim());
+    const seenSkus = new Set<string>();
+    const sanitized: MaterialCatalogSetting[] = [];
+    for (let idx = 0; idx < nonEmpty.length; idx++) {
+      const c = nonEmpty[idx];
+      const rowLabel = (idx + 1).toLocaleString('fa-IR');
+      const unitClean = normalizeMaterialText(c.unit) || 'واحد';
+      const sku = makeMaterialSkuKey(c.materialName, unitClean);
+      if (seenSkus.has(sku)) {
+        setFormValidationError(
+          `ردیف ${rowLabel} («${c.materialName} — ${unitClean}») در کاتالوگ تکراری است.`,
+        );
+        return;
+      }
+      seenSkus.add(sku);
+      const minStock = Number(c.minStockLevel || 0);
+      const boqQty = Number(c.estimatedBoqQty || 0);
+      const wastagePct = Number(c.wastageLimitPercent || 0);
+      const stdPrice = Number(c.standardUnitPrice || 0);
+      const rawBomCoef =
+        c.bomCoefficient !== undefined && String(c.bomCoefficient).trim() !== ''
+          ? Number(c.bomCoefficient)
+          : 1;
+      if (minStock < 0 || boqQty < 0 || stdPrice < 0 || wastagePct < 0 || wastagePct > 100) {
+        setFormValidationError(
+          `در ردیف ${rowLabel}، مقادیر حداقل موجودی، برآورد و بهای معیار باید غیرمنفی و درصد پرت مجاز بین ۰ تا ۱۰۰ باشد.`,
+        );
+        return;
+      }
+      if (!Number.isFinite(rawBomCoef) || rawBomCoef <= 0) {
+        setFormValidationError(
+          `در ردیف ${rowLabel}، ضریب مصرف برآورد (BOM Coefficient) باید بزرگ‌تر از صفر باشد.`,
+        );
+        return;
+      }
+      const cleanBoqCodes = Array.isArray(c.linkedBoqCodes)
+        ? Array.from(new Set(c.linkedBoqCodes.map((x) => String(x).trim()).filter(Boolean)))
+        : undefined;
+      sanitized.push({
+        ...c,
+        projectId: selectedProjectId,
+        materialName: normalizeMaterialText(c.materialName),
+        materialType: normalizeMaterialText(c.materialType) || 'سایر',
+        unit: unitClean,
+        minStockLevel: minStock,
+        estimatedBoqQty: boqQty,
+        linkedBoqCodes: cleanBoqCodes && cleanBoqCodes.length > 0 ? cleanBoqCodes : undefined,
+        bomCoefficient: rawBomCoef,
+        wastageLimitPercent: wastagePct,
+        standardUnitPrice: stdPrice,
+      });
+    }
     const others = catalogSettings.filter((c) => c.projectId !== selectedProjectId);
-    persistCatalog([...others, ...clean.map((c) => ({ ...c, projectId: selectedProjectId }))]);
+    persistCatalog([...others, ...sanitized]);
     setFormModalType(null);
     showBanner('تنظیمات آستانه هشدار، پرت مجاز و برآورد مصالح ذخیره شد.', 'success');
   };
@@ -2010,6 +2297,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
           'بهای واحد': it.unitPrice || 0,
           'مبلغ کل': it.totalPrice || 0,
           'کد WBS': it.wbsCode || rec.targetWbsCode || '',
+          'صورت‌جلسه مرتبط': rec.linkedMinuteNumber || '',
           'وضعیت گردش کار': WorkflowService.getStatusLabel(rec),
         });
       });
@@ -2025,6 +2313,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
           'تحویل‌گیرنده': rec.requestedBy,
           'محل مصرف': rec.location,
           'مجوز کار PTW': rec.linkedPermitNumber || '',
+          'صورت‌جلسه مرتبط': rec.linkedMinuteNumber || '',
           'شرح کالا': it.materialName,
           'مقدار خروج': it.quantity,
           'واحد': it.unit,
@@ -2060,6 +2349,14 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
   };
 
   // --- Workflow Action Button Helper on Cards/Rows ---
+  const canDeleteRecordDoc = (item: any): boolean => {
+    if (!currentUser) return false;
+    if (isSystemAdmin) return true;
+    if (item?.isFinalFrozen) return false;
+    if (propCanDelete === false || !hasTechDeletePerm) return false;
+    return WorkflowService.canDelete(item, currentUser);
+  };
+
   const renderWorkflowControls = (
     item: any,
     onEditClick: () => void,
@@ -2067,34 +2364,15 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
     onPrintClick?: () => void,
     printTitle?: string,
   ) => {
-    const st = WorkflowService.getStatus(item);
     const isFrozen = !!item?.isFinalFrozen;
-
-    // Comprehensive per-document delete eligibility:
-    // - SYSTEM_ADMIN can always delete any document
-    // - WorkflowService.canDelete handles org authorities, assignees & module permissions
-    // - Any creator / same-org user / user with Technical Office delete permission can delete DRAFT or REJECTED documents
-    const isSysAdmin = currentUser?.role === 'SYSTEM_ADMIN';
-    const wfCanDelete = currentUser ? WorkflowService.canDelete(item, currentUser) : true;
-    const isCreator =
-      !currentUser ||
-      !item?.createdById ||
-      item.createdById === currentUser.id;
-    const isSameOrg =
-      !currentUser?.orgId ||
-      !item?.ownerOrgId ||
-      item.ownerOrgId === currentUser.orgId ||
-      item.currentOrgId === currentUser.orgId;
-    const hasModuleDeletePerm = currentUser
-      ? SystemAdminService.checkPermission(currentUser.id, ModuleId.TECHNICAL_OFFICE, 'delete')
-      : true;
-    const isEditableStage = st === WorkflowStatus.DRAFT || st === WorkflowStatus.REJECTED;
-    const canDeleteDoc =
-      propCanDelete === false && !isSysAdmin
-        ? false
-        : isSysAdmin ||
-          wfCanDelete ||
-          (!isFrozen && isEditableStage && (isCreator || isSameOrg || canDelete || hasModuleDeletePerm));
+    const canEditDoc = !currentUser
+      ? false
+      : isSystemAdmin
+        ? true
+        : !isFrozen &&
+          ((canEdit && WorkflowService.canEdit(item, currentUser)) ||
+            ('entryDate' in item && canOpenMrsForQcOnly(item)));
+    const canDeleteDoc = canDeleteRecordDoc(item);
 
     return (
       <div className="flex flex-col items-end justify-center gap-1.5" onClick={(e) => e.stopPropagation()}>
@@ -2123,7 +2401,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
           >
             <ScrollText size={14} />
           </button>
-          {canEdit && !isFrozen && isEditableStage && (
+          {canEditDoc && (
             <button
               type="button"
               onClick={onEditClick}
@@ -2229,7 +2507,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
           {activeGroup.roles.map((role) => {
             const key = `${role.id}Approval`;
             const data: ApprovalDetail = docForm?.[key] || { isApproved: false, comment: '' };
-            const isAllowed = canUserApproveMaterialRole(role.id);
+            const isAllowed = canUserApproveMaterialRole(role.id) && (!docForm?.isFinalFrozen || isSystemAdmin);
             const showYourRoleTag = isAllowed && currentUser?.role !== 'SYSTEM_ADMIN';
             return (
               <div
@@ -2427,8 +2705,12 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
               <span className="text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-100">
                 با فاکتور: {Math.round(financialStats.invoicedInboundValue).toLocaleString('fa-IR')}
               </span>
-              <span className="text-stone-600 bg-stone-100 px-2 py-0.5 rounded-md">
-                پای‌کار: {Math.round(financialStats.totalOnSiteRemainingValue).toLocaleString('fa-IR')}
+              <span
+                className="text-amber-800 bg-amber-50 px-2 py-0.5 rounded-md border border-amber-200"
+                title={`ارزش کل مصالح پای‌کار باقی‌مانده: ${Math.round(financialStats.totalOnSiteRemainingValue).toLocaleString('fa-IR')} ریال | سقف ماده ۳۷ (${(financialStats.onSitePayablePercent ?? 70).toLocaleString('fa-IR')}٪): ${Math.round(financialStats.totalOnSitePayableCeiling ?? 0).toLocaleString('fa-IR')} ریال`}
+              >
+                پای‌کار ({(financialStats.onSitePayablePercent ?? 70).toLocaleString('fa-IR')}٪ م۳۷):{' '}
+                {Math.round(financialStats.totalOnSitePayableCeiling ?? financialStats.totalOnSiteRemainingValue).toLocaleString('fa-IR')}
               </span>
             </div>
           </div>
@@ -2615,7 +2897,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
               </>
             )}
 
-            {(activeSubTab === 'MRS' || activeSubTab === 'MIV') && (
+            {(activeSubTab === 'MRS' || activeSubTab === 'MIV' || activeSubTab === 'MRV_STOCK') && (
               <select
                 value={filterWorkflowStatus}
                 onChange={(e) => setFilterWorkflowStatus(e.target.value)}
@@ -2624,10 +2906,13 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                 <option value="ALL">همه وضعیت‌های گردش کار</option>
                 <option value={WorkflowStatus.DRAFT}>پیش‌نویس</option>
                 <option value={WorkflowStatus.IN_REVIEW}>در بررسی پیمانکار</option>
-                <option value={WorkflowStatus.APPROVED_INTERNAL}>تایید داخلی</option>
+                <option value={WorkflowStatus.APPROVED_INTERNAL}>تایید داخلی پیمانکار</option>
                 <option value={WorkflowStatus.SENT_TO_CONSULTANT}>ارسال به مشاور</option>
+                <option value={WorkflowStatus.IN_CONSULTANT_REVIEW}>در بررسی مشاور</option>
                 <option value={WorkflowStatus.APPROVED_BY_CONSULTANT}>تایید مشاور</option>
-                <option value={WorkflowStatus.APPROVED_BY_EMPLOYER}>تایید نهایی</option>
+                <option value={WorkflowStatus.SENT_TO_EMPLOYER}>ارسال به کارفرما</option>
+                <option value={WorkflowStatus.IN_EMPLOYER_REVIEW}>در بررسی کارفرما</option>
+                <option value={WorkflowStatus.APPROVED_BY_EMPLOYER}>تایید نهایی / منجمد</option>
                 <option value={WorkflowStatus.REJECTED}>عودت / رد</option>
               </select>
             )}
@@ -2725,6 +3010,12 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                                 مشمول پای‌کار
                               </span>
                             )}
+                            {rec.linkedMinuteNumber && (
+                              <span className="mt-1 mr-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800 text-[9px] font-black">
+                                <ScrollText size={10} />
+                                ص.ج: {rec.linkedMinuteNumber}
+                              </span>
+                            )}
                           </td>
                           <td className="p-3.5 align-top">
                             <div className="space-y-1.5">
@@ -2816,10 +3107,23 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                               rec,
                               () => openMrsForm(rec),
                               () => {
+                                if (!canDeleteRecordDoc(rec)) {
+                                  showBanner(
+                                    rec.isFinalFrozen
+                                      ? 'سند تایید نهایی و منجمد شده قابل حذف نیست.'
+                                      : 'شما مجاز به حذف این سند نیستید.',
+                                    'error',
+                                  );
+                                  return;
+                                }
                                 setDeleteConfirmTarget({
                                   docTypeLabel: 'قبض ورود مصالح (MRS)',
                                   serialNumber: rec.serialNumber || rec.id,
                                   onConfirm: () => {
+                                    if (!canDeleteRecordDoc(rec)) {
+                                      showBanner('شما مجاز به حذف این سند نیستید.', 'error');
+                                      return;
+                                    }
                                     persistMrs((prev) => prev.filter((x) => x.id !== rec.id));
                                     DocumentCascadeService.cascadeOnMrsDeleted(
                                       rec.projectId || selectedProjectId || '',
@@ -2945,6 +3249,12 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                               WBS: {rec.targetWbsCode}
                             </span>
                           )}
+                          {rec.linkedMinuteNumber && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-black">
+                              <ScrollText size={11} />
+                              ص.ج: {rec.linkedMinuteNumber}
+                            </span>
+                          )}
                         </td>
                         <td className="p-3.5 text-center align-middle">
                           <div className="flex flex-col items-center gap-1">
@@ -2963,10 +3273,23 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                             rec,
                             () => openMivForm(rec),
                             () => {
+                              if (!canDeleteRecordDoc(rec)) {
+                                showBanner(
+                                  rec.isFinalFrozen
+                                    ? 'سند تایید نهایی و منجمد شده قابل حذف نیست.'
+                                    : 'شما مجاز به حذف این سند نیستید.',
+                                  'error',
+                                );
+                                return;
+                              }
                               setDeleteConfirmTarget({
                                 docTypeLabel: 'حواله خروج مصالح (MIV)',
                                 serialNumber: rec.serialNumber || rec.id,
                                 onConfirm: () => {
+                                  if (!canDeleteRecordDoc(rec)) {
+                                    showBanner('شما مجاز به حذف این سند نیستید.', 'error');
+                                    return;
+                                  }
                                   persistMiv((prev) => prev.filter((x) => x.id !== rec.id));
                                   DocumentCascadeService.afterDocumentDeleted({
                                     projectId: rec.projectId || selectedProjectId || undefined,
@@ -3008,7 +3331,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                   }`}
                 >
                   <RotateCcw size={14} />
-                  <span>برگ برگشت از مصرف به انبار (MRV) — {projectMrv.length.toLocaleString('fa-IR')}</span>
+                  <span>برگ برگشت از مصرف به انبار (MRV) — {filteredMrv.length.toLocaleString('fa-IR')}{filteredMrv.length !== projectMrv.length ? ` از ${projectMrv.length.toLocaleString('fa-IR')}` : ''}</span>
                 </button>
                 <button
                   type="button"
@@ -3020,7 +3343,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                   }`}
                 >
                   <ClipboardList size={14} />
-                  <span>صورت‌جلسات انبارگردانی و تعدیل موجودی — {projectStocktaking.length.toLocaleString('fa-IR')}</span>
+                  <span>صورت‌جلسات انبارگردانی و تعدیل موجودی — {filteredStocktaking.length.toLocaleString('fa-IR')}{filteredStocktaking.length !== projectStocktaking.length ? ` از ${projectStocktaking.length.toLocaleString('fa-IR')}` : ''}</span>
                 </button>
               </div>
               {canCreate && (
@@ -3036,9 +3359,11 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
             </div>
 
             {extraDocMode === 'MRV' ? (
-              projectMrv.length === 0 ? (
+              filteredMrv.length === 0 ? (
                 <div className="py-14 text-center text-stone-400 text-sm font-black">
-                  هیچ برگ برگشت از مصرفی (MRV) ثبت نشده است. مصالح مازاد جبهه‌های کاری از این بخش به موجودی آزاد انبار برمی‌گردند.
+                  {projectMrv.length === 0
+                    ? 'هیچ برگ برگشت از مصرفی (MRV) ثبت نشده است. مصالح مازاد جبهه‌های کاری از این بخش به موجودی آزاد انبار برمی‌گردند.'
+                    : 'هیچ برگ برگشت از مصرفی (MRV) با فیلتر فعلی یافت نشد.'}
                 </div>
               ) : (
                 <div className="overflow-x-auto rounded-2xl border border-[#e5ded0]">
@@ -3054,7 +3379,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#ece5d8]">
-                      {projectMrv.map((rec, i) => {
+                      {filteredMrv.map((rec, i) => {
                         const isHighlighted = highlightedRecordId === rec.id;
                         const isUnread = Boolean(unreadRecordIds?.has(String(rec.id)));
                         return (
@@ -3089,6 +3414,11 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                                 عطف به MIV: {rec.linkedMivSerial}
                               </div>
                             )}
+                            {rec.linkedMinuteNumber && (
+                              <div className="text-[10px] text-sky-700 font-bold mt-0.5">
+                                ص.ج مرتبط: {rec.linkedMinuteNumber}
+                              </div>
+                            )}
                           </td>
                           <td className="p-3.5 font-bold">
                             <div className="text-stone-900">{rec.returnedBy}</div>
@@ -3120,10 +3450,23 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                               rec,
                               () => openMrvForm(rec),
                               () => {
+                                if (!canDeleteRecordDoc(rec)) {
+                                  showBanner(
+                                    rec.isFinalFrozen
+                                      ? 'سند تایید نهایی و منجمد شده قابل حذف نیست.'
+                                      : 'شما مجاز به حذف این سند نیستید.',
+                                    'error',
+                                  );
+                                  return;
+                                }
                                 setDeleteConfirmTarget({
                                   docTypeLabel: 'برگ برگشت مصالح (MRV)',
                                   serialNumber: rec.serialNumber || rec.id,
                                   onConfirm: () => {
+                                    if (!canDeleteRecordDoc(rec)) {
+                                      showBanner('شما مجاز به حذف این سند نیستید.', 'error');
+                                      return;
+                                    }
                                     persistMrv((prev) => prev.filter((x) => x.id !== rec.id));
                                     DocumentCascadeService.afterDocumentDeleted({
                                       projectId: rec.projectId || selectedProjectId || undefined,
@@ -3147,9 +3490,11 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                   </table>
                 </div>
               )
-            ) : projectStocktaking.length === 0 ? (
+            ) : filteredStocktaking.length === 0 ? (
               <div className="py-14 text-center text-stone-400 text-sm font-black">
-                هیچ سند انبارگردانی ثبت نشده است. با ثبت انبارگردانی، اختلاف شمارش فیزیکی و مانده دفتری پس از تایید، تراز انبار را به‌روز می‌کند.
+                {projectStocktaking.length === 0
+                  ? 'هیچ سند انبارگردانی ثبت نشده است. با ثبت انبارگردانی، اختلاف شمارش فیزیکی و مانده دفتری پس از تایید، تراز انبار را به‌روز می‌کند.'
+                  : 'هیچ سند انبارگردانی با فیلتر فعلی یافت نشد.'}
               </div>
             ) : (
               <div className="overflow-x-auto rounded-2xl border border-[#e5ded0]">
@@ -3165,7 +3510,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#ece5d8]">
-                    {projectStocktaking.map((rec, i) => {
+                    {filteredStocktaking.map((rec, i) => {
                       const isHighlighted = highlightedRecordId === rec.id;
                       const isUnread = Boolean(unreadRecordIds?.has(String(rec.id)));
                       return (
@@ -3240,10 +3585,23 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                             rec,
                             () => openStocktakingForm(rec),
                             () => {
+                              if (!canDeleteRecordDoc(rec)) {
+                                showBanner(
+                                  rec.isFinalFrozen
+                                    ? 'سند تایید نهایی و منجمد شده قابل حذف نیست.'
+                                    : 'شما مجاز به حذف این سند نیستید.',
+                                  'error',
+                                );
+                                return;
+                              }
                               setDeleteConfirmTarget({
                                 docTypeLabel: 'صورت‌جلسه انبارگردانی',
                                 serialNumber: rec.serialNumber || rec.id,
                                 onConfirm: () => {
+                                  if (!canDeleteRecordDoc(rec)) {
+                                    showBanner('شما مجاز به حذف این سند نیستید.', 'error');
+                                    return;
+                                  }
                                   persistStocktaking((prev) => prev.filter((x) => x.id !== rec.id));
                                   DocumentCascadeService.afterDocumentDeleted({
                                     projectId: rec.projectId || selectedProjectId || undefined,
@@ -3319,8 +3677,20 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                                   <span>| نقطه سفارش: {row.minStockLevel.toLocaleString('fa-IR')}</span>
                                 )}
                                 {bomPct !== null && (
-                                  <span className={bomPct > 100 ? 'text-rose-600 font-black' : 'text-sky-700'}>
+                                  <span
+                                    className={bomPct > 100 ? 'text-rose-600 font-black' : 'text-sky-700'}
+                                    title={
+                                      row.boqSource === 'LINKED_BOQ'
+                                        ? 'استخراج‌شده از کدهای برآورد BOQ متصل'
+                                        : row.boqSource === 'AUTO_ESTIMATE'
+                                          ? 'تطبیق خودکار از جدول برآورد پیمان'
+                                          : 'ثبت‌شده در کاتالوگ مصالح'
+                                    }
+                                  >
                                     | مصرف به برآورد: {bomPct.toLocaleString('fa-IR')}٪
+                                    {typeof row.boqVarianceQty === 'number' && row.estimatedBoqQty > 0
+                                      ? ` (${row.boqVarianceQty < 0 ? `اضافه‌مصرف ${Math.abs(row.boqVarianceQty).toLocaleString('fa-IR')}` : `مانده ${row.boqVarianceQty.toLocaleString('fa-IR')}`})`
+                                      : ''}
                                   </span>
                                 )}
                                 {row.onSiteEligible && (
@@ -3451,62 +3821,68 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                                     <div className="overflow-x-auto">
                                       <table className="w-full text-right border-collapse text-[11px]">
                                         <thead className="bg-[#faf8f4] text-stone-600 font-black border-b border-[#e5ded0]">
-                                          <tr>
-                                            <th className="p-2">تاریخ</th>
-                                            <th className="p-2">نوع سند</th>
-                                            <th className="p-2">شماره سند</th>
-                                            <th className="p-2">تامین‌کننده / مصرف‌کننده / محل</th>
-                                            <th className="p-2 text-center">WBS</th>
-                                            <th className="p-2 text-center">وارده / صادره</th>
-                                            <th className="p-2 text-center">مانده لحظه‌ای</th>
-                                            <th className="p-2">وضعیت / ملاحظات</th>
-                                          </tr>
-                                        </thead>
-                                        <tbody className="divide-y divide-[#ece5d8]">
-                                          {row.kardex.map((k) => (
-                                            <tr key={k.id} className="hover:bg-[#faf8f4]/60">
-                                              <td className="p-2 font-bold text-stone-600">{k.date}</td>
-                                              <td className="p-2">
-                                                <span
-                                                  className={`px-2 py-0.5 rounded text-[10px] font-black ${
-                                                    k.docType === 'MRS'
-                                                      ? 'bg-emerald-50 text-emerald-700'
-                                                      : k.docType === 'MIV'
-                                                        ? 'bg-amber-50 text-amber-800'
-                                                        : k.docType === 'MRV'
-                                                          ? 'bg-sky-50 text-sky-700'
-                                                          : 'bg-purple-50 text-purple-700'
+                                            <tr>
+                                              <th className="p-2">تاریخ</th>
+                                              <th className="p-2">نوع سند</th>
+                                              <th className="p-2">شماره سند</th>
+                                              <th className="p-2">تامین‌کننده / مصرف‌کننده / محل</th>
+                                              <th className="p-2 text-center">WBS</th>
+                                              <th className="p-2 text-center">وارده / صادره</th>
+                                              <th className="p-2 text-center">بهای موزون واحد</th>
+                                              <th className="p-2 text-center">مانده لحظه‌ای</th>
+                                              <th className="p-2">وضعیت / ملاحظات</th>
+                                            </tr>
+                                          </thead>
+                                          <tbody className="divide-y divide-[#ece5d8]">
+                                            {row.kardex.map((k) => (
+                                              <tr key={k.id} className="hover:bg-[#faf8f4]/60">
+                                                <td className="p-2 font-bold text-stone-600">{k.date}</td>
+                                                <td className="p-2">
+                                                  <span
+                                                    className={`px-2 py-0.5 rounded text-[10px] font-black ${
+                                                      k.docType === 'MRS'
+                                                        ? 'bg-emerald-50 text-emerald-700'
+                                                        : k.docType === 'MIV'
+                                                          ? 'bg-amber-50 text-amber-800'
+                                                          : k.docType === 'MRV'
+                                                            ? 'bg-sky-50 text-sky-700'
+                                                            : 'bg-purple-50 text-purple-700'
+                                                    }`}
+                                                  >
+                                                    {k.docType}
+                                                  </span>
+                                                </td>
+                                                <td className="p-2 font-mono font-black">{k.serialNumber}</td>
+                                                <td className="p-2 font-bold text-stone-800">{k.partyOrLocation}</td>
+                                                <td className="p-2 text-center font-mono text-stone-500">
+                                                  {k.wbsCode || '---'}
+                                                </td>
+                                                <td
+                                                  className={`p-2 text-center font-black tabular-nums ${
+                                                    k.deltaQty > 0
+                                                      ? 'text-emerald-700'
+                                                      : k.deltaQty < 0
+                                                        ? 'text-amber-700'
+                                                        : 'text-sky-600'
                                                   }`}
                                                 >
-                                                  {k.docType}
-                                                </span>
-                                              </td>
-                                              <td className="p-2 font-mono font-black">{k.serialNumber}</td>
-                                              <td className="p-2 font-bold text-stone-800">{k.partyOrLocation}</td>
-                                              <td className="p-2 text-center font-mono text-stone-500">
-                                                {k.wbsCode || '---'}
-                                              </td>
-                                              <td
-                                                className={`p-2 text-center font-black tabular-nums ${
-                                                  k.deltaQty > 0
-                                                    ? 'text-emerald-700'
-                                                    : k.deltaQty < 0
-                                                      ? 'text-amber-700'
-                                                      : 'text-sky-600'
-                                                }`}
-                                              >
-                                                {k.deltaQty > 0 ? `+${k.deltaQty}` : k.deltaQty} {k.unit}
-                                              </td>
-                                              <td className="p-2 text-center font-black text-stone-900 tabular-nums">
-                                                {k.runningBalance.toLocaleString('fa-IR')} {k.unit}
-                                              </td>
-                                              <td className="p-2 text-stone-500 font-bold">
-                                                {k.statusLabel}
-                                                {k.remarks ? ` (${k.remarks})` : ''}
-                                              </td>
-                                            </tr>
-                                          ))}
-                                        </tbody>
+                                                  {k.deltaQty > 0 ? `+${k.deltaQty}` : k.deltaQty} {k.unit}
+                                                </td>
+                                                <td className="p-2 text-center font-mono font-bold text-stone-600 tabular-nums">
+                                                  {k.unitPrice && k.unitPrice > 0
+                                                    ? Math.round(k.unitPrice).toLocaleString('fa-IR')
+                                                    : '---'}
+                                                </td>
+                                                <td className="p-2 text-center font-black text-stone-900 tabular-nums">
+                                                  {k.runningBalance.toLocaleString('fa-IR')} {k.unit}
+                                                </td>
+                                                <td className="p-2 text-stone-500 font-bold">
+                                                  {k.statusLabel}
+                                                  {k.remarks ? ` (${k.remarks})` : ''}
+                                                </td>
+                                              </tr>
+                                            ))}
+                                          </tbody>
                                       </table>
                                     </div>
                                   )}
@@ -3561,6 +3937,12 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
             </div>
 
             <div className="p-6 overflow-y-auto space-y-5 flex-1">
+              {isQcOnlyEditMode && (
+                <div className="p-3.5 rounded-2xl bg-sky-50 border border-sky-200 text-sky-900 text-xs font-bold flex items-center gap-2">
+                  <ShieldCheck size={16} className="shrink-0 text-sky-600" />
+                  <span>حالت بازبینی و آزادسازی کنترل کیفی (QC): مشخصات تعدادی و مالی قفل هستند و شما مجاز به تغییر وضعیت کیفی (QC)، شماره شیت آزمایش و تایید رده سازمانی خود هستید.</span>
+                </div>
+              )}
               {formValidationError && (
                 <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-black flex items-center gap-2">
                   <AlertTriangle size={16} className="shrink-0" />
@@ -3672,6 +4054,27 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                     className="w-full px-3 py-2 rounded-xl bg-white border border-[#e5ded0] text-xs font-mono font-black text-stone-900 outline-none"
                   />
                 </div>
+                <div>
+                  <label className="text-[10px] font-black text-stone-500 block mb-1">صورت‌جلسه اجرایی مرتبط</label>
+                  <select
+                    value={mrsForm.linkedMinuteNumber || ''}
+                    onChange={(e) => setMrsForm((p) => ({ ...p, linkedMinuteNumber: e.target.value }))}
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#e5ded0] text-xs font-bold text-stone-800 outline-none"
+                  >
+                    <option value="">بدون اتصال به صورت‌جلسه</option>
+                    {mrsForm.linkedMinuteNumber &&
+                      !projectMinutes.some((pm) => pm.number === mrsForm.linkedMinuteNumber) && (
+                        <option value={mrsForm.linkedMinuteNumber}>
+                          صورت‌جلسه {mrsForm.linkedMinuteNumber}
+                        </option>
+                      )}
+                    {projectMinutes.map((pm) => (
+                      <option key={pm.id} value={pm.number}>
+                        ص.ج {pm.number} — {pm.description || pm.location || pm.date}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-4 px-2">
@@ -3716,7 +4119,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                             quantity: 0,
                             unit: 'کیسه',
                             supplier: mrsForm.supplierName || '',
-                            qcStatus: 'APPROVED',
+                            qcStatus: 'PENDING_LAB',
                             testSheetNo: '',
                             batchOrHeatNo: '',
                             unitPrice: 0,
@@ -3786,7 +4189,10 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                                 minWidthClass="min-w-[140px]"
                                 className="bg-white border border-[#e5ded0] font-black text-stone-900 focus:border-amber-500"
                                 onChange={(val) => {
-                                  const existing = balanceByName.get(val.trim().toLowerCase());
+                                  const resolved = resolveInventorySkuForItem(balanceRows, val, row.unit);
+                                  const existing =
+                                    resolved.row ||
+                                    (resolved.matchingRows.length === 1 ? resolved.matchingRows[0] : undefined);
                                   if (existing) {
                                     updateRow({
                                       materialName: val,
@@ -3832,26 +4238,35 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                             </td>
                             <td className="p-1.5 text-center">
                               <select
-                                value={row.qcStatus || 'APPROVED'}
+                                disabled={!canControlQcStatus}
+                                title={
+                                  canControlQcStatus
+                                    ? 'تغییر وضعیت کنترل کیفی مصالح'
+                                    : 'صلاحیت تغییر وضعیت کنترل کیفی و آزادسازی مصالح منحصراً در اختیار مهندس مشاور / کارفرما یا واحد کنترل کیفیت است'
+                                }
+                                value={row.qcStatus || 'PENDING_LAB'}
                                 onChange={(e) => updateRow({ qcStatus: e.target.value as any })}
                                 className={`px-2 py-1.5 rounded-lg border text-[10px] font-black outline-none ${
-                                  MATERIAL_QC_STATUS_CONFIG[row.qcStatus || 'APPROVED']?.bg
-                                } ${MATERIAL_QC_STATUS_CONFIG[row.qcStatus || 'APPROVED']?.text} ${
-                                  MATERIAL_QC_STATUS_CONFIG[row.qcStatus || 'APPROVED']?.border
+                                  !canControlQcStatus ? 'opacity-80 cursor-not-allowed' : 'cursor-pointer'
+                                } ${
+                                  MATERIAL_QC_STATUS_CONFIG[row.qcStatus || 'PENDING_LAB']?.bg
+                                } ${MATERIAL_QC_STATUS_CONFIG[row.qcStatus || 'PENDING_LAB']?.text} ${
+                                  MATERIAL_QC_STATUS_CONFIG[row.qcStatus || 'PENDING_LAB']?.border
                                 }`}
                               >
+                                <option value="PENDING_LAB">قرنطینه (آزمایشگاه)</option>
                                 <option value="APPROVED">تایید کیفی</option>
                                 <option value="CONDITIONAL">تایید مشروط</option>
-                                <option value="PENDING_LAB">قرنطینه (آزمایشگاه)</option>
                                 <option value="REJECTED">مردود کیفی</option>
                               </select>
                             </td>
                             <td className="p-1.5 text-center">
                               <AutoWidthInput
+                                disabled={!canControlQcStatus}
                                 value={row.testSheetNo}
-                                placeholder="شیت آزمایش"
+                                placeholder={canControlQcStatus ? 'شیت آزمایش' : 'ثبت توسط QC'}
                                 minWidthClass="min-w-[80px]"
-                                className="bg-[#faf8f4] border border-[#e5ded0] font-mono text-center text-stone-700 focus:border-amber-500"
+                                className="bg-[#faf8f4] border border-[#e5ded0] font-mono text-center text-stone-700 focus:border-amber-500 disabled:opacity-70 disabled:cursor-not-allowed"
                                 onChange={(val) => updateRow({ testSheetNo: val })}
                               />
                             </td>
@@ -4041,6 +4456,35 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                   </select>
                 </div>
                 <div>
+                  <label className="text-[10px] font-black text-stone-500 block mb-1">صورت‌جلسه اجرایی مرتبط</label>
+                  <select
+                    value={mivForm.linkedMinuteNumber || ''}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      const matchedMin = projectMinutes.find((pm) => pm.number === val);
+                      setMivForm((p) => ({
+                        ...p,
+                        linkedMinuteNumber: val,
+                        location: p.location || matchedMin?.location || '',
+                      }));
+                    }}
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#e5ded0] text-xs font-bold text-stone-800 outline-none"
+                  >
+                    <option value="">بدون اتصال به صورت‌جلسه</option>
+                    {mivForm.linkedMinuteNumber &&
+                      !projectMinutes.some((pm) => pm.number === mivForm.linkedMinuteNumber) && (
+                        <option value={mivForm.linkedMinuteNumber}>
+                          صورت‌جلسه {mivForm.linkedMinuteNumber}
+                        </option>
+                      )}
+                    {projectMinutes.map((pm) => (
+                      <option key={pm.id} value={pm.number}>
+                        ص.ج {pm.number} — {pm.description || pm.location || pm.date}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
                   <label className="text-[10px] font-black text-stone-500 block mb-1">کد WBS / بسته کاری</label>
                   <input
                     list="materials-wbs-datalist"
@@ -4111,19 +4555,28 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                     </thead>
                     <tbody className="divide-y divide-[#ece5d8]">
                       {(mivForm.items || []).map((row, idx) => {
-                        const rowMatKey = (row.materialName || '').trim().toLowerCase();
-                        const stock = balanceByName.get(rowMatKey);
+                        const resolvedSku = resolveInventorySkuForItem(
+                          balanceRows,
+                          row.materialName,
+                          row.unit,
+                        );
+                        const stock = resolvedSku.row;
                         const prevEditedRec =
                           editingDocId ? projectMiv.find((m) => m.id === editingDocId && !isDocRejected(m)) : undefined;
                         const ownPriorQty =
-                          prevEditedRec?.items
-                            ?.filter((x) => (x.materialName || '').trim().toLowerCase() === rowMatKey)
-                            .reduce((s, x) => s + (Number(x.quantity) || 0), 0) || 0;
+                          stock && prevEditedRec?.items
+                            ? prevEditedRec.items
+                                .filter(
+                                  (x) =>
+                                    makeMaterialSkuKey(x.materialName, x.unit || stock.unit) === stock.key,
+                                )
+                                .reduce((s, x) => s + (Number(x.quantity) || 0), 0)
+                            : 0;
                         const maxFree = stock
-                          ? Math.max(0, stock.remaining - stock.pendingMivOut + ownPriorQty)
+                          ? Math.max(0, roundQty(stock.remaining - stock.pendingMivOut + ownPriorQty))
                           : 0;
-                        const postRemaining = maxFree - (Number(row.quantity) || 0);
-                        const overLimit = row.materialName && Number(row.quantity) > maxFree;
+                        const postRemaining = roundQty(maxFree - (Number(row.quantity) || 0));
+                        const overLimit = Boolean(row.materialName && Number(row.quantity) > maxFree);
 
                         const updateRow = (patch: Partial<MivMaterialItem>) => {
                           setMivForm((prev) => ({
@@ -4131,6 +4584,12 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                             items: (prev.items || []).map((x) => (x.id === row.id ? { ...x, ...patch } : x)),
                           }));
                         };
+
+                        const selectValue = stock
+                          ? stock.key
+                          : row.materialName
+                            ? '__LEGACY__'
+                            : '';
 
                         return (
                           <tr key={row.id} className="hover:bg-[#faf8f4]/70">
@@ -4140,28 +4599,37 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                             <td className="p-1.5">
                               <select
                                 required
-                                value={row.materialName || ''}
+                                value={selectValue}
                                 onChange={(e) => {
-                                  const name = e.target.value;
-                                  const found = balanceByName.get(name.trim().toLowerCase());
+                                  const selectedKey = e.target.value;
+                                  const found = balanceByKey.get(selectedKey);
+                                  if (!found) return;
                                   updateRow({
-                                    materialName: name,
-                                    unit: found?.unit || '',
-                                    materialType: found?.materialType || '',
+                                    materialName: found.materialName,
+                                    unit: found.unit,
+                                    materialType: found.materialType,
                                   });
                                 }}
                                 className="px-2.5 py-1.5 rounded-lg bg-white border border-[#e5ded0] text-[11px] font-black text-stone-900 outline-none focus:border-amber-500 min-w-[200px]"
                               >
                                 <option value="">انتخاب مصالح تاییدشده...</option>
+                                {!stock && row.materialName && (
+                                  <option value="__LEGACY__" disabled>
+                                    {row.materialName} ({row.unit || 'نامشخص'})
+                                  </option>
+                                )}
                                 {balanceRows.map((b) => {
                                   const bOwnPrior =
                                     prevEditedRec?.items
-                                      ?.filter((x) => (x.materialName || '').trim().toLowerCase() === b.key)
+                                      ?.filter(
+                                        (x) =>
+                                          makeMaterialSkuKey(x.materialName, x.unit || b.unit) === b.key,
+                                      )
                                       .reduce((s, x) => s + (Number(x.quantity) || 0), 0) || 0;
-                                  const bAvail = Math.max(0, b.remaining - b.pendingMivOut + bOwnPrior);
+                                  const bAvail = Math.max(0, roundQty(b.remaining - b.pendingMivOut + bOwnPrior));
                                   return (
-                                    <option key={b.key} value={b.materialName}>
-                                      {b.materialName} — آزاد: {bAvail.toLocaleString('fa-IR')} {b.unit}
+                                    <option key={b.key} value={b.key}>
+                                      {b.materialName} ({b.unit}) — آزاد: {bAvail.toLocaleString('fa-IR')} {b.unit}
                                       {b.quarantineIn > 0 ? ` (قرنطینه: ${b.quarantineIn})` : ''}
                                     </option>
                                   );
@@ -4366,6 +4834,36 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                     className="w-full px-3 py-2 rounded-xl bg-white border border-[#e5ded0] text-xs font-bold"
                   />
                 </div>
+                <div>
+                  <label className="text-[10px] font-black text-stone-500 block mb-1">صورت‌جلسه اجرایی مرتبط</label>
+                  <select
+                    value={mrvForm.linkedMinuteNumber || ''}
+                    onChange={(e) => setMrvForm((p) => ({ ...p, linkedMinuteNumber: e.target.value }))}
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#e5ded0] text-xs font-bold text-stone-800 outline-none"
+                  >
+                    <option value="">بدون اتصال به صورت‌جلسه</option>
+                    {mrvForm.linkedMinuteNumber &&
+                      !projectMinutes.some((pm) => pm.number === mrvForm.linkedMinuteNumber) && (
+                        <option value={mrvForm.linkedMinuteNumber}>
+                          صورت‌جلسه {mrvForm.linkedMinuteNumber}
+                        </option>
+                      )}
+                    {projectMinutes.map((pm) => (
+                      <option key={pm.id} value={pm.number}>
+                        ص.ج {pm.number} — {pm.description || pm.location || pm.date}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="text-[10px] font-black text-stone-500 block mb-1">کد WBS</label>
+                  <input
+                    list="materials-wbs-datalist"
+                    value={mrvForm.targetWbsCode || ''}
+                    onChange={(e) => setMrvForm((p) => ({ ...p, targetWbsCode: e.target.value }))}
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#e5ded0] text-xs font-mono font-bold"
+                  />
+                </div>
               </div>
 
               <div className="overflow-x-auto rounded-2xl border border-[#e5ded0]">
@@ -4373,6 +4871,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                   <thead className="bg-[#faf8f4] text-stone-600 font-black border-b border-[#e5ded0]">
                     <tr>
                       <th className="p-2.5">انتخاب مصالح</th>
+                      <th className="p-2.5 text-center">خالص مصرف قابل برگشت</th>
                       <th className="p-2.5 text-center">مقدار برگشتی</th>
                       <th className="p-2.5 text-center">واحد</th>
                       <th className="p-2.5">علت / توضیحات</th>
@@ -4380,57 +4879,136 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#ece5d8]">
-                    {(mrvForm.items || []).map((row) => (
-                      <tr key={row.id}>
-                        <td className="p-2">
-                          <select
-                            required
-                            value={row.materialName || ''}
-                            onChange={(e) => {
-                              const found = balanceByName.get(e.target.value.trim().toLowerCase());
-                              setMrvForm((p) => ({
-                                ...p,
-                                items: (p.items || []).map((x) =>
-                                  x.id === row.id
-                                    ? {
-                                        ...x,
-                                        materialName: e.target.value,
-                                        unit: found?.unit || '',
-                                        materialType: found?.materialType || '',
-                                      }
-                                    : x,
-                                ),
-                              }));
-                            }}
-                            className="w-full px-2.5 py-1.5 rounded-lg border border-[#e5ded0] font-black text-xs"
-                          >
-                            <option value="">انتخاب کالا...</option>
-                            {balanceRows.map((b) => (
-                              <option key={b.key} value={b.materialName}>
-                                {b.materialName} ({b.unit})
-                              </option>
-                            ))}
-                          </select>
-                        </td>
-                        <td className="p-2 text-center">
-                          <AutoWidthInput
-                            type="number"
-                            step="any"
-                            value={row.quantity || ''}
-                            placeholder="0"
-                            minWidthClass="min-w-[75px]"
-                            className="bg-white border border-[#e5ded0] text-center font-black"
-                            onChange={(val) =>
-                              setMrvForm((p) => ({
-                                ...p,
-                                items: (p.items || []).map((x) =>
-                                  x.id === row.id ? { ...x, quantity: Number(val) } : x,
-                                ),
-                              }))
-                            }
-                          />
-                        </td>
-                        <td className="p-2 text-center font-bold text-stone-500">{row.unit || '---'}</td>
+                    {(mrvForm.items || []).map((row) => {
+                      const resolvedSku = resolveInventorySkuForItem(
+                        balanceRows,
+                        row.materialName,
+                        row.unit,
+                      );
+                      const stock = resolvedSku.row;
+                      const prevEditedMrv =
+                        editingDocId
+                          ? projectMrv.find((m) => m.id === editingDocId && !isDocRejected(m))
+                          : undefined;
+                      const ownPriorQty =
+                        stock && prevEditedMrv?.items
+                          ? prevEditedMrv.items
+                              .filter(
+                                (x) =>
+                                  makeMaterialSkuKey(x.materialName, x.unit || stock.unit) ===
+                                  stock.key,
+                              )
+                              .reduce((s, x) => s + (Number(x.quantity) || 0), 0)
+                          : 0;
+                      const maxReturnable = stock
+                        ? Math.max(
+                            0,
+                            roundQty(
+                              stock.totalOut -
+                                stock.totalReturned -
+                                (stock.pendingMrvIn || 0) +
+                                ownPriorQty,
+                            ),
+                          )
+                        : 0;
+                      const overReturnLimit = Boolean(
+                        row.materialName && Number(row.quantity) > maxReturnable,
+                      );
+                      const selectValue = stock
+                        ? stock.key
+                        : row.materialName
+                          ? '__LEGACY__'
+                          : '';
+
+                      return (
+                        <tr key={row.id}>
+                          <td className="p-2">
+                            <select
+                              required
+                              value={selectValue}
+                              onChange={(e) => {
+                                const found = balanceByKey.get(e.target.value);
+                                if (!found) return;
+                                setMrvForm((p) => ({
+                                  ...p,
+                                  items: (p.items || []).map((x) =>
+                                    x.id === row.id
+                                      ? {
+                                          ...x,
+                                          materialName: found.materialName,
+                                          unit: found.unit,
+                                          materialType: found.materialType,
+                                        }
+                                      : x,
+                                  ),
+                                }));
+                              }}
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-[#e5ded0] font-black text-xs"
+                            >
+                              <option value="">انتخاب کالا...</option>
+                              {!stock && row.materialName && (
+                                <option value="__LEGACY__" disabled>
+                                  {row.materialName} ({row.unit || 'نامشخص'})
+                                </option>
+                              )}
+                              {balanceRows.map((b) => {
+                                const bOwnPrior =
+                                  prevEditedMrv?.items
+                                    ?.filter(
+                                      (x) =>
+                                        makeMaterialSkuKey(x.materialName, x.unit || b.unit) === b.key,
+                                    )
+                                    .reduce((s, x) => s + (Number(x.quantity) || 0), 0) || 0;
+                                const bMaxRet = Math.max(
+                                  0,
+                                  roundQty(
+                                    b.totalOut -
+                                      b.totalReturned -
+                                      (b.pendingMrvIn || 0) +
+                                      bOwnPrior,
+                                  ),
+                                );
+                                return (
+                                  <option key={b.key} value={b.key}>
+                                    {b.materialName} ({b.unit}) — خروجی قابل برگشت: {bMaxRet.toLocaleString('fa-IR')} {b.unit}
+                                  </option>
+                                );
+                              })}
+                            </select>
+                          </td>
+                          <td className="p-2 text-center font-black tabular-nums whitespace-nowrap">
+                            <span className={maxReturnable > 0 ? 'text-emerald-700' : 'text-stone-400'}>
+                              {row.materialName ? maxReturnable.toLocaleString('fa-IR') : '---'}
+                            </span>
+                            {stock && (
+                              <span className="block text-[9px] text-stone-400">
+                                کل خروجی: {stock.totalOut.toLocaleString('fa-IR')}
+                              </span>
+                            )}
+                          </td>
+                          <td className="p-2 text-center">
+                            <AutoWidthInput
+                              type="number"
+                              step="any"
+                              value={row.quantity || ''}
+                              placeholder="0"
+                              minWidthClass="min-w-[75px]"
+                              className={`border text-center font-black ${
+                                overReturnLimit
+                                  ? 'bg-rose-50 border-rose-500 text-rose-700'
+                                  : 'bg-white border-[#e5ded0]'
+                              }`}
+                              onChange={(val) =>
+                                setMrvForm((p) => ({
+                                  ...p,
+                                  items: (p.items || []).map((x) =>
+                                    x.id === row.id ? { ...x, quantity: Number(val) } : x,
+                                  ),
+                                }))
+                              }
+                            />
+                          </td>
+                          <td className="p-2 text-center font-bold text-stone-500">{row.unit || '---'}</td>
                         <td className="p-2">
                           <input
                             value={row.remarks || ''}
@@ -4462,7 +5040,8 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                           </button>
                         </td>
                       </tr>
-                    ))}
+                    );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -4518,6 +5097,11 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
               </button>
             </div>
             <div className="p-6 overflow-y-auto space-y-4 flex-1">
+              {formValidationError && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-black">
+                  {formValidationError}
+                </div>
+              )}
               <div className="grid grid-cols-2 md:grid-cols-4 gap-3 bg-[#faf8f4] p-4 rounded-2xl border border-[#e5ded0]">
                 <div>
                   <label className="text-[10px] font-black text-stone-500 block mb-1">شماره صورت‌جلسه</label>
@@ -4662,30 +5246,72 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
               </button>
             </div>
             <div className="p-6 overflow-y-auto space-y-4 flex-1">
-              <div className="flex justify-end">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setCatalogDraft((p) => [
-                      ...p,
-                      {
-                        id: Math.random().toString(36).slice(2, 11),
-                        projectId: selectedProjectId,
-                        materialName: '',
-                        materialType: 'سیمان',
-                        unit: 'کیسه',
-                        minStockLevel: 50,
-                        wastageLimitPercent: 5,
-                        estimatedBoqQty: 0,
-                        standardUnitPrice: 0,
-                        onSiteEligible: false,
-                      },
-                    ])
-                  }
-                  className="px-3.5 py-2 rounded-xl bg-stone-900 text-[#ffc745] text-xs font-black flex items-center gap-1"
-                >
-                  <Plus size={14} /> تعریف کالای جدید در کاتالوگ
-                </button>
+              {formValidationError && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-black">
+                  {formValidationError}
+                </div>
+              )}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                {!canModifyCatalog ? (
+                  <span className="px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-black flex items-center gap-1.5">
+                    <Lock size={13} />
+                    <span>حالت فقط مشاهده — شما فاقد دسترسی ویرایش کاتالوگ و آستانه مصالح هستید</span>
+                  </span>
+                ) : (
+                  <span />
+                )}
+                {canModifyCatalog && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const res = extractBoqSuggestionsForCatalog({
+                          projectId: selectedProjectId,
+                          estimates,
+                          existingCatalog: catalogDraft,
+                          balanceRows,
+                        });
+                        setCatalogDraft(res.mergedCatalog);
+                        if (res.addedCount === 0 && res.updatedCount === 0) {
+                          showBanner('تمامی ردیف‌های مصالح برآورد پیمان (BOQ) از قبل در کاتالوگ موجود هستند.', 'warning');
+                        } else {
+                          showBanner(
+                            `استخراج خودکار BOQ انجام شد: ${res.addedCount.toLocaleString('fa-IR')} ردیف جدید و ${res.updatedCount.toLocaleString('fa-IR')} ردیف به‌روزرسانی شد.`,
+                            'success',
+                          );
+                        }
+                      }}
+                      className="px-3.5 py-2 rounded-xl bg-emerald-700 text-white text-xs font-black flex items-center gap-1.5 hover:bg-emerald-800 transition-colors"
+                    >
+                      <Layers size={14} /> استخراج خودکار BOM از برآورد (BOQ)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCatalogDraft((p) => [
+                          ...p,
+                          {
+                            id: Math.random().toString(36).slice(2, 11),
+                            projectId: selectedProjectId,
+                            materialName: '',
+                            materialType: 'سیمان',
+                            unit: 'کیسه',
+                            minStockLevel: 50,
+                            wastageLimitPercent: 5,
+                            estimatedBoqQty: 0,
+                            linkedBoqCodes: [],
+                            bomCoefficient: 1,
+                            standardUnitPrice: 0,
+                            onSiteEligible: false,
+                          },
+                        ])
+                      }
+                      className="px-3.5 py-2 rounded-xl bg-stone-900 text-[#ffc745] text-xs font-black flex items-center gap-1"
+                    >
+                      <Plus size={14} /> تعریف کالای جدید در کاتالوگ
+                    </button>
+                  </div>
+                )}
               </div>
               <div className="overflow-x-auto rounded-2xl border border-[#e5ded0]">
                 <table className="w-full border-collapse text-right text-xs">
@@ -4695,6 +5321,8 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                       <th className="p-2.5">نام کالا</th>
                       <th className="p-2.5 text-center">واحد</th>
                       <th className="p-2.5 text-center">نقطه سفارش (Min)</th>
+                      <th className="p-2.5 text-center">کدهای ردیف BOQ</th>
+                      <th className="p-2.5 text-center">ضریب BOM</th>
                       <th className="p-2.5 text-center">برآورد کل پیمان (BOM)</th>
                       <th className="p-2.5 text-center">پرت مجاز ٪</th>
                       <th className="p-2.5 text-center">بهای معیار (ریال)</th>
@@ -4709,61 +5337,95 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                         <tr key={row.id}>
                           <td className="p-2">
                             <input
+                              disabled={!canModifyCatalog}
                               list="materials-types-datalist"
                               value={row.materialType}
                               onChange={(e) => upd({ materialType: e.target.value })}
-                              className="w-28 px-2 py-1.5 rounded-lg border border-[#e5ded0] text-xs font-bold"
+                              className="w-28 px-2 py-1.5 rounded-lg border border-[#e5ded0] text-xs font-bold disabled:bg-stone-100"
                             />
                           </td>
                           <td className="p-2">
                             <input
+                              disabled={!canModifyCatalog}
                               value={row.materialName}
                               onChange={(e) => upd({ materialName: e.target.value })}
-                              className="w-44 px-2 py-1.5 rounded-lg border border-[#e5ded0] text-xs font-black"
+                              className="w-44 px-2 py-1.5 rounded-lg border border-[#e5ded0] text-xs font-black disabled:bg-stone-100"
                             />
                           </td>
                           <td className="p-2 text-center">
                             <input
+                              disabled={!canModifyCatalog}
                               list="materials-units-datalist"
                               value={row.unit}
                               onChange={(e) => upd({ unit: e.target.value })}
-                              className="w-20 px-2 py-1.5 rounded-lg border border-[#e5ded0] text-xs text-center font-bold"
+                              className="w-20 px-2 py-1.5 rounded-lg border border-[#e5ded0] text-xs text-center font-bold disabled:bg-stone-100"
                             />
                           </td>
                           <td className="p-2 text-center">
                             <input
+                              disabled={!canModifyCatalog}
                               type="number"
                               value={row.minStockLevel || ''}
                               onChange={(e) => upd({ minStockLevel: Number(e.target.value) })}
-                              className="w-20 px-2 py-1.5 rounded-lg border border-[#e5ded0] text-xs text-center font-black"
+                              className="w-20 px-2 py-1.5 rounded-lg border border-[#e5ded0] text-xs text-center font-black disabled:bg-stone-100"
                             />
                           </td>
                           <td className="p-2 text-center">
                             <input
+                              disabled={!canModifyCatalog}
+                              value={(row.linkedBoqCodes || []).join(', ')}
+                              placeholder="مثلاً 080101, 080102"
+                              onChange={(e) => {
+                                const codes = e.target.value
+                                  .split(/[،,;|\s]+/)
+                                  .map((s) => s.trim())
+                                  .filter(Boolean);
+                                upd({ linkedBoqCodes: codes });
+                              }}
+                              className="w-28 px-2 py-1.5 rounded-lg border border-[#e5ded0] text-xs text-center font-mono font-bold disabled:bg-stone-100"
+                            />
+                          </td>
+                          <td className="p-2 text-center">
+                            <input
+                              disabled={!canModifyCatalog}
+                              type="number"
+                              step="any"
+                              min="0.0001"
+                              value={row.bomCoefficient ?? 1}
+                              onChange={(e) => upd({ bomCoefficient: Number(e.target.value) })}
+                              className="w-16 px-2 py-1.5 rounded-lg border border-[#e5ded0] text-xs text-center font-mono font-bold disabled:bg-stone-100"
+                            />
+                          </td>
+                          <td className="p-2 text-center">
+                            <input
+                              disabled={!canModifyCatalog}
                               type="number"
                               value={row.estimatedBoqQty || ''}
                               onChange={(e) => upd({ estimatedBoqQty: Number(e.target.value) })}
-                              className="w-24 px-2 py-1.5 rounded-lg border border-[#e5ded0] text-xs text-center font-black"
+                              className="w-24 px-2 py-1.5 rounded-lg border border-[#e5ded0] text-xs text-center font-black disabled:bg-stone-100"
                             />
                           </td>
                           <td className="p-2 text-center">
                             <input
+                              disabled={!canModifyCatalog}
                               type="number"
                               value={row.wastageLimitPercent || ''}
                               onChange={(e) => upd({ wastageLimitPercent: Number(e.target.value) })}
-                              className="w-16 px-2 py-1.5 rounded-lg border border-[#e5ded0] text-xs text-center font-bold"
+                              className="w-16 px-2 py-1.5 rounded-lg border border-[#e5ded0] text-xs text-center font-bold disabled:bg-stone-100"
                             />
                           </td>
                           <td className="p-2 text-center">
                             <input
+                              disabled={!canModifyCatalog}
                               type="number"
                               value={row.standardUnitPrice || ''}
                               onChange={(e) => upd({ standardUnitPrice: Number(e.target.value) })}
-                              className="w-28 px-2 py-1.5 rounded-lg border border-[#e5ded0] text-xs text-center font-mono font-bold"
+                              className="w-28 px-2 py-1.5 rounded-lg border border-[#e5ded0] text-xs text-center font-mono font-bold disabled:bg-stone-100"
                             />
                           </td>
                           <td className="p-2 text-center">
                             <input
+                              disabled={!canModifyCatalog}
                               type="checkbox"
                               checked={!!row.onSiteEligible}
                               onChange={(e) => upd({ onSiteEligible: e.target.checked })}
@@ -4779,11 +5441,13 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
             </div>
             <div className="px-6 py-4 bg-[#faf8f4] border-t border-[#e5ded0] flex justify-end gap-3">
               <button type="button" onClick={() => setFormModalType(null)} className="px-4 py-2 rounded-xl bg-white border border-[#e5ded0] text-xs font-black">
-                انصراف
+                {canModifyCatalog ? 'انصراف' : 'بستن'}
               </button>
-              <button type="button" onClick={handleSaveCatalog} className="px-6 py-2 rounded-xl bg-stone-900 text-[#ffc745] text-xs font-black">
-                ذخیره تنظیمات کاتالوگ
-              </button>
+              {canModifyCatalog && (
+                <button type="button" onClick={handleSaveCatalog} className="px-6 py-2 rounded-xl bg-stone-900 text-[#ffc745] text-xs font-black">
+                  ذخیره تنظیمات کاتالوگ
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -4803,19 +5467,32 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
             </div>
             <div className="p-6 space-y-4">
               <div>
-                <label className="text-[11px] font-black text-stone-600 block mb-1.5">گیرنده / ارجاع به</label>
+                <label className="text-[11px] font-black text-stone-600 block mb-1.5">
+                  گیرنده / ارجاع به {standaloneWfResolution?.requiresAssignee ? '*' : '(اختیاری)'}
+                </label>
                 <select
                   value={standaloneWfAssignee}
                   onChange={(e) => setStandaloneWfAssignee(e.target.value)}
                   className="w-full px-3 py-2.5 rounded-xl bg-[#faf8f4] border border-[#e5ded0] text-xs font-bold outline-none"
                 >
-                  <option value="">انتخاب کاربر مسئول (اختیاری در تایید نهایی)...</option>
+                  <option value="">
+                    {standaloneWfResolution?.allowTwoModeApprove
+                      ? 'بدون ارجاع — تایید نهایی درون‌سازمانی'
+                      : standaloneWfResolution?.requiresAssignee
+                        ? 'انتخاب گیرنده الزامی...'
+                        : 'انتخاب کاربر مسئول (اختیاری)...'}
+                  </option>
                   {standaloneWfOrgUsers.map((u) => (
                     <option key={u.id} value={u.id}>
-                      {formatUserDisplayFormal(u)}
+                      {formatUserDisplayFormal(u, u.orgId ? SystemAdminService.getOrganization(u.orgId) : undefined)}
                     </option>
                   ))}
                 </select>
+                {standaloneWfResolution?.allowTwoModeApprove && (
+                  <p className="text-[10px] font-bold text-emerald-700 mt-1.5">
+                    بدون انتخاب همکار، تایید نهایی درون‌سازمانی ثبت می‌شود؛ در صورت انتخاب همکار، سند جهت بررسی تکمیلی ارجاع می‌شود.
+                  </p>
+                )}
               </div>
               <div>
                 <label className="text-[11px] font-black text-stone-600 block mb-1.5">توضیحات / دستور کارشناسی</label>

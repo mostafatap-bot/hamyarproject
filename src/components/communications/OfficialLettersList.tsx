@@ -4,14 +4,15 @@ import {
   History, Edit, Trash2, CheckCircle2,
   XCircle, Paperclip, ChevronLeft,
   ArrowLeftRight, Eye, MessageSquare, Reply, FileDown,
-  Inbox, FolderOpen, FileEdit, RefreshCw, Share2, Stamp
+  Inbox, FolderOpen, FileEdit, RefreshCw, Share2, Stamp,
+  ClipboardList, Lock, Globe, Printer
 } from 'lucide-react';
 import { OfficialLetter, Project, WorkflowStatus, WorkflowAction, LetterScope, LetterType } from '../../../types';
 import { ModuleId, SystemUser, OrganizationType } from '../../../systemAdminTypes';
 import { SystemAdminService } from '../../../services/systemAdminService';
 import { WorkflowService } from '../../../services/workflowService';
 import { NotificationService } from '../../../services/notificationService';
-import { downloadOfficialLetterPdf } from './OfficialLetterPrint';
+import { downloadOfficialLetterPdf, printOfficialLetter } from './OfficialLetterPrint';
 import { isLetterRegisteredInSecretariat } from '../../utils/secretariatUtils';
 import { WorkflowCustodyBadge, WorkflowActionToolbar } from '../workflow/WorkflowCustodyBadge';
 
@@ -338,14 +339,14 @@ export const OfficialLettersList: React.FC<OfficialLettersListProps> = ({
                 title="ثبت نامه وارده دریافتی از سازمان‌های خارج از سامانه و درج مهر ثبت دبیرخانه"
               >
                 <Stamp size={15} />
-                <span>📥 ثبت نامه وارده (خارج از سامانه)</span>
+                <span>ثبت نامه وارده (خارج از سامانه)</span>
               </button>
               <button
                 onClick={() => onOpenNewModal('OUTGOING')}
                 className="flex items-center gap-2 px-5 py-2.5 rounded-2xl bg-amber-600 text-white font-black hover:bg-stone-900 shadow-md transition-all text-xs shrink-0 cursor-pointer"
               >
                 <Plus size={16} />
-                <span>📤 تدوین و ارسال نامه رسمی جدید (A4)</span>
+                <span>تدوین و ارسال نامه رسمی جدید (A4)</span>
               </button>
             </div>
           )}
@@ -401,8 +402,8 @@ export const OfficialLettersList: React.FC<OfficialLettersListProps> = ({
               className="w-full bg-[#faf8f4] border border-[#e5ded0] rounded-xl px-3 py-2 text-xs font-bold text-stone-800 outline-none focus:border-amber-500"
             >
               <option value="ALL">همه دامنه‌ها (درون و برون‌سازمانی)</option>
-              <option value="INTERNAL">🔒 فقط نامه‌های درون‌سازمانی</option>
-              <option value="EXTERNAL">🌐 فقط نامه‌های برون‌سازمانی</option>
+              <option value="INTERNAL">فقط نامه‌های درون‌سازمانی</option>
+              <option value="EXTERNAL">فقط نامه‌های برون‌سازمانی</option>
             </select>
           </div>
 
@@ -514,7 +515,6 @@ export const OfficialLettersList: React.FC<OfficialLettersListProps> = ({
                           <span className="font-black text-stone-800 text-xs dir-ltr text-right">{letter.letterNumber}</span>
                           {isUnread && (
                             <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-black bg-amber-500/20 text-amber-700 border border-amber-500/30">
-                              <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse"></span>
                               جدید
                             </span>
                           )}
@@ -558,8 +558,9 @@ export const OfficialLettersList: React.FC<OfficialLettersListProps> = ({
                         )}
                         {hasCcOrMarg && (
                           <div className="mt-1">
-                            <span className="px-1.5 py-0.5 rounded text-[9px] font-black bg-purple-50 text-purple-700 border border-purple-200">
-                              📋 دارای رونوشت/هامش برای شما
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-black bg-purple-50 text-purple-700 border border-purple-200">
+                              <ClipboardList size={10} />
+                              <span>دارای رونوشت/هامش برای شما</span>
                             </span>
                           </div>
                         )}
@@ -568,12 +569,22 @@ export const OfficialLettersList: React.FC<OfficialLettersListProps> = ({
                       {/* Scope & Type */}
                       <td className="p-3.5">
                         <div className="flex flex-col gap-1 items-start">
-                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black ${
                             letter.scope === 'INTERNAL'
                               ? 'bg-blue-50 text-blue-700 border border-blue-200'
                               : 'bg-purple-50 text-purple-700 border border-purple-200'
                           }`}>
-                            {letter.scope === 'INTERNAL' ? '🔒 درون‌سازمانی' : '🌐 برون‌سازمانی'}
+                            {letter.scope === 'INTERNAL' ? (
+                              <>
+                                <Lock size={10} />
+                                <span>درون‌سازمانی</span>
+                              </>
+                            ) : (
+                              <>
+                                <Globe size={10} />
+                                <span>برون‌سازمانی</span>
+                              </>
+                            )}
                           </span>
                           <span className="text-[10px] text-stone-500 font-bold">
                             {letter.letterType === 'TECHNICAL' ? 'فنی و مهندسی' :
@@ -665,13 +676,26 @@ export const OfficialLettersList: React.FC<OfficialLettersListProps> = ({
                           </div>
 
                           <div className="flex items-center justify-center gap-1">
+                            {/* Direct Native Browser Print Button */}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                printOfficialLetter(letter, activeProject);
+                              }}
+                              className="p-1.5 rounded-lg bg-stone-100 text-stone-800 hover:bg-amber-100 hover:text-stone-950 transition-colors border border-stone-300 cursor-pointer"
+                              title="چاپ رسمی مستقیم با پرینتر مرورگر (A4)"
+                            >
+                              <Printer size={14} />
+                            </button>
+
                             {/* Direct A4 PDF Download Button */}
                             <button
+                              type="button"
                               onClick={() => {
                                 void downloadOfficialLetterPdf(letter, activeProject);
                               }}
                               className="p-1.5 rounded-lg bg-emerald-50 text-emerald-700 hover:bg-emerald-100 transition-colors border border-emerald-200 cursor-pointer"
-                              title="دانلود مستقیم PDF رسمی سربرگ نامه (A4)"
+                              title="ذخیره مستقیم PDF رسمی سربرگ نامه (A4)"
                             >
                               <FileDown size={14} />
                             </button>

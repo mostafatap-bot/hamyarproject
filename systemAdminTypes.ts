@@ -66,7 +66,8 @@ export enum ModuleId {
   HISTORY = 'history',
   COMMUNICATIONS = 'communications',
   CBS_STATEMENTS = 'cbs-statements',
-  DCC_ARCHIVE = 'dcc-archive'
+  DCC_ARCHIVE = 'dcc-archive',
+  FINANCE_ACCOUNTING = 'finance-accounting'
 }
 
 export interface UserPermission {

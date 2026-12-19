@@ -15,6 +15,11 @@ import {
   downloadOfficialReportPdf,
   triggerIsolatedIframePrint,
 } from './officialPdfExportService';
+import {
+  getContractBudgetComparisonTarget,
+  isEstimateEmployerFinalApproved,
+  isSummaryParentEstimate,
+} from './contractEstimateService';
 
 export { downloadOfficialReportPdf, triggerIsolatedIframePrint };
 
@@ -100,6 +105,8 @@ export interface EstimateReportComputedData {
   totalWithCoeff: number;
   avgMultiplier: number;
   contractInitialBudget: number;
+  contractCurrentCeiling: number;
+  hasApprovedContractRevisions: boolean;
   budgetDiff: number;
   budgetMatchPercent: number;
   byType: {
@@ -130,6 +137,174 @@ export const escapeHtml = (value: unknown): string => {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+};
+
+const SAFE_REPORT_TAGS = new Set([
+  'div',
+  'span',
+  'p',
+  'br',
+  'hr',
+  'section',
+  'article',
+  'header',
+  'footer',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'strong',
+  'b',
+  'em',
+  'i',
+  'u',
+  'small',
+  'sub',
+  'sup',
+  'ul',
+  'ol',
+  'li',
+  'table',
+  'thead',
+  'tbody',
+  'tfoot',
+  'tr',
+  'th',
+  'td',
+  'colgroup',
+  'col',
+  'caption',
+  'img',
+  'a',
+]);
+
+const FORBIDDEN_REPORT_TAGS = new Set([
+  'script',
+  'iframe',
+  'object',
+  'embed',
+  'applet',
+  'base',
+  'link',
+  'meta',
+  'form',
+  'input',
+  'textarea',
+  'select',
+  'button',
+  'style',
+  'svg',
+  'math',
+  'template',
+]);
+
+const SAFE_REPORT_ATTRS = new Set([
+  'class',
+  'style',
+  'dir',
+  'colspan',
+  'rowspan',
+  'align',
+  'valign',
+  'title',
+  'alt',
+  'width',
+  'height',
+  'src',
+  'href',
+]);
+
+/**
+ * Sanitizes HTML fragments (especially legacy print templates or cloned DOM sections)
+ * using an allowlist-based DOM walk before injecting into printable report documents.
+ */
+export const sanitizeReportHtml = (rawHtml: string): string => {
+  if (!rawHtml || typeof rawHtml !== 'string') return '';
+  if (typeof DOMParser === 'undefined') {
+    return escapeHtml(rawHtml);
+  }
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(`<div>${rawHtml}</div>`, 'text/html');
+  const root = doc.body.firstElementChild;
+  if (!root) return '';
+
+  const walk = (node: Node) => {
+    const children = Array.from(node.childNodes);
+    for (const child of children) {
+      if (child.nodeType === Node.COMMENT_NODE) {
+        node.removeChild(child);
+        continue;
+      }
+      if (child.nodeType !== Node.ELEMENT_NODE) continue;
+      const el = child as Element;
+      const tag = el.tagName.toLowerCase();
+
+      if (FORBIDDEN_REPORT_TAGS.has(tag)) {
+        node.removeChild(el);
+        continue;
+      }
+
+      if (!SAFE_REPORT_TAGS.has(tag)) {
+        // Unwrap unknown tags while keeping safe descendant text/elements
+        walk(el);
+        while (el.firstChild) {
+          node.insertBefore(el.firstChild, el);
+        }
+        node.removeChild(el);
+        continue;
+      }
+
+      for (const attr of Array.from(el.attributes)) {
+        const name = attr.name.toLowerCase();
+        const val = attr.value || '';
+
+        if (name.startsWith('on') || !SAFE_REPORT_ATTRS.has(name)) {
+          el.removeAttribute(attr.name);
+          continue;
+        }
+
+        if (name === 'style') {
+          if (
+            /expression\s*\(|javascript:|vbscript:|behavior\s*:|@import|url\s*\(/i.test(val)
+          ) {
+            el.removeAttribute(attr.name);
+          }
+          continue;
+        }
+
+        if (name === 'src') {
+          const trimmed = val.trim();
+          const isSafeImgSrc =
+            tag === 'img' &&
+            (/^https?:\/\//i.test(trimmed) ||
+              trimmed.startsWith('/') ||
+              /^data:image\/(png|jpeg|jpg|webp|gif);base64,[a-z0-9+/=\s]+$/i.test(trimmed));
+          if (!isSafeImgSrc) {
+            el.removeAttribute(attr.name);
+          }
+          continue;
+        }
+
+        if (name === 'href') {
+          const trimmed = val.trim();
+          const isSafeHref =
+            tag === 'a' &&
+            (/^(https?:\/\/|mailto:|#|\/)/i.test(trimmed) &&
+              !/^(javascript|vbscript|data):/i.test(trimmed));
+          if (!isSafeHref) {
+            el.removeAttribute(attr.name);
+          }
+        }
+      }
+
+      walk(el);
+    }
+  };
+
+  walk(root);
+  return root.innerHTML;
 };
 
 export const formatFaNumber = (num: number, decimals?: number): string => {
@@ -244,6 +419,7 @@ export interface BreakdownHierarchyResolver {
     itemCode?: string,
     fallbackDesc?: string,
     wbsTitle?: string,
+    cbsNodeId?: string,
   ) => BreakdownHierarchyInfo;
   isRowPercentBasis: (
     row: { cbsEntryBasis?: string; unit?: string; itemCode?: string },
@@ -334,7 +510,11 @@ export const buildBreakdownHierarchyResolver = (
         rawUnit === 'مرحله' ||
         rawUnit === 'مقطوع' ||
         rawUnit === 'کلی' ||
-        rawUnit === 'بسته کاری') &&
+        rawUnit === 'بسته' ||
+        rawUnit === 'بسته کاری' ||
+        rawUnit === 'مجموعه' ||
+        rawUnit === 'پکیج' ||
+        rawUnit === 'لوت') &&
         rawQty <= 1)
     );
   };
@@ -399,9 +579,12 @@ export const buildBreakdownHierarchyResolver = (
     itemCode?: string,
     fallbackDesc?: string,
     wbsTitle?: string,
+    cbsNodeId?: string,
   ): BreakdownHierarchyInfo => {
     const rawCode = String(itemCode || '').trim();
-    const matched = findNodeByCode(rawCode);
+    const matched =
+      (cbsNodeId && byId.get(String(cbsNodeId).trim())) ||
+      findNodeByCode(rawCode);
 
     if (matched) {
       const chain = getChain(matched);
@@ -968,19 +1151,13 @@ export interface ComputeEstimateReportParams {
     discipline?: string;
     chapter?: string;
     itemType?: string;
+    workflowStatus?: string;
     searchTerm?: string;
   };
 }
 
 export const isEstimateApprovedFinal = (item: EstimateItem): boolean => {
-  if (item.isFinalFrozen) return true;
-  const st = WorkflowService.getStatus(item as any);
-  return (
-    st === WorkflowStatus.APPROVED_FINAL ||
-    st === WorkflowStatus.APPROVED_BY_EMPLOYER ||
-    st === WorkflowStatus.APPROVED_BY_CONSULTANT ||
-    st === WorkflowStatus.APPROVED_INTERNAL
-  );
+  return isEstimateEmployerFinalApproved(item);
 };
 
 export const computeEstimateReportData = ({
@@ -994,9 +1171,12 @@ export const computeEstimateReportData = ({
   findPriceListItem,
   activeFilters,
 }: ComputeEstimateReportParams): EstimateReportComputedData => {
-  const filteredItems = estimates.filter((item) => {
-    if (item.projectId !== selectedProjectId) return false;
-    if ((item as any).isArchived) return false;
+  const allProjectEstimates = estimates.filter(
+    (item) => item.projectId === selectedProjectId && !(item as any).isArchived,
+  );
+
+  const filteredItems = allProjectEstimates.filter((item) => {
+    if (isSummaryParentEstimate(item, allProjectEstimates)) return false;
     if (!checkItemVisibility(item, 'estimate')) return false;
 
     if (config.workflowFilter === 'APPROVED_ONLY' && !isEstimateApprovedFinal(item)) {
@@ -1025,6 +1205,18 @@ export const computeEstimateReportData = ({
       if (activeFilters.itemType && activeFilters.itemType !== 'ALL') {
         const rType = resolveEstimateItemType(item, findPriceListItem);
         if (rType !== activeFilters.itemType) return false;
+      }
+
+      if (activeFilters.workflowStatus && activeFilters.workflowStatus !== 'ALL') {
+        const isFinalApproved = isEstimateApprovedFinal(item);
+        const wfStatus = WorkflowService.getStatus(item as any);
+        const isDraftOrRej =
+          !isFinalApproved &&
+          (wfStatus === WorkflowStatus.DRAFT || wfStatus === WorkflowStatus.REJECTED);
+        if (activeFilters.workflowStatus === 'APPROVED' && !isFinalApproved) return false;
+        if (activeFilters.workflowStatus === 'DRAFT' && !isDraftOrRej) return false;
+        if (activeFilters.workflowStatus === 'IN_REVIEW' && (isFinalApproved || isDraftOrRej))
+          return false;
       }
 
       if (activeFilters.searchTerm && activeFilters.searchTerm.trim() !== '') {
@@ -1164,9 +1356,13 @@ export const computeEstimateReportData = ({
     });
   });
 
-  const contractInitialBudget = Number(project?.initialBudget || 0);
-  const budgetDiff = totalWithCoeff - contractInitialBudget;
-  const budgetMatchPercent = contractInitialBudget > 0 ? (totalWithCoeff / contractInitialBudget) * 100 : 100;
+  const budgetTarget = getContractBudgetComparisonTarget(project);
+  const contractInitialBudget = budgetTarget.initialBudget;
+  const contractCurrentCeiling = budgetTarget.currentCeiling;
+  const hasApprovedContractRevisions = budgetTarget.hasApprovedRevisions;
+  const comparisonBudget = contractCurrentCeiling > 0 ? contractCurrentCeiling : contractInitialBudget;
+  const budgetDiff = totalWithCoeff - comparisonBudget;
+  const budgetMatchPercent = comparisonBudget > 0 ? (totalWithCoeff / comparisonBudget) * 100 : 100;
   const avgMultiplier = totalRaw > 0 ? totalWithCoeff / totalRaw : 1;
 
   const c = project?.coefficients;
@@ -1203,6 +1399,8 @@ export const computeEstimateReportData = ({
     totalWithCoeff,
     avgMultiplier,
     contractInitialBudget,
+    contractCurrentCeiling,
+    hasApprovedContractRevisions,
     budgetDiff,
     budgetMatchPercent,
     byType: {
@@ -1232,6 +1430,21 @@ export const computeEstimateReportData = ({
     signatories,
   };
 };
+
+const sanitizeSafeImageSrc = (raw?: string): string => {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (/^data:image\/(?:png|jpeg|jpg|gif|webp|bmp|x-icon);base64,[A-Za-z0-9+/=]+$/i.test(s)) {
+    return s;
+  }
+  if (/^(\/(?!\/)|https?:\/\/)/i.test(s) && !/["'<>`\\\s]/.test(s)) {
+    return escapeHtml(s);
+  }
+  return '';
+};
+
+const sanitizeCssString = (raw?: string): string =>
+  String(raw || '').replace(/["\\;\n\r{}<>]/g, '').trim();
 
 export const renderFormalSignaturesMatrix = (
   signatories: OfficialSignatoryBox[],
@@ -1297,17 +1510,20 @@ export const renderFormalSignaturesMatrix = (
         ${items
           .map(
             (sig) => {
-              const resolvedCompany = sig.orgName || orgName;
+              const resolvedCompany = (sig.orgName || orgName || '').trim();
+              const showSeparateOrg =
+                Boolean(sig.name && resolvedCompany) &&
+                resolvedCompany !== (orgName || '').trim();
               return `
           <div class="sig-cell ${sig.signature ? 'sig-cell-signed' : ''}">
             <div class="sig-role" title="${escapeHtml(sig.roleHeader)}">${escapeHtml(sig.roleHeader)}</div>
-            <div class="sig-person" title="${sig.name ? escapeHtml(sig.name) : ''}">${sig.name ? escapeHtml(sig.name) : '&nbsp;'}</div>
-            <div class="sig-title" title="${sig.name && sig.title ? escapeHtml(sig.title) : ''}">${sig.name && sig.title ? escapeHtml(sig.title) : '&nbsp;'}</div>
-            <div class="sig-org" title="${sig.name && resolvedCompany ? escapeHtml(resolvedCompany) : ''}">${sig.name && resolvedCompany ? escapeHtml(resolvedCompany) : '&nbsp;'}</div>
+            ${sig.name ? `<div class="sig-person" title="${escapeHtml(sig.name)}">${escapeHtml(sig.name)}</div>` : ''}
+            ${sig.name && sig.title ? `<div class="sig-title" title="${escapeHtml(sig.title)}">${escapeHtml(sig.title)}</div>` : ''}
+            ${showSeparateOrg ? `<div class="sig-org" title="${escapeHtml(resolvedCompany)}">${escapeHtml(resolvedCompany)}</div>` : ''}
             <div class="sig-stamp-area">
               ${
-                sig.signature
-                  ? `<img src="${sig.signature}" alt="امضای الکترونیکی" class="sig-img" />`
+                sanitizeSafeImageSrc(sig.signature)
+                  ? `<img src="${sanitizeSafeImageSrc(sig.signature)}" alt="امضای الکترونیکی" class="sig-img" />`
                   : `<span class="sig-placeholder">محل مهر و امضاء</span>`
               }
             </div>
@@ -1353,17 +1569,17 @@ export const buildOfficialReportCssRules = (
   return `
   @page {
     size: A4 ${orientation};
-    margin: 12mm 12mm 16mm 12mm;
+    margin: 10mm 10mm 12mm 10mm;
     @bottom-left {
       content: "صفحه " counter(page) " از " counter(pages);
       font-family: 'Vazirmatn', Tahoma, sans-serif;
-      font-size: 8pt;
+      font-size: 7.5pt;
       color: #334155;
     }
     @bottom-right {
-      content: "سامانه جامع مدیریت و کنترل پروژه همیار | نسخه ${SYSTEM_REPORT_VERSION} | کد مدرک: ${docCode}";
+      content: "سامانه جامع مدیریت و کنترل پروژه همیار | نسخه ${SYSTEM_REPORT_VERSION} | کد مدرک: ${sanitizeCssString(docCode)}";
       font-family: 'Vazirmatn', Tahoma, sans-serif;
-      font-size: 7.5pt;
+      font-size: 7.2pt;
       color: #475569;
     }
   }
@@ -1380,26 +1596,32 @@ export const buildOfficialReportCssRules = (
     background: #ffffff;
     color: #0f172a;
     font-family: 'Vazirmatn', Tahoma, sans-serif;
-    font-size: ${isPortrait ? '9pt' : '9.5pt'};
-    line-height: 1.5;
+    font-size: ${isPortrait ? '8.4pt' : '8.8pt'};
+    line-height: 1.32;
     direction: rtl;
   }
 
   ${prefix} .sheet-container {
     width: 100%;
     max-width: 100%;
-    padding: 18px 22px;
+    padding: 10px 14px;
     margin: 0 auto;
     box-sizing: border-box;
   }
 
   @media print {
     ${prefix} .sheet-container {
-      padding: 5mm 6mm !important;
+      padding: 4mm 6mm !important;
       width: 100% !important;
       max-width: 100% !important;
       margin: 0 auto !important;
       box-sizing: border-box !important;
+    }
+    ${prefix} .official-page-thead > tr > .official-page-shell-cell {
+      padding-top: 2.5mm !important;
+    }
+    ${prefix} .official-page-tfoot > tr > .official-page-shell-cell {
+      padding-bottom: 2.5mm !important;
     }
   }
 
@@ -1409,40 +1631,65 @@ export const buildOfficialReportCssRules = (
     max-width: 100%;
   }
 
-  ${prefix} .running-header {
-    display: none;
+  ${prefix} .official-page-shell-table {
+    width: 100%;
+    max-width: 100%;
+    border-collapse: collapse;
+    border: none !important;
+    margin: 0;
+    padding: 0;
+    table-layout: fixed;
   }
 
-  @media print {
-    ${prefix} .running-header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      border-bottom: 1px solid #94a3b8;
-      padding-bottom: 4px;
-      margin-bottom: 8px;
-      font-size: 7.5pt;
-      color: #475569;
-    }
+  ${prefix} .official-page-thead {
+    display: table-header-group;
+  }
+
+  ${prefix} .official-page-tbody {
+    display: table-row-group;
+  }
+
+  ${prefix} .official-page-tfoot {
+    display: table-footer-group;
+  }
+
+  ${prefix} .official-page-shell-cell {
+    border: none !important;
+    padding: 0 !important;
+    vertical-align: top;
+    background: transparent !important;
+  }
+
+  ${prefix} .official-page-thead > tr > .official-page-shell-cell {
+    padding-bottom: 2px !important;
+  }
+
+  ${prefix} .official-page-tfoot > tr > .official-page-shell-cell {
+    padding-top: 2px !important;
+  }
+
+  ${prefix} .running-header {
+    display: none !important;
   }
 
   ${prefix} .doc-header-table {
     width: 100%;
     table-layout: fixed;
     border-collapse: collapse;
-    border: 1.8px solid #0f172a;
-    margin-bottom: 10px;
+    border: 1.5px solid #0f172a;
+    margin-bottom: 2px;
   }
 
   ${prefix} .doc-header-table td {
     border: 1px solid #0f172a;
-    padding: 6px 8px;
-    vertical-align: middle;
+    padding: 3px 6px;
+    text-align: center;
+    vertical-align: middle !important;
     overflow-wrap: break-word;
   }
 
   ${prefix} .brand-cell {
-    width: 28%;
+    width: 27%;
     text-align: center;
     background: #f8fafc;
   }
@@ -1451,39 +1698,44 @@ export const buildOfficialReportCssRules = (
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 8px;
-    margin-bottom: 4px;
+    gap: 6px;
+    margin-bottom: 2px;
   }
 
   ${prefix} .org-logo {
-    height: 30px;
-    max-width: 70px;
+    height: 24px;
+    max-width: 60px;
     object-fit: contain;
   }
 
   ${prefix} .system-name {
-    font-size: 8.5pt;
+    font-size: 7.8pt;
     font-weight: 800;
     color: #0f172a;
+    line-height: 1.2;
   }
 
   ${prefix} .title-cell {
-    width: 44%;
+    width: 45%;
     text-align: center;
   }
 
   ${prefix} .doc-main-title {
     font-family: 'Vazirmatn', Tahoma, sans-serif !important;
-    font-size: ${isPortrait ? '11pt' : '12pt'} !important;
+    font-size: ${isPortrait ? '10pt' : '10.8pt'} !important;
     font-weight: 800 !important;
     color: #0f172a !important;
-    margin: 0 0 3px 0 !important;
+    margin: 0 0 1px 0 !important;
+    line-height: 1.25 !important;
+    text-align: center !important;
   }
 
   ${prefix} .doc-sub-title {
-    font-size: 8.2pt;
+    font-size: 7.6pt;
     color: #334155;
     font-weight: 600;
+    line-height: 1.22;
+    text-align: center !important;
   }
 
   ${prefix} .meta-cell {
@@ -1494,13 +1746,16 @@ export const buildOfficialReportCssRules = (
   ${prefix} .meta-inner-table {
     width: 100%;
     border-collapse: collapse;
-    font-size: 7.6pt;
+    font-size: 7pt;
   }
 
   ${prefix} .meta-inner-table td {
     border: none;
     border-bottom: 1px solid #cbd5e1;
-    padding: 3px 6px;
+    padding: 2px 5px;
+    line-height: 1.2;
+    text-align: center !important;
+    vertical-align: middle !important;
   }
 
   ${prefix} .meta-inner-table tr:last-child td {
@@ -1510,29 +1765,36 @@ export const buildOfficialReportCssRules = (
   ${prefix} .meta-lbl {
     color: #475569;
     font-weight: 600;
-    width: 44%;
+    width: 42%;
     background: #f8fafc;
     border-left: 1px solid #cbd5e1 !important;
+    text-align: center !important;
+    vertical-align: middle !important;
   }
 
   ${prefix} .meta-val {
     color: #0f172a;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
+    text-align: center !important;
+    vertical-align: middle !important;
   }
 
   ${prefix} .project-spec-table {
     width: 100%;
     table-layout: fixed;
     border-collapse: collapse;
-    margin-bottom: 12px;
-    font-size: ${isPortrait ? '7.9pt' : '8.3pt'};
+    margin-bottom: 2px;
+    font-size: ${isPortrait ? '7.3pt' : '7.7pt'};
     border: 1px solid #334155;
   }
 
   ${prefix} .project-spec-table td {
     border: 1px solid #cbd5e1;
-    padding: 4px 8px;
+    padding: 2.5px 6px;
+    line-height: 1.24;
+    text-align: center !important;
+    vertical-align: middle !important;
     overflow-wrap: break-word;
   }
 
@@ -1542,35 +1804,42 @@ export const buildOfficialReportCssRules = (
     font-weight: 700;
     width: 15%;
     white-space: nowrap;
+    text-align: center !important;
+    vertical-align: middle !important;
   }
 
   ${prefix} .spec-val {
     color: #0f172a;
     font-weight: 600;
     width: 35%;
+    text-align: center !important;
+    vertical-align: middle !important;
   }
 
   ${prefix} .block-gap {
-    margin-top: 12px;
+    margin-top: 2px;
   }
 
   ${prefix} .section-bar {
     background: #0f172a;
     color: #ffffff;
-    font-size: 8.6pt;
+    font-size: 7.9pt;
     font-weight: 700;
-    padding: 5px 10px;
+    padding: 3px 7px;
     border: 1px solid #0f172a;
     margin-bottom: 0;
+    line-height: 1.25;
   }
 
   ${prefix} .sub-note-bar {
     background: #f8fafc;
     border: 1px solid #94a3b8;
     border-top: none;
-    padding: 4px 10px;
-    font-size: 8pt;
+    padding: 2.5px 7px;
+    font-size: 7.3pt;
     color: #1e293b;
+    line-height: 1.25;
+    text-align: center;
   }
 
   ${prefix} .formal-table,
@@ -1579,7 +1848,8 @@ export const buildOfficialReportCssRules = (
     max-width: 100%;
     border-collapse: collapse;
     border: 1px solid #334155;
-    font-size: ${isPortrait ? '7.6pt' : '8pt'};
+    font-size: ${isPortrait ? '7.2pt' : '7.6pt'};
+    margin-bottom: 1.5px;
   }
 
   ${prefix} .formal-table thead,
@@ -1604,38 +1874,41 @@ export const buildOfficialReportCssRules = (
     background-color: #e2e8f0 !important;
     color: #0f172a !important;
     font-family: 'Vazirmatn', Tahoma, sans-serif !important;
-    font-size: ${isPortrait ? '7.6pt' : '8pt'} !important;
+    font-size: ${isPortrait ? '7.2pt' : '7.6pt'} !important;
     font-weight: 800 !important;
-    padding: ${isPortrait ? '4px 4px' : '5px 5px'} !important;
+    padding: ${isPortrait ? '2.5px 3.5px' : '3px 4px'} !important;
     border: 1px solid #64748b !important;
-    text-align: center;
+    text-align: center !important;
     vertical-align: middle !important;
-    line-height: 1.35;
+    line-height: 1.22;
     overflow-wrap: break-word;
   }
 
   ${prefix} .formal-table td,
   ${prefix} .data-table td {
-    padding: ${isPortrait ? '4px 4px' : '4.5px 5px'} !important;
+    padding: ${isPortrait ? '2.5px 3.5px' : '3px 4px'} !important;
     border: 1px solid #94a3b8 !important;
+    text-align: center !important;
     vertical-align: middle !important;
     color: #0f172a !important;
     font-family: 'Vazirmatn', Tahoma, sans-serif !important;
-    font-size: ${isPortrait ? '7.6pt' : '8pt'} !important;
+    font-size: ${isPortrait ? '7.2pt' : '7.6pt'} !important;
+    line-height: 1.25;
     overflow-wrap: break-word;
   }
 
   ${prefix} .compact-table th,
   ${prefix} .compact-table td {
-    padding: 4px 5px;
+    padding: 2.5px 4px;
   }
 
   ${prefix} .center-cells td {
-    text-align: center;
+    text-align: center !important;
   }
 
   ${prefix} .num-cell {
-    text-align: center;
+    text-align: center !important;
+    vertical-align: middle !important;
     font-variant-numeric: tabular-nums;
     direction: ltr;
     white-space: nowrap;
@@ -1650,22 +1923,24 @@ export const buildOfficialReportCssRules = (
   ${prefix} .mono-code {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-weight: 700;
-    font-size: ${isPortrait ? '7.8pt' : '8.2pt'};
+    font-size: ${isPortrait ? '7.3pt' : '7.7pt'};
   }
 
   ${prefix} .center-cell {
-    text-align: center;
+    text-align: center !important;
+    vertical-align: middle !important;
   }
 
   ${prefix} .desc-cell {
-    text-align: right;
-    line-height: 1.45;
+    text-align: center !important;
+    vertical-align: middle !important;
+    line-height: 1.28;
     font-weight: 500;
   }
 
   ${prefix} .row-subnote {
-    margin-top: 2px;
-    font-size: 7.2pt;
+    margin-top: 1px;
+    font-size: 6.7pt;
     color: #475569;
     font-weight: 600;
   }
@@ -1680,9 +1955,9 @@ export const buildOfficialReportCssRules = (
 
   ${prefix} .type-tag {
     display: inline-block;
-    font-size: 7.2pt;
+    font-size: 6.8pt;
     font-weight: 700;
-    padding: 1px 4px;
+    padding: 0.5px 3.5px;
     border: 1px solid #cbd5e1;
     background: #f8fafc;
     color: #0f172a;
@@ -1715,9 +1990,9 @@ export const buildOfficialReportCssRules = (
     border: 1px solid #334155;
     border-top: none;
     background: #ffffff;
-    padding: 8px 10px;
-    font-size: 8.4pt;
-    line-height: 1.6;
+    padding: 4px 7px;
+    font-size: 7.7pt;
+    line-height: 1.38;
     color: #0f172a;
     white-space: pre-line;
   }
@@ -1727,13 +2002,13 @@ export const buildOfficialReportCssRules = (
   }
 
   ${prefix} .status-text {
-    font-size: 7.2pt;
+    font-size: 6.8pt;
     color: #334155;
     font-weight: 600;
   }
 
   ${prefix} .pricelist-block {
-    margin-top: 10px;
+    margin-top: 5px;
   }
 
   ${prefix} .pricelist-banner {
@@ -1743,8 +2018,8 @@ export const buildOfficialReportCssRules = (
     background: #f1f5f9;
     border: 1px solid #334155;
     border-bottom: none;
-    padding: 5px 10px;
-    font-size: 8.3pt;
+    padding: 3px 7px;
+    font-size: 7.7pt;
     font-weight: 800;
     color: #0f172a;
   }
@@ -1753,9 +2028,9 @@ export const buildOfficialReportCssRules = (
     background: #f8fafc;
     border-top: 1.5px solid #334155 !important;
     border-bottom: 1px solid #64748b !important;
-    padding: 4px 8px !important;
+    padding: 2.5px 6px !important;
     font-weight: 800;
-    font-size: 8pt;
+    font-size: 7.4pt;
     color: #0f172a;
   }
 
@@ -1768,7 +2043,7 @@ export const buildOfficialReportCssRules = (
   ${prefix} .chapter-subtotal-row td {
     background: #f1f5f9;
     font-weight: 800;
-    font-size: 8pt;
+    font-size: 7.4pt;
     border-top: 1.2px solid #475569 !important;
     color: #0f172a;
   }
@@ -1776,57 +2051,65 @@ export const buildOfficialReportCssRules = (
   ${prefix} .grand-row td {
     background: #e2e8f0;
     font-weight: 800;
-    font-size: 8.4pt;
+    font-size: 7.8pt;
     border-top: 1.6px solid #0f172a !important;
     color: #0f172a;
-    padding: 5.5px 6px;
+    padding: 3.5px 5px;
   }
 
   ${prefix} .final-grand-table {
-    border: 1.8px solid #0f172a;
+    border: 1.6px solid #0f172a;
   }
 
   ${prefix} .final-grand-row td {
     background: #f1f5f9;
-    padding: 7px 10px;
-    font-size: 9pt;
+    padding: 4px 8px;
+    font-size: 8.2pt;
     border-color: #0f172a;
   }
 
   ${prefix} .final-lbl {
     color: #334155;
-    font-size: 8pt;
-    margin-left: 5px;
+    font-size: 7.4pt;
+    margin-left: 4px;
   }
 
   ${prefix} .empty-cell,
   ${prefix} .empty-box {
     text-align: center;
-    padding: 18px;
+    padding: 8px;
     color: #64748b;
     border: 1px solid #94a3b8;
     background: #f8fafc;
+    font-size: 7.5pt;
   }
 
   ${prefix} .keep-together {
-    break-inside: avoid;
-    page-break-inside: avoid;
+    break-inside: auto;
+    page-break-inside: auto;
   }
 
   ${prefix} .sig-section {
-    margin-top: 14px;
+    margin-top: 1.5px;
     width: 100%;
-    break-inside: ${isPortrait ? 'auto' : 'avoid'} !important;
-    page-break-inside: ${isPortrait ? 'auto' : 'avoid'} !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  ${prefix} .sig-section .section-bar {
+    padding: 2px 6px;
+    font-size: 7.2pt;
+    line-height: 1.2;
   }
 
   ${prefix} .sig-grid {
     display: grid;
-    grid-template-columns: ${isPortrait ? '1fr' : 'repeat(3, minmax(0, 1fr))'} !important;
-    gap: 6px;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+    align-items: stretch;
+    gap: 4px;
     border: 1px solid #334155;
     border-top: none;
-    padding: 6px;
+    padding: 3px;
     background: #ffffff;
     width: 100%;
   }
@@ -1839,6 +2122,7 @@ export const buildOfficialReportCssRules = (
     min-width: 0 !important;
     width: 100% !important;
     max-width: 100% !important;
+    height: 100%;
     break-inside: avoid !important;
     page-break-inside: avoid !important;
   }
@@ -1846,37 +2130,41 @@ export const buildOfficialReportCssRules = (
   ${prefix} .sig-tier-head {
     background: #f1f5f9;
     border-bottom: 1px solid #64748b;
-    padding: 4px 6px;
-    min-height: 24px;
-    line-height: 1.4;
-    font-size: 7.5pt;
+    padding: 2px 4px;
+    min-height: 18px;
+    line-height: 1.2;
+    font-size: ${isPortrait ? '6.4pt' : '6.9pt'};
     font-weight: 800;
     color: #0f172a;
     text-align: center;
     overflow-wrap: break-word;
+    flex-shrink: 0;
   }
 
   ${prefix} .sig-boxes-row {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
-    gap: 4px;
-    padding: 4px;
+    align-items: stretch;
+    flex: 1 1 auto;
+    gap: 2.5px;
+    padding: 2.5px;
     width: 100%;
   }
 
   ${prefix} .sig-cell {
     border: 1px dashed #94a3b8;
-    padding: 4px 3px;
+    padding: ${isPortrait ? '2px 2px 2.5px' : '2.5px 3px'};
     text-align: center;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    height: 142px !important;
-    min-height: 142px !important;
-    max-height: 142px !important;
+    gap: 1px;
+    min-height: ${isPortrait ? '84px' : '88px'};
+    height: 100%;
     min-width: 0 !important;
     width: 100% !important;
     box-sizing: border-box !important;
+    overflow: hidden;
     background: #ffffff;
   }
 
@@ -1886,68 +2174,81 @@ export const buildOfficialReportCssRules = (
   }
 
   ${prefix} .sig-role {
-    font-size: 6.9pt;
+    font-size: ${isPortrait ? '5.6pt' : '6.2pt'};
     font-weight: 800;
     color: #0f172a;
     border-bottom: 1px solid #cbd5e1;
-    padding: 1px 2px 2px;
-    line-height: 1.28;
+    padding: 0 1px 1.5px;
+    line-height: 1.15;
     overflow-wrap: break-word;
+    flex-shrink: 0;
   }
 
   ${prefix} .sig-person {
-    font-size: 7.2pt;
+    font-size: ${isPortrait ? '5.9pt' : '6.5pt'};
     font-weight: 800;
     color: #0f172a;
-    line-height: 1.26;
-    padding: 2px 1px 0;
+    line-height: 1.15;
+    padding: 1px 1px 0;
     overflow-wrap: break-word;
+    flex-shrink: 0;
   }
 
   ${prefix} .sig-title {
-    font-size: 6.4pt;
+    font-size: ${isPortrait ? '5.2pt' : '5.8pt'};
     font-weight: 600;
     color: #334155;
-    line-height: 1.24;
+    line-height: 1.12;
     padding: 0 1px;
     overflow-wrap: break-word;
+    flex-shrink: 0;
   }
 
   ${prefix} .sig-org {
-    font-size: 6.1pt;
+    font-size: ${isPortrait ? '5pt' : '5.5pt'};
     font-weight: 600;
     color: #475569;
-    line-height: 1.24;
+    line-height: 1.12;
     padding: 0 1px;
     overflow-wrap: break-word;
+    flex-shrink: 0;
   }
 
   ${prefix} .sig-stamp-area {
-    height: 40px !important;
-    min-height: 40px !important;
+    flex: 1 1 auto;
+    min-height: ${isPortrait ? '24px' : '28px'};
+    width: 100%;
     display: flex;
     align-items: center;
     justify-content: center;
-    margin: 1px 0;
+    padding: 1px 0;
+    margin: 0;
+    overflow: hidden;
   }
 
   ${prefix} .sig-img {
-    max-height: 38px !important;
-    max-width: 94% !important;
+    max-height: ${isPortrait ? '22px' : '26px'} !important;
+    max-width: 92% !important;
+    width: auto;
+    height: auto;
     object-fit: contain;
+    display: block;
+    margin: 0 auto;
   }
 
   ${prefix} .sig-placeholder {
-    font-size: 6.4pt;
+    font-size: ${isPortrait ? '5.1pt' : '5.7pt'};
     color: #94a3b8;
     white-space: nowrap;
   }
 
   ${prefix} .sig-meta {
+    flex-shrink: 0;
+    width: 100%;
     border-top: 1px dashed #cbd5e1;
-    padding: 2px 1px 0;
-    line-height: 1.22;
-    font-size: 6.2pt;
+    padding: 1.5px 1px 0;
+    line-height: 1.15;
+    font-size: ${isPortrait ? '5pt' : '5.6pt'};
     color: #334155;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
@@ -1959,52 +2260,53 @@ export const buildOfficialReportCssRules = (
     grid-template-columns: repeat(3, minmax(0, 1fr));
     border: 1px solid #334155;
     background: #f8fafc;
-    margin-bottom: 10px;
-    font-size: 8pt;
+    margin-bottom: 2px;
+    font-size: 7.4pt;
     break-inside: avoid;
     page-break-inside: avoid;
   }
 
   ${prefix} .meta-strip-cell {
-    padding: 5px 8px;
+    padding: 2.5px 6px;
     border-left: 1px solid #cbd5e1;
     border-bottom: 1px solid #cbd5e1;
     color: #0f172a;
-    line-height: 1.45;
+    line-height: 1.25;
+    text-align: center !important;
   }
 
   ${prefix} .meta-strip-cell strong {
     color: #334155;
     font-weight: 800;
-    margin-left: 4px;
+    margin-left: 3px;
   }
 
   ${prefix} .kpi-grid-4 {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 6px;
-    margin-bottom: 10px;
+    gap: 4px;
+    margin-bottom: 2px;
     break-inside: avoid;
     page-break-inside: avoid;
   }
 
   ${prefix} .kpi-box {
     border: 1px solid #475569;
-    border-radius: 4px;
-    padding: 6px 8px;
+    border-radius: 3px;
+    padding: 3px 6px;
     background: #f8fafc;
     text-align: center;
   }
 
   ${prefix} .kpi-lbl {
-    font-size: 7.3pt;
+    font-size: 6.8pt;
     font-weight: 700;
     color: #475569;
-    margin-bottom: 2px;
+    margin-bottom: 1px;
   }
 
   ${prefix} .kpi-val {
-    font-size: 8.6pt;
+    font-size: 7.9pt;
     font-weight: 800;
     color: #0f172a;
     font-variant-numeric: tabular-nums;
@@ -2014,19 +2316,20 @@ export const buildOfficialReportCssRules = (
   ${prefix} .sec-title {
     background: #0f172a;
     color: #ffffff;
-    font-size: 8.6pt;
+    font-size: 7.9pt;
     font-weight: 700;
-    padding: 5px 10px;
+    padding: 3px 7px;
     border: 1px solid #0f172a;
-    margin: 10px 0 0 0;
+    margin: 2px 0 0 0;
+    line-height: 1.25;
   }
 
   ${prefix} .official-table {
     width: 100%;
     border-collapse: collapse;
-    border: 1.5px solid #334155;
-    font-size: 7.9pt;
-    margin-bottom: 10px;
+    border: 1.3px solid #334155;
+    font-size: ${isPortrait ? '7.2pt' : '7.6pt'};
+    margin-bottom: 1.5px;
   }
 
   ${prefix} .official-table thead {
@@ -2046,22 +2349,25 @@ export const buildOfficialReportCssRules = (
     background: #e2e8f0;
     color: #0f172a;
     font-weight: 800;
-    padding: 5px 5px;
+    padding: 3px 4px;
     border: 1px solid #64748b;
-    text-align: center;
-    line-height: 1.35;
+    text-align: center !important;
+    vertical-align: middle !important;
+    line-height: 1.22;
   }
 
   ${prefix} .official-table td {
-    padding: 4.5px 6px;
+    padding: 2.5px 4.5px;
     border: 1px solid #94a3b8;
-    vertical-align: middle;
+    text-align: center !important;
+    vertical-align: middle !important;
     color: #0f172a;
-    line-height: 1.45;
+    line-height: 1.25;
   }
 
   ${prefix} .official-table td.c {
-    text-align: center;
+    text-align: center !important;
+    vertical-align: middle !important;
   }
 
   ${prefix} .official-table .mono,
@@ -2069,6 +2375,7 @@ export const buildOfficialReportCssRules = (
     font-variant-numeric: tabular-nums;
     direction: ltr;
     font-weight: 600;
+    text-align: center !important;
   }
 
   ${prefix} .official-table tr.subtotal-row td {
@@ -2076,16 +2383,18 @@ export const buildOfficialReportCssRules = (
     font-weight: 800;
     border-top: 1.2px solid #475569;
     color: #0f172a;
+    text-align: center !important;
   }
 
   ${prefix} .official-table tr.totals-row td {
     background: #e2e8f0;
     font-weight: 800;
-    font-size: 8.3pt;
-    border-top: 1.6px solid #0f172a;
-    border-bottom: 1.6px solid #0f172a;
+    font-size: 7.7pt;
+    border-top: 1.5px solid #0f172a;
+    border-bottom: 1.5px solid #0f172a;
     color: #0f172a;
-    padding: 5.5px 6px;
+    padding: 3.5px 5px;
+    text-align: center !important;
   }
 `;
 };
@@ -2120,7 +2429,7 @@ export const buildOfficialEstimateReportParts = (
     .join('');
 
   const defaultCrestSvg = `
-    <svg width="32" height="32" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <svg width="24" height="24" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
       <rect x="1" y="1" width="30" height="30" rx="5" stroke="#0f172a" stroke-width="1.6" fill="#f8fafc"/>
       <path d="M9 9V23M23 9V23M9 16H23" stroke="#0f172a" stroke-width="2.2" stroke-linecap="round"/>
     </svg>
@@ -2183,7 +2492,7 @@ export const buildOfficialEstimateReportParts = (
             <th>جمع کل برآورد پایه / خام (${escapeHtml(currency)})</th>
             <th>ضریب موثر میانگین</th>
             <th>جمع کل برآورد با ضرایب (${escapeHtml(currency)})</th>
-            <th>مبلغ اولیه قرارداد (${escapeHtml(currency)})</th>
+            <th>${data.hasApprovedContractRevisions ? 'سقف فعلی قرارداد با ابلاغیه‌ها' : 'مبلغ اولیه قرارداد'} (${escapeHtml(currency)})</th>
             <th>اختلاف برآورد و پیمان (${escapeHtml(currency)})</th>
             <th>تطابق با پیمان</th>
           </tr>
@@ -2193,20 +2502,26 @@ export const buildOfficialEstimateReportParts = (
             <td class="num-cell strong">${formatFaCurrency(data.totalRaw)}</td>
             <td class="num-cell">${formatFaNumber(data.avgMultiplier, 4)}</td>
             <td class="num-cell strong">${formatFaCurrency(data.totalWithCoeff)}</td>
-            <td class="num-cell">${data.contractInitialBudget > 0 ? formatFaCurrency(data.contractInitialBudget) : 'ثبت نشده'}</td>
+            <td class="num-cell">${
+              (data.contractCurrentCeiling || data.contractInitialBudget) > 0
+                ? formatFaCurrency(data.contractCurrentCeiling || data.contractInitialBudget)
+                : 'ثبت نشده'
+            }</td>
             <td class="num-cell strong" dir="ltr">${
-              data.contractInitialBudget > 0
+              (data.contractCurrentCeiling || data.contractInitialBudget) > 0
                 ? `${data.budgetDiff > 0 ? '+' : ''}${formatFaCurrency(data.budgetDiff)}`
                 : '---'
             }</td>
             <td class="num-cell strong">${
-              data.contractInitialBudget > 0 ? `${formatFaNumber(data.budgetMatchPercent, 1)}٪` : '---'
+              (data.contractCurrentCeiling || data.contractInitialBudget) > 0
+                ? `${formatFaNumber(data.budgetMatchPercent, 1)}٪`
+                : '---'
             }</td>
           </tr>
         </tbody>
       </table>
 
-      <table class="formal-table compact-table" style="margin-top: 6px;">
+      <table class="formal-table compact-table" style="margin-top: 4px;">
         <thead>
           <tr>
             <th style="width: 30%; text-align: right;">دسته‌بندی اقلام برآورد پیمان</th>
@@ -2372,6 +2687,25 @@ export const buildOfficialEstimateReportParts = (
                                     row.item.independentCoefficient && row.item.independentCoefficient !== 1
                                       ? `<div class="row-subnote">ضریب اختصاصی مستقل: ${formatFaNumber(row.item.independentCoefficient, 4)}</div>`
                                       : '';
+                                  const refMetaParts: string[] = [];
+                                  if (row.item.priceAnalysisRef) {
+                                    refMetaParts.push(`مرجع آنالیز/فاکتور: ${escapeHtml(row.item.priceAnalysisRef)}`);
+                                  }
+                                  if (row.item.addedViaVariationNumber) {
+                                    refMetaParts.push(`تغییر مقادیر #${escapeHtml(row.item.addedViaVariationNumber)}`);
+                                  }
+                                  const refMetaNote =
+                                    refMetaParts.length > 0
+                                      ? `<div class="row-subnote">${refMetaParts.join(' | ')}</div>`
+                                      : '';
+                                  const origQtyVal =
+                                    row.item.originalContractQty !== undefined
+                                      ? Number(row.item.originalContractQty)
+                                      : undefined;
+                                  const origQtyNote =
+                                    origQtyVal !== undefined && Math.abs(origQtyVal - row.quantity) > 0.0001
+                                      ? `<div class="row-subnote">${origQtyVal === 0 ? 'آیتم جدید' : `اولیه: ${formatFaNumber(origQtyVal)}`}</div>`
+                                      : '';
                                   return `
                                     <tr class="${row.resolvedType !== 'NORMAL' ? 'tinted-special-row' : ''}">
                                       <td class="num-cell">${formatFaNumber(globalRowCounter)}</td>
@@ -2380,9 +2714,13 @@ export const buildOfficialEstimateReportParts = (
                                       <td class="desc-cell">
                                         <div>${escapeHtml(row.item.description)}</div>
                                         ${indepCoefNote}
+                                        ${refMetaNote}
                                       </td>
                                       <td class="center-cell">${escapeHtml(row.item.unit || '---')}</td>
-                                      <td class="num-cell strong">${formatFaNumber(row.quantity)}</td>
+                                      <td class="num-cell strong">
+                                        <div>${formatFaNumber(row.quantity)}</div>
+                                        ${origQtyNote}
+                                      </td>
                                       <td class="num-cell">${formatFaCurrency(row.unitPrice)}</td>
                                       <td class="num-cell">${formatFaCurrency(row.rawAmount)}</td>
                                       <td class="num-cell">${formatFaNumber(row.effectiveMultiplier, 3)}</td>
@@ -2428,7 +2766,7 @@ export const buildOfficialEstimateReportParts = (
             : `<div class="empty-box">هیچ ردیفی برای چاپ با تنظیمات انتخاب‌شده وجود ندارد.</div>`
         }
 
-        <table class="formal-table final-grand-table" style="margin-top: 10px;">
+        <table class="formal-table final-grand-table" style="margin-top: 4px;">
           <tbody>
             <tr class="final-grand-row">
               <td style="width: 44%; font-weight: 800;">جمع کل نهایی برآورد منضم به پیمان (${formatFaNumber(data.totalRowCount)} ردیف در ${formatFaNumber(data.priceLists.length)} فهرست‌بها):</td>
@@ -2449,86 +2787,101 @@ export const buildOfficialEstimateReportParts = (
 
   const bodyHtml = `
     <div class="sheet-container">
-      <div class="running-header">
-        <span><strong>پروژه:</strong> ${escapeHtml(project?.title || '---')} | <strong>شماره پیمان:</strong> ${escapeHtml(contractNo)}</span>
-        <span>${escapeHtml(reportTitle)} | <strong>تاریخ چاپ:</strong> ${nowDate}</span>
-      </div>
       <div class="report-body-flow">
-              <table class="doc-header-table">
-                <tr>
-                  <td class="brand-cell">
-                    <div class="logos-row">
-                      ${logoImgs || defaultCrestSvg}
-                    </div>
-                    <div class="system-name">سامانه جامع مدیریت و کنترل پروژه همیار</div>
-                  </td>
-                  <td class="title-cell">
-                    <h1 class="doc-main-title">${escapeHtml(reportTitle)}</h1>
-                    <div class="doc-sub-title">
-                      قراردادهای فهرست‌بهایی — دفتر فنی و کنترل پیمان
-                    </div>
-                  </td>
-                  <td class="meta-cell">
-                    <table class="meta-inner-table">
-                      <tr>
-                        <td class="meta-lbl">کد مدرک</td>
-                        <td class="meta-val" dir="ltr">${escapeHtml(docCode)}</td>
-                      </tr>
-                      <tr>
-                        <td class="meta-lbl">شماره پیمان</td>
-                        <td class="meta-val">${escapeHtml(contractNo)}</td>
-                      </tr>
-                      <tr>
-                        <td class="meta-lbl">تاریخ گزارش</td>
-                        <td class="meta-val">${nowDate}</td>
-                      </tr>
-                      <tr>
-                        <td class="meta-lbl">دامنه / فیلتر</td>
-                        <td class="meta-val">${escapeHtml(scopeText)} · ${escapeHtml(workflowText)}</td>
-                      </tr>
-                      <tr>
-                        <td class="meta-lbl">نسخه سامانه</td>
-                        <td class="meta-val" dir="ltr">${SYSTEM_REPORT_VERSION}</td>
-                      </tr>
-                    </table>
-                  </td>
-                </tr>
-              </table>
+        <table class="official-page-shell-table">
+          <thead class="official-page-thead">
+            <tr>
+              <td class="official-page-shell-cell">
+                <table class="doc-header-table">
+                  <tr>
+                    <td class="brand-cell">
+                      <div class="logos-row">
+                        ${logoImgs || defaultCrestSvg}
+                      </div>
+                      <div class="system-name">سامانه جامع مدیریت و کنترل پروژه همیار</div>
+                    </td>
+                    <td class="title-cell">
+                      <h1 class="doc-main-title">${escapeHtml(reportTitle)}</h1>
+                      <div class="doc-sub-title">
+                        قراردادهای فهرست‌بهایی — دفتر فنی و کنترل پیمان
+                      </div>
+                    </td>
+                    <td class="meta-cell">
+                      <table class="meta-inner-table">
+                        <tr>
+                          <td class="meta-lbl">کد مدرک</td>
+                          <td class="meta-val" dir="ltr">${escapeHtml(docCode)}</td>
+                        </tr>
+                        <tr>
+                          <td class="meta-lbl">شماره پیمان</td>
+                          <td class="meta-val">${escapeHtml(contractNo)}</td>
+                        </tr>
+                        <tr>
+                          <td class="meta-lbl">تاریخ گزارش</td>
+                          <td class="meta-val">${nowDate}</td>
+                        </tr>
+                        <tr>
+                          <td class="meta-lbl">دامنه / فیلتر</td>
+                          <td class="meta-val">${escapeHtml(scopeText)} · ${escapeHtml(workflowText)}</td>
+                        </tr>
+                        <tr>
+                          <td class="meta-lbl">نسخه سامانه</td>
+                          <td class="meta-val" dir="ltr">${SYSTEM_REPORT_VERSION}</td>
+                        </tr>
+                      </table>
+                    </td>
+                  </tr>
+                </table>
 
-              <table class="project-spec-table">
-                <tr>
-                  <td class="spec-lbl">عنوان پروژه</td>
-                  <td class="spec-val">${escapeHtml(project?.title || '---')}</td>
-                  <td class="spec-lbl">کارفرما</td>
-                  <td class="spec-val">${escapeHtml(project?.employerName || '---')}</td>
-                </tr>
-                <tr>
-                  <td class="spec-lbl">دستگاه نظارت (مشاور)</td>
-                  <td class="spec-val">${escapeHtml(project?.consultantName || '---')}</td>
-                  <td class="spec-lbl">پیمانکار اجرایی</td>
-                  <td class="spec-val">${escapeHtml(project?.contractorName || '---')}</td>
-                </tr>
-                <tr>
-                  <td class="spec-lbl">فهرست‌بهای مبنا</td>
-                  <td class="spec-val">${
-                    project?.priceLists && project.priceLists.length > 0
-                      ? escapeHtml(
-                          project.priceLists
-                            .map((pl) => `${pl.title}${pl.year ? ` (${pl.year})` : ''}`)
-                            .join(' / '),
-                        )
-                      : 'فهرست‌بهای عمومی'
-                  }</td>
-                  <td class="spec-lbl">مدت پیمان</td>
-                  <td class="spec-val">${escapeHtml(project?.startDate || '---')} الی ${escapeHtml(project?.endDate || '---')}</td>
-                </tr>
-              </table>
-
-              ${coeffSectionHtml}
-              ${financialOverviewHtml}
-              ${chapterSummaryHtml}
-              ${detailsSectionHtml}
-              ${renderFormalSignaturesMatrix(data.signatories, project)}
+                <table class="project-spec-table">
+                  <tr>
+                    <td class="spec-lbl">عنوان پروژه</td>
+                    <td class="spec-val">${escapeHtml(project?.title || '---')}</td>
+                    <td class="spec-lbl">کارفرما</td>
+                    <td class="spec-val">${escapeHtml(project?.employerName || '---')}</td>
+                  </tr>
+                  <tr>
+                    <td class="spec-lbl">دستگاه نظارت (مشاور)</td>
+                    <td class="spec-val">${escapeHtml(project?.consultantName || '---')}</td>
+                    <td class="spec-lbl">پیمانکار اجرایی</td>
+                    <td class="spec-val">${escapeHtml(project?.contractorName || '---')}</td>
+                  </tr>
+                  <tr>
+                    <td class="spec-lbl">فهرست‌بهای مبنا</td>
+                    <td class="spec-val">${
+                      project?.priceLists && project.priceLists.length > 0
+                        ? escapeHtml(
+                            project.priceLists
+                              .map((pl) => `${pl.title}${pl.year ? ` (${pl.year})` : ''}`)
+                              .join(' / '),
+                          )
+                        : 'فهرست‌بهای عمومی'
+                    }</td>
+                    <td class="spec-lbl">مدت پیمان</td>
+                    <td class="spec-val">${escapeHtml(project?.startDate || '---')} الی ${escapeHtml(project?.endDate || '---')}</td>
+                  </tr>
+                </table>
+              </td>
+            </tr>
+          </thead>
+          <tbody class="official-page-tbody">
+            <tr>
+              <td class="official-page-shell-cell">
+                ${coeffSectionHtml}
+                ${financialOverviewHtml}
+                ${chapterSummaryHtml}
+                ${detailsSectionHtml}
+              </td>
+            </tr>
+          </tbody>
+          <tfoot class="official-page-tfoot">
+            <tr>
+              <td class="official-page-shell-cell">
+                ${renderFormalSignaturesMatrix(data.signatories, project)}
+              </td>
+            </tr>
+          </tfoot>
+        </table>
       </div>
     </div>
   `;
@@ -2720,16 +3073,19 @@ export const assembleOfficialReportParts = ({
   const contractNo = project?.contractNumber || '---';
 
   const logos = SystemAdminService.getProjectOrgLogos(project);
+  const safeEmployerLogo = sanitizeSafeImageSrc(logos.employerLogo);
+  const safeConsultantLogo = sanitizeSafeImageSrc(logos.consultantLogo);
+  const safeContractorLogo = sanitizeSafeImageSrc(logos.contractorLogo);
   const logoImgs = [
-    logos.employerLogo ? `<img src="${logos.employerLogo}" alt="لوگوی کارفرما" class="org-logo" />` : '',
-    logos.consultantLogo ? `<img src="${logos.consultantLogo}" alt="لوگوی مشاور" class="org-logo" />` : '',
-    logos.contractorLogo ? `<img src="${logos.contractorLogo}" alt="لوگوی پیمانکار" class="org-logo" />` : '',
+    safeEmployerLogo ? `<img src="${safeEmployerLogo}" alt="لوگوی کارفرما" class="org-logo" />` : '',
+    safeConsultantLogo ? `<img src="${safeConsultantLogo}" alt="لوگوی مشاور" class="org-logo" />` : '',
+    safeContractorLogo ? `<img src="${safeContractorLogo}" alt="لوگوی پیمانکار" class="org-logo" />` : '',
   ]
     .filter(Boolean)
     .join('');
 
   const defaultCrestSvg = `
-    <svg width="32" height="32" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <svg width="24" height="24" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
       <rect x="1" y="1" width="30" height="30" rx="5" stroke="#0f172a" stroke-width="1.6" fill="#f8fafc"/>
       <path d="M9 9V23M23 9V23M9 16H23" stroke="#0f172a" stroke-width="2.2" stroke-linecap="round"/>
     </svg>
@@ -2737,87 +3093,102 @@ export const assembleOfficialReportParts = ({
 
   const bodyHtml = `
     <div class="sheet-container">
-      <div class="running-header">
-        <span><strong>پروژه:</strong> ${escapeHtml(project?.title || '---')} | <strong>شماره پیمان:</strong> ${escapeHtml(contractNo)}</span>
-        <span>${escapeHtml(reportTitle)} | <strong>تاریخ چاپ:</strong> ${nowDate}</span>
-      </div>
       <div class="report-body-flow">
-              <table class="doc-header-table">
-                <tr>
-                  <td class="brand-cell">
-                    <div class="logos-row">
-                      ${logoImgs || defaultCrestSvg}
-                    </div>
-                    <div class="system-name">سامانه جامع مدیریت و کنترل پروژه همیار</div>
-                  </td>
-                  <td class="title-cell">
-                    <h1 class="doc-main-title">${escapeHtml(reportTitle)}</h1>
-                    <div class="doc-sub-title">${escapeHtml(subTitle)}</div>
-                  </td>
-                  <td class="meta-cell">
-                    <table class="meta-inner-table">
-                      <tr>
-                        <td class="meta-lbl">کد مدرک</td>
-                        <td class="meta-val" dir="ltr">${escapeHtml(docCode)}</td>
-                      </tr>
-                      <tr>
-                        <td class="meta-lbl">شماره پیمان</td>
-                        <td class="meta-val">${escapeHtml(contractNo)}</td>
-                      </tr>
-                      <tr>
-                        <td class="meta-lbl">تاریخ گزارش</td>
-                        <td class="meta-val">${nowDate}</td>
-                      </tr>
-                      <tr>
-                        <td class="meta-lbl">دامنه گزارش</td>
-                        <td class="meta-val">${escapeHtml(scopeText)}</td>
-                      </tr>
-                      <tr>
-                        <td class="meta-lbl">نسخه سامانه</td>
-                        <td class="meta-val" dir="ltr">${SYSTEM_REPORT_VERSION}</td>
-                      </tr>
-                    </table>
-                  </td>
-                </tr>
-              </table>
+        <table class="official-page-shell-table">
+          <thead class="official-page-thead">
+            <tr>
+              <td class="official-page-shell-cell">
+                <table class="doc-header-table">
+                  <tr>
+                    <td class="brand-cell">
+                      <div class="logos-row">
+                        ${logoImgs || defaultCrestSvg}
+                      </div>
+                      <div class="system-name">سامانه جامع مدیریت و کنترل پروژه همیار</div>
+                    </td>
+                    <td class="title-cell">
+                      <h1 class="doc-main-title">${escapeHtml(reportTitle)}</h1>
+                      <div class="doc-sub-title">${escapeHtml(subTitle)}</div>
+                    </td>
+                    <td class="meta-cell">
+                      <table class="meta-inner-table">
+                        <tr>
+                          <td class="meta-lbl">کد مدرک</td>
+                          <td class="meta-val" dir="ltr">${escapeHtml(docCode)}</td>
+                        </tr>
+                        <tr>
+                          <td class="meta-lbl">شماره پیمان</td>
+                          <td class="meta-val">${escapeHtml(contractNo)}</td>
+                        </tr>
+                        <tr>
+                          <td class="meta-lbl">تاریخ گزارش</td>
+                          <td class="meta-val">${nowDate}</td>
+                        </tr>
+                        <tr>
+                          <td class="meta-lbl">دامنه گزارش</td>
+                          <td class="meta-val">${escapeHtml(scopeText)}</td>
+                        </tr>
+                        <tr>
+                          <td class="meta-lbl">نسخه سامانه</td>
+                          <td class="meta-val" dir="ltr">${SYSTEM_REPORT_VERSION}</td>
+                        </tr>
+                      </table>
+                    </td>
+                  </tr>
+                </table>
 
-              <table class="project-spec-table">
-                <tr>
-                  <td class="spec-lbl">عنوان پروژه</td>
-                  <td class="spec-val">${escapeHtml(project?.title || '---')}</td>
-                  <td class="spec-lbl">کارفرما</td>
-                  <td class="spec-val">${escapeHtml(project?.employerName || '---')}</td>
-                </tr>
-                <tr>
-                  <td class="spec-lbl">دستگاه نظارت (مشاور)</td>
-                  <td class="spec-val">${escapeHtml(project?.consultantName || '---')}</td>
-                  <td class="spec-lbl">پیمانکار اجرایی</td>
-                  <td class="spec-val">${escapeHtml(project?.contractorName || '---')}</td>
-                </tr>
-                <tr>
-                  <td class="spec-lbl">${
-                    isBreakdownContractProject(project)
-                      ? 'نوع و مبنای قرارداد'
-                      : 'فهرست‌بهای مبنا'
-                  }</td>
-                  <td class="spec-val">${
-                    isBreakdownContractProject(project)
-                      ? escapeHtml(getBreakdownContractTypeLabel(project))
-                      : project?.priceLists && project.priceLists.length > 0
-                        ? escapeHtml(
-                            project.priceLists
-                              .map((pl) => `${pl.title}${pl.year ? ` (${pl.year})` : ''}`)
-                              .join(' / '),
-                          )
-                        : 'فهرست‌بهای عمومی'
-                  }</td>
-                  <td class="spec-lbl">مدت پیمان</td>
-                  <td class="spec-val">${escapeHtml(project?.startDate || '---')} الی ${escapeHtml(project?.endDate || '---')}</td>
-                </tr>
-              </table>
-
-              ${innerSectionsHtml}
-              ${renderFormalSignaturesMatrix(signatories, project)}
+                <table class="project-spec-table">
+                  <tr>
+                    <td class="spec-lbl">عنوان پروژه</td>
+                    <td class="spec-val">${escapeHtml(project?.title || '---')}</td>
+                    <td class="spec-lbl">کارفرما</td>
+                    <td class="spec-val">${escapeHtml(project?.employerName || '---')}</td>
+                  </tr>
+                  <tr>
+                    <td class="spec-lbl">دستگاه نظارت (مشاور)</td>
+                    <td class="spec-val">${escapeHtml(project?.consultantName || '---')}</td>
+                    <td class="spec-lbl">پیمانکار اجرایی</td>
+                    <td class="spec-val">${escapeHtml(project?.contractorName || '---')}</td>
+                  </tr>
+                  <tr>
+                    <td class="spec-lbl">${
+                      isBreakdownContractProject(project)
+                        ? 'نوع و مبنای قرارداد'
+                        : 'فهرست‌بهای مبنا'
+                    }</td>
+                    <td class="spec-val">${
+                      isBreakdownContractProject(project)
+                        ? escapeHtml(getBreakdownContractTypeLabel(project))
+                        : project?.priceLists && project.priceLists.length > 0
+                          ? escapeHtml(
+                              project.priceLists
+                                .map((pl) => `${pl.title}${pl.year ? ` (${pl.year})` : ''}`)
+                                .join(' / '),
+                            )
+                          : 'فهرست‌بهای عمومی'
+                    }</td>
+                    <td class="spec-lbl">مدت پیمان</td>
+                    <td class="spec-val">${escapeHtml(project?.startDate || '---')} الی ${escapeHtml(project?.endDate || '---')}</td>
+                  </tr>
+                </table>
+              </td>
+            </tr>
+          </thead>
+          <tbody class="official-page-tbody">
+            <tr>
+              <td class="official-page-shell-cell">
+                ${innerSectionsHtml}
+              </td>
+            </tr>
+          </tbody>
+          <tfoot class="official-page-tfoot">
+            <tr>
+              <td class="official-page-shell-cell">
+                ${renderFormalSignaturesMatrix(signatories, project)}
+              </td>
+            </tr>
+          </tfoot>
+        </table>
       </div>
     </div>
   `;

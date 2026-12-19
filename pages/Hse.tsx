@@ -1,4 +1,5 @@
 import React, { Component, ErrorInfo, ReactNode, useState, useEffect, useMemo, useCallback } from 'react';
+import { appToast } from '../components/ui';
 import {
   ShieldAlert,
   ShieldCheck,
@@ -18,6 +19,7 @@ import {
   Activity,
   ListChecks,
   CheckCircle2,
+  Check,
   X,
   RefreshCw,
   Bell,
@@ -232,10 +234,9 @@ function HseContent() {
   // Toast State
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
   const showToast = useCallback((message: string, type: 'success' | 'error' = 'success') => {
-    setToast({ message, type });
-    setTimeout(() => {
-      setToast((prev) => (prev?.message === message ? null : prev));
-    }, 4200);
+    if (type === 'error') appToast.error(message);
+    else appToast.success(message);
+    setToast(null);
   }, []);
 
   // Navigation & Filters
@@ -1156,28 +1157,32 @@ function HseContent() {
     const liveStatus = HseService.getCertificateValidityStatus(cert);
     if (liveStatus === 'REJECTED') {
       return (
-        <span className="px-2 py-1 rounded-md bg-rose-700 text-white text-[10px] font-black">
-          مردود / ابطال ✕
+        <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-rose-700 text-white text-[10px] font-black">
+          <X size={11} />
+          <span>مردود / ابطال</span>
         </span>
       );
     }
     if (liveStatus === 'EXPIRED') {
       return (
-        <span className="px-2 py-1 rounded-md bg-rose-100 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-300/70 text-[10px] font-black">
-          منقضی‌شده ✕
+        <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-rose-100 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-300/70 text-[10px] font-black">
+          <X size={11} />
+          <span>منقضی‌شده</span>
         </span>
       );
     }
     if (liveStatus === 'EXPIRING_SOON') {
       return (
-        <span className="px-2 py-1 rounded-md bg-amber-100 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-300/70 text-[10px] font-black">
-          نزدیک انقضا !
+        <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-amber-100 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-300/70 text-[10px] font-black">
+          <AlertTriangle size={11} />
+          <span>نزدیک انقضا</span>
         </span>
       );
     }
     return (
-      <span className="px-2 py-1 rounded-md bg-emerald-100 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 text-[10px] font-black">
-        معتبر ✓
+      <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-100 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 text-[10px] font-black">
+        <Check size={11} />
+        <span>معتبر</span>
       </span>
     );
   };
@@ -1798,8 +1803,9 @@ function HseContent() {
                               </span>
                             )}
                             {inc.socialSecurityReported48h && (
-                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 text-[10px]">
-                                ماده ۶۵ تامین اجتماعی ✓
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 text-[10px]">
+                                <Check size={10} />
+                                <span>ماده ۶۵ تامین اجتماعی</span>
                               </span>
                             )}
                           </div>
@@ -1904,7 +1910,7 @@ function HseContent() {
                         </td>
                         <td className="p-3.5">
                           <span
-                            className={`px-2 py-0.5 rounded-md text-[10px] font-black ${
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-black ${
                               env.complianceStatus === 'COMPLIANT'
                                 ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400'
                                 : env.complianceStatus === 'OBSERVATION'
@@ -1912,11 +1918,22 @@ function HseContent() {
                                 : 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-400'
                             }`}
                           >
-                            {env.complianceStatus === 'COMPLIANT'
-                              ? 'منطبق و استاندارد ✓'
-                              : env.complianceStatus === 'OBSERVATION'
-                              ? 'نیازمند پایش / بهبود !'
-                              : 'عدم انطباق ✕'}
+                            {env.complianceStatus === 'COMPLIANT' ? (
+                              <>
+                                <Check size={11} />
+                                <span>منطبق و استاندارد</span>
+                              </>
+                            ) : env.complianceStatus === 'OBSERVATION' ? (
+                              <>
+                                <AlertTriangle size={11} />
+                                <span>نیازمند پایش / بهبود</span>
+                              </>
+                            ) : (
+                              <>
+                                <X size={11} />
+                                <span>عدم انطباق</span>
+                              </>
+                            )}
                           </span>
                         </td>
                         <td className="p-3.5">
@@ -2274,7 +2291,7 @@ function HseContent() {
                           </td>
                           <td className="p-3.5 space-y-1">
                             <span
-                              className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-black ${
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-black ${
                                 ncr.status === 'CLOSED'
                                   ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-400'
                                   : ncr.status === 'RECTIFIED_PENDING_INSPECTION'
@@ -2282,11 +2299,16 @@ function HseContent() {
                                   : 'bg-rose-100 text-rose-800 dark:bg-rose-950/40 dark:text-rose-400'
                               }`}
                             >
-                              {ncr.status === 'CLOSED'
-                                ? 'بسته شد ✓'
-                                : ncr.status === 'RECTIFIED_PENDING_INSPECTION'
-                                ? 'رفع نقص شده / انتظار بازرسی'
-                                : 'باز (مانع WBS)'}
+                              {ncr.status === 'CLOSED' ? (
+                                <>
+                                  <Check size={11} />
+                                  <span>بسته شد</span>
+                                </>
+                              ) : ncr.status === 'RECTIFIED_PENDING_INSPECTION' ? (
+                                'رفع نقص شده / انتظار بازرسی'
+                              ) : (
+                                'باز (مانع WBS)'
+                              )}
                             </span>
                             <div>
                               <span className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-black ${statusColor}`}>
@@ -2401,8 +2423,9 @@ function HseContent() {
                           <td className="p-3.5 font-black text-stone-900 dark:text-white">
                             <div>{cert.subjectName}</div>
                             {cert.personnelId && (
-                              <span className="text-[10px] text-indigo-600 dark:text-indigo-400 font-bold">
-                                متصل به پرونده پرسنلی HR ✓
+                              <span className="inline-flex items-center gap-1 text-[10px] text-indigo-600 dark:text-indigo-400 font-bold">
+                                <Check size={10} />
+                                <span>متصل به پرونده پرسنلی HR</span>
                               </span>
                             )}
                           </td>

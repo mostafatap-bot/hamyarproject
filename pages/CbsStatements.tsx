@@ -1,5 +1,6 @@
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { appToast } from '../components/ui';
 import * as XLSX from 'xlsx';
 import { 
   FileSignature, 
@@ -56,7 +57,7 @@ import { ModuleId, OrganizationType, SystemUser } from '../systemAdminTypes';
 import { formatUserDisplayFormal, resolveFullUserIdentity, formatSignatureDate } from '../src/utils/userFormatter';
 import { WorkflowHistoryParticipants, SignaturePreviewCard } from '../src/components/common/WorkflowIdentityBadges';
 import { ShamsiDatePicker } from '../components/ShamsiDatePicker';
-import { areDocsLockedForSender } from '../services/officialReportTemplate';
+import { areDocsLockedForSender, escapeHtml } from '../services/officialReportTemplate';
 import { syncProjectMappingToCbsNodes } from '../utils/cbsSync';
 import CbsStatementsOfficialPrintModal from '../src/components/technical-office/CbsStatementsOfficialPrintModal';
 import type { CbsStatementReportKind } from '../services/cbsReportTemplate';
@@ -133,6 +134,7 @@ interface CbsStatement {
   cumulativeProgressPercent?: number;
   applyStatutoryDeductions?: boolean;
   applyVat?: boolean;
+  selectedMinuteIds?: string[];
   updatedAt?: number;
 }
 
@@ -277,6 +279,13 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
   const [formApplyStatutoryDeductions, setFormApplyStatutoryDeductions] = useState<boolean>(true);
   const [formApplyVat, setFormApplyVat] = useState<boolean>(true);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
+  useEffect(() => {
+    if (!toast) return;
+    if (toast.type === 'success') appToast.success(toast.message);
+    else if (toast.type === 'error') appToast.error(toast.message);
+    else appToast.info(toast.message);
+    setToast(null);
+  }, [toast]);
 
   // Delete Modal State
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
@@ -385,6 +394,11 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
   }, [selectedProjectId, isImportDailyReportsModalOpen]);
 
   const [highlightedRecordId, setHighlightedRecordId] = useState<string | null>(null);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+
+  useEffect(() => {
+    setHasUnsavedChanges(false);
+  }, [activeStatementId, selectedProjectId]);
 
   // Listen for project change event
   useEffect(() => {
@@ -875,11 +889,11 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       return true;
     };
 
-    const currentNum = parseInt(activeStatement.number) || 1;
+    const currentNum = parsePersianInt(activeStatement.number) || 1;
     // Include ONLY submitted / non-rejected, non-draft previous statements in sequence
     const prevStatements = projectStatements
-      .filter(s => s.id !== activeStatement.id && (parseInt(s.number) || 0) < currentNum && isPreviousCountableStatement(s))
-      .sort((a, b) => (parseInt(a.number) || 0) - (parseInt(b.number) || 0));
+      .filter(s => s.id !== activeStatement.id && parsePersianInt(s.number) < currentNum && isPreviousCountableStatement(s))
+      .sort((a, b) => parsePersianInt(a.number) - parsePersianInt(b.number));
 
     const lastStatement = prevStatements[prevStatements.length - 1];
 
@@ -1079,9 +1093,9 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     const effectivePrevGross = prevGross + prevManagementFeeAmount;
     const cumulativeGross = effectivePrevGross + effectivePeriodGross;
 
-    const retentionPct = currentProject?.performanceBondPercent !== undefined
-      ? Number(currentProject.performanceBondPercent)
-      : (currentProject?.goodPerformanceRetentionPercent !== undefined ? Number(currentProject.goodPerformanceRetentionPercent) : 10);
+    const retentionPct = currentProject?.goodPerformanceRetentionPercent !== undefined
+      ? Number(currentProject.goodPerformanceRetentionPercent)
+      : (currentProject?.performanceBondPercent !== undefined ? Number(currentProject.performanceBondPercent) : 10);
     const insurancePct = currentProject?.insurancePercent !== undefined ? Number(currentProject.insurancePercent) : 5;
     const taxPct = currentProject?.isTaxExempt ? 0 : (currentProject?.taxPercent !== undefined ? Number(currentProject.taxPercent) : 3);
     const advanceDedPct = (currentProject as any)?.advancePaymentDeductionPercent !== undefined
@@ -1294,12 +1308,12 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
 
   // Rich Financial Cover Sheet, Multi-Party Totals, Root Section Breakdown & Active Leaf Items per Statement
   const getCbsStmtFinancialBreakdown = useCallback((statement: CbsStatement, respectGlobalToggle = true) => {
-    const targetNum = parseInt(statement.number) || 1;
+    const targetNum = parsePersianInt(statement.number) || 1;
     const prevStmts = projectStatements.filter(s => {
       const st = String(s.status || '').toUpperCase();
       return (
         s.id !== statement.id &&
-        (parseInt(s.number) || 0) < targetNum &&
+        parsePersianInt(s.number) < targetNum &&
         st !== WorkflowStatus.DRAFT &&
         st !== 'DRAFT' &&
         st !== WorkflowStatus.REJECTED &&
@@ -1389,10 +1403,132 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     const applyDed = (respectGlobalToggle ? stmtShowDeductions : true) && statement.applyStatutoryDeductions !== false;
     const applyVat = statement.applyVat !== false;
 
-    const deductions = computeContractDeductions(periodGross, prevGross, periodFeeSum, prevFeeSum, {
+    const baseDeductions = computeContractDeductions(periodGross, prevGross, periodFeeSum, prevFeeSum, {
       applyDeductions: applyDed,
       applyVat,
     });
+
+    const snap = statement.isFinalFrozen ? (statement as any).financialSnapshot : undefined;
+    const hasValidSnap = Boolean(
+      snap &&
+      Number.isFinite(Number(snap.periodGrossAmount)) &&
+      Number.isFinite(Number(snap.periodNetPayable))
+    );
+
+    const outPrevGross =
+      hasValidSnap && Number.isFinite(Number(snap.previousGrossAmount))
+        ? Math.round(Number(snap.previousGrossAmount))
+        : Math.round(prevGross);
+    const outPeriodGross = hasValidSnap
+      ? Math.round(Number(snap.periodGrossAmount))
+      : Math.round(periodGross);
+    const outCumulativeGross =
+      hasValidSnap && Number.isFinite(Number(snap.cumulativeGrossAmount))
+        ? Math.round(Number(snap.cumulativeGrossAmount))
+        : Math.round(prevGross + periodGross);
+    const outPeriodProgPct =
+      hasValidSnap && Number.isFinite(Number(snap.periodProgressPercent))
+        ? Number(snap.periodProgressPercent)
+        : periodWeightedProg;
+    const outCumProgPct =
+      hasValidSnap && Number.isFinite(Number(snap.cumulativeProgressPercent))
+        ? Number(snap.cumulativeProgressPercent)
+        : Math.min(100, prevWeightedProg + periodWeightedProg);
+
+    const deductions = hasValidSnap
+      ? (() => {
+          const snapMgmtFee = Number.isFinite(Number(snap.managementFeeAmount))
+            ? Math.round(Number(snap.managementFeeAmount))
+            : baseDeductions.managementFeeAmount;
+          const snapEffPeriodGross = outPeriodGross + (baseDeductions.isCostPlus ? snapMgmtFee : 0);
+          const rawPerf = snap.periodRetention ?? snap.performanceBondAmount;
+          const rawIns = snap.periodInsurance ?? snap.insuranceAmount;
+          const rawTax = snap.periodTax ?? snap.withholdingTaxAmount;
+          const rawAdv = snap.periodAdvanceRecovery ?? snap.advanceAmortizationAmount;
+          const rawTotDed = snap.periodTotalDeductions ?? snap.totalDeductions;
+          const rawVat = snap.periodVat ?? snap.vatAmount;
+
+          const snapPerf = rawPerf !== undefined && Number.isFinite(Number(rawPerf))
+            ? Math.round(Number(rawPerf))
+            : baseDeductions.performanceBond;
+          const snapIns = rawIns !== undefined && Number.isFinite(Number(rawIns))
+            ? Math.round(Number(rawIns))
+            : baseDeductions.insurance;
+          const snapTax = rawTax !== undefined && Number.isFinite(Number(rawTax))
+            ? Math.round(Number(rawTax))
+            : baseDeductions.withholdingTax;
+          const snapAdv = rawAdv !== undefined && Number.isFinite(Number(rawAdv))
+            ? Math.round(Number(rawAdv))
+            : baseDeductions.advanceAmortization;
+          const snapTotDed = rawTotDed !== undefined && Number.isFinite(Number(rawTotDed))
+            ? Math.round(Number(rawTotDed))
+            : snapPerf + snapIns + snapTax + snapAdv;
+          const snapVat = rawVat !== undefined && Number.isFinite(Number(rawVat))
+            ? Math.round(Number(rawVat))
+            : baseDeductions.vatAmount;
+          const snapNet = Math.round(Number(snap.periodNetPayable));
+
+          const prevPerf = Math.max(0, baseDeductions.cumPerformanceBond - baseDeductions.performanceBond);
+          const prevIns = Math.max(0, baseDeductions.cumInsurance - baseDeductions.insurance);
+          const prevTax = Math.max(0, baseDeductions.cumWithholdingTax - baseDeductions.withholdingTax);
+          const prevAdv = Math.max(0, baseDeductions.cumAdvanceAmortization - baseDeductions.advanceAmortization);
+          const prevVat = Math.max(0, baseDeductions.cumVatAmount - baseDeductions.vatAmount);
+          const prevNet = baseDeductions.cumNetPayable - baseDeductions.netPayable;
+
+          const rPerf = snap.rates?.performanceBondPercent ?? baseDeductions.performanceBondPercent;
+          const rIns = snap.rates?.insurancePercent ?? baseDeductions.insurancePercent;
+          const rTax = snap.rates?.withholdingTaxPercent ?? baseDeductions.withholdingTaxPercent;
+          const rAdv = snap.rates?.advancePercent ?? baseDeductions.advancePercent;
+          const rVat = snap.rates?.vatPercent ?? baseDeductions.vatPercent;
+          const rMgmt = snap.rates?.managementFeePercent ?? baseDeductions.managementFeePercent;
+
+          return {
+            ...baseDeductions,
+            applyDed: snap.applyStatutoryDeductions !== undefined ? Boolean(snap.applyStatutoryDeductions) : baseDeductions.applyDed,
+            applyVat: snap.applyVat !== undefined ? Boolean(snap.applyVat) : baseDeductions.applyVat,
+            totalDedPct: rPerf + rIns + rTax + rAdv,
+            managementFeePercent: rMgmt,
+            managementFeeAmount: snapMgmtFee,
+            cumManagementFeeAmount: baseDeductions.prevManagementFeeAmount + snapMgmtFee,
+            effectivePeriodGross: snapEffPeriodGross,
+            previousGross: outPrevGross,
+            periodGross: outPeriodGross,
+            cumulativeGross: baseDeductions.effectivePrevGross + snapEffPeriodGross,
+            retentionPct: rPerf,
+            insurancePct: rIns,
+            taxPct: rTax,
+            advanceDedPct: rAdv,
+            vatPct: rVat,
+            performanceBondPercent: rPerf,
+            insurancePercent: rIns,
+            withholdingTaxPercent: rTax,
+            advancePercent: rAdv,
+            vatPercent: rVat,
+            retentionAmount: snapPerf,
+            insuranceAmount: snapIns,
+            taxAmount: snapTax,
+            advanceDedAmount: snapAdv,
+            performanceBond: snapPerf,
+            insurance: snapIns,
+            withholdingTax: snapTax,
+            advanceAmortization: snapAdv,
+            totalDeductions: snapTotDed,
+            vatAmount: snapVat,
+            netPayable: snapNet,
+            cumPerformanceBond: prevPerf + snapPerf,
+            cumInsurance: prevIns + snapIns,
+            cumWithholdingTax: prevTax + snapTax,
+            cumAdvanceAmortization: prevAdv + snapAdv,
+            cumTotalDeductions: prevPerf + prevIns + prevTax + prevAdv + snapTotDed,
+            cumVatAmount: prevVat + snapVat,
+            cumNetPayable: prevNet + snapNet,
+            remainingAdvanceBalance:
+              baseDeductions.totalAdvanceGranted > 0
+                ? Math.max(0, baseDeductions.totalAdvanceGranted - (prevAdv + snapAdv))
+                : 0,
+          };
+        })()
+      : baseDeductions;
 
     // Build Root Chapters / Level-0 Sections Summary
     const collectLeafIds = (pid: string): string[] => {
@@ -1459,19 +1595,19 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       .filter((x): x is NonNullable<typeof x> => Boolean(x));
 
     return {
-      previousGross: Math.round(prevGross),
-      periodGross: Math.round(periodGross),
-      cumulativeGross: Math.round(prevGross + periodGross),
+      previousGross: outPrevGross,
+      periodGross: outPeriodGross,
+      cumulativeGross: outCumulativeGross,
       effectivePrevGross: deductions.effectivePrevGross,
       effectivePeriodGross: deductions.effectivePeriodGross,
       effectiveCumulativeGross: deductions.cumulativeGross,
       contractorPeriodGross: Math.round(contractorPeriodGross),
       consultantPeriodGross: Math.round(consultantPeriodGross),
       employerPeriodGross: Math.round(employerPeriodGross),
-      periodProgressPct: periodWeightedProg,
-      cumulativeProgressPct: Math.min(100, prevWeightedProg + periodWeightedProg),
-      applyDed,
-      applyVat,
+      periodProgressPct: outPeriodProgPct,
+      cumulativeProgressPct: outCumProgPct,
+      applyDed: deductions.applyDed,
+      applyVat: deductions.applyVat,
       deductions,
       rootChapters,
       activeLeafItems,
@@ -1502,16 +1638,22 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     let cumulativeAmount = 0;
     let totalManagementFee = 0;
     effectiveList.forEach(s => {
-      const { currentTotal, periodFeeSum } = getStatementStats(s);
-      cumulativeAmount += currentTotal;
-      totalManagementFee += periodFeeSum;
+      const snap = s.isFinalFrozen ? (s as any).financialSnapshot : null;
+      if (snap && Number.isFinite(Number(snap.periodGrossAmount))) {
+        cumulativeAmount += Number(snap.periodGrossAmount);
+        totalManagementFee += Number(snap.managementFeeAmount || 0);
+      } else {
+        const { currentTotal, periodFeeSum } = getStatementStats(s);
+        cumulativeAmount += currentTotal;
+        totalManagementFee += periodFeeSum;
+      }
     });
 
     const overallProgress = totalContract > 0 ? Math.min(100, (cumulativeAmount / totalContract) * 100) : 0;
     const remainingAmount = Math.max(0, totalContract - cumulativeAmount);
 
-    const sortedAll = [...projectStatements].sort((a, b) => (parseInt(b.number) || 0) - (parseInt(a.number) || 0));
-    const sortedCountable = [...countableStatements].sort((a, b) => (parseInt(b.number) || 0) - (parseInt(a.number) || 0));
+    const sortedAll = [...projectStatements].sort((a, b) => parsePersianInt(b.number) - parsePersianInt(a.number));
+    const sortedCountable = [...countableStatements].sort((a, b) => parsePersianInt(b.number) - parsePersianInt(a.number));
     const latestStmt = sortedCountable[0] || sortedAll[0] || null;
     const latestBreakdown = latestStmt ? getCbsStmtFinancialBreakdown(latestStmt, true) : null;
 
@@ -1584,7 +1726,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         }
         return true;
       })
-      .sort((a, b) => (parseInt(b.number) || 0) - (parseInt(a.number) || 0));
+      .sort((a, b) => parsePersianInt(b.number) - parsePersianInt(a.number));
   }, [projectStatements, listSearchTerm, listTypeFilter, listStatusFilter]);
 
   const summaryStats = useMemo(() => ({
@@ -1676,7 +1818,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         }
       }
     });
-    return { claimedWithOpenNcr, totalOpenNcrsOnClaimed, claimedReadyRfi };
+    return { claimedWithOpenNcr, totalOpenNcrsOnClaimed, totalPendingHoldPointsOnClaimed, claimedReadyRfi };
   }, [activeStatement, qcGateMap]);
 
   // Cost-Plus MRS Invoiced Vouchers & Ceiling / Revolving Fund metrics
@@ -1710,6 +1852,69 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       isOverCeiling: consumedPct > 100,
     };
   }, [currentProject, historyStats.totalContract, summaryStats.deductions.cumulativeGross]);
+
+  const costPlusMissingVoucherCount = useMemo(() => {
+    if (currentProject?.contractType !== 'COST_PLUS' || !activeStatement) return 0;
+    const parentIds = new Set(projectNodes.map((n) => n.parentId).filter(Boolean));
+    let missing = 0;
+    (activeStatement.values || []).forEach((v) => {
+      if (parentIds.has(v.cbsId)) return;
+      if ((v.currentProgressPercent || 0) > 0 && !String(v.invoiceReference || '').trim()) {
+        missing += 1;
+      }
+    });
+    return missing;
+  }, [currentProject?.contractType, activeStatement, projectNodes]);
+
+  const isCbsStmtCertified = useCallback((s?: CbsStatement | null): boolean => {
+    if (!s) return false;
+    const st = String(s.status || '').trim().toUpperCase();
+    return Boolean(
+      s.isFinalFrozen ||
+        st === WorkflowStatus.APPROVED_BY_EMPLOYER ||
+        st === 'APPROVED_BY_EMPLOYER' ||
+        st === 'APPROVED' ||
+        st === 'PAID'
+    );
+  }, []);
+
+  const findPriorUnapprovedCbsStatement = useCallback(
+    (targetNum: number, excludeId?: string): CbsStatement | undefined => {
+      return projectStatements.find((s) => {
+        if (!s || (s as any).isArchived) return false;
+        if (excludeId && s.id === excludeId) return false;
+        const st = String(s.status || WorkflowStatus.DRAFT).trim().toUpperCase();
+        if (st === WorkflowStatus.REJECTED || st === 'REJECTED') return false;
+        const num = parsePersianInt(s.number);
+        if (num > 0 && targetNum > 0 && num < targetNum) {
+          return !isCbsStmtCertified(s);
+        }
+        return false;
+      });
+    },
+    [projectStatements, isCbsStmtCertified]
+  );
+
+  const canToggleFinancialFlags = useCallback(
+    (stmt?: CbsStatement | null): boolean => {
+      if (!stmt || !currentUser) return false;
+      if (stmt.isFinalFrozen) return false;
+      const st = String(stmt.status || WorkflowStatus.DRAFT).trim().toUpperCase();
+      if (st === WorkflowStatus.APPROVED_BY_EMPLOYER || st === 'APPROVED_BY_EMPLOYER' || st === 'PAID') {
+        return false;
+      }
+      if (currentUser.role === 'SYSTEM_ADMIN') return true;
+      const userOrgType = currentUser.orgId ? SystemAdminService.getOrganization(currentUser.orgId)?.type : undefined;
+      if (userOrgType === OrganizationType.EMPLOYER) {
+        return st === WorkflowStatus.SENT_TO_EMPLOYER || st === WorkflowStatus.IN_EMPLOYER_REVIEW || st === WorkflowStatus.APPROVED_BY_CONSULTANT;
+      }
+      if (st === WorkflowStatus.DRAFT || st === 'DRAFT' || st === WorkflowStatus.REJECTED || st === 'REJECTED') {
+        return userOrgType === OrganizationType.CONTRACTOR || stmt.createdById === currentUser.id;
+      }
+      return false;
+    },
+    [currentUser]
+  );
 
   const isEditable = useMemo(() => {
     if (!activeStatement || !currentUser) return false;
@@ -1925,7 +2130,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
   const persistAndSyncStatements = useCallback((rawList: CbsStatement[]) => {
     const projStmtsSorted = rawList
       .filter(s => String(s.projectId) === String(selectedProjectId))
-      .sort((a, b) => (parseInt(a.number) || 0) - (parseInt(b.number) || 0));
+      .sort((a, b) => parsePersianInt(a.number) - parsePersianInt(b.number));
 
     let runningGross = 0;
     let runningProg = 0;
@@ -1939,6 +2144,52 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         statusUpper !== 'DRAFT' &&
         statusUpper !== WorkflowStatus.REJECTED &&
         statusUpper !== 'REJECTED';
+
+      const snap = st.isFinalFrozen ? (st as any).financialSnapshot : null;
+      const hasFrozenSnap = Boolean(
+        snap &&
+        Number.isFinite(Number(snap.periodGrossAmount)) &&
+        Number.isFinite(Number(snap.periodNetPayable))
+      );
+
+      if (hasFrozenSnap) {
+        const snapGross = Math.round(Number(snap.periodGrossAmount));
+        const snapPrev = Number.isFinite(Number(snap.previousGrossAmount))
+          ? Math.round(Number(snap.previousGrossAmount))
+          : Math.round(runningGross);
+        const snapCum = Number.isFinite(Number(snap.cumulativeGrossAmount))
+          ? Math.round(Number(snap.cumulativeGrossAmount))
+          : Math.round(snapPrev + snapGross);
+        const snapDed = Math.round(Number(snap.periodTotalDeductions ?? snap.totalDeductions ?? st.totalDeductions ?? 0));
+        const snapVat = Math.round(Number(snap.periodVat ?? snap.vatAmount ?? st.vatAmount ?? 0));
+        const snapNet = Math.round(Number(snap.periodNetPayable));
+        const snapFee = Math.round(Number(snap.managementFeeAmount ?? 0));
+        const snapPeriodProg = Number.isFinite(Number(snap.periodProgressPercent))
+          ? Number(snap.periodProgressPercent)
+          : Number(st.periodProgressPercent || 0);
+        const snapCumProg = Number.isFinite(Number(snap.cumulativeProgressPercent))
+          ? Number(snap.cumulativeProgressPercent)
+          : Number(Math.min(100, runningProg + snapPeriodProg).toFixed(2));
+
+        if (isCountable) {
+          runningGross += snapGross;
+          runningProg = Math.min(100, runningProg + snapPeriodProg);
+          runningFeeSum += snapFee;
+        }
+
+        summaryMap.set(st.id, {
+          previousAmount: snapPrev,
+          grossAmount: snapGross,
+          cumulativeAmount: snapCum,
+          totalDeductions: snapDed,
+          vatAmount: snapVat,
+          netAmount: snapNet,
+          netPayableAmount: snapNet,
+          periodProgressPercent: Number(snapPeriodProg.toFixed(2)),
+          cumulativeProgressPercent: Number(snapCumProg.toFixed(2)),
+        } as any);
+        return;
+      }
 
       const { currentTotal, weightedProgress, periodFeeSum } = getStatementStats(st);
       const prevAmt = runningGross;
@@ -1960,9 +2211,10 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         totalDeductions: deds.totalDeductions,
         vatAmount: deds.vatAmount,
         netAmount: deds.netPayable,
+        netPayableAmount: deds.netPayable,
         periodProgressPercent: Number(weightedProgress.toFixed(2)),
         cumulativeProgressPercent: Number((isCountable ? runningProg : Math.min(100, runningProg + weightedProgress)).toFixed(2))
-      });
+      } as any);
     });
 
     const enrichedAll = rawList.map(s => {
@@ -2001,9 +2253,14 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       if (Array.isArray(storedActs) && storedActs.length > 0) {
         const updatedActs = storedActs.map((act: any) => {
           if (String(act.projectId || '').trim() === String(selectedProjectId).trim()) {
-            const codeKey = String(act.code || act.cbsNodeId || '').trim();
-            if (cumByCode[codeKey] !== undefined) {
-              const actualProgress = Number(cumByCode[codeKey].toFixed(1));
+            const candidateKeys = [
+              String(act.linkedContractCode || '').trim(),
+              String(act.code || '').trim(),
+              String(act.cbsNodeId || '').trim(),
+            ].filter(Boolean);
+            const matchedKey = candidateKeys.find((k) => cumByCode[k] !== undefined);
+            if (matchedKey !== undefined) {
+              const actualProgress = Number(cumByCode[matchedKey].toFixed(1));
               return {
                 ...act,
                 actualProgress,
@@ -2033,11 +2290,16 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
           stUp === 'PAID'
         );
       });
-      const effectiveStmts = certifiedStmts.length > 0 ? certifiedStmts : countableStmts;
+      const effectiveStmts = certifiedStmts;
       let cumSyncedAmount = 0;
       effectiveStmts.forEach(st => {
-        const { currentTotal } = getStatementStats(st);
-        cumSyncedAmount += currentTotal;
+        const snapGross =
+          st.isFinalFrozen &&
+          (st as any).financialSnapshot &&
+          Number.isFinite(Number((st as any).financialSnapshot.periodGrossAmount))
+            ? Number((st as any).financialSnapshot.periodGrossAmount)
+            : null;
+        cumSyncedAmount += snapGross !== null ? snapGross : getStatementStats(st).currentTotal;
       });
 
       const rootNodes = projectNodes.filter(n => !n.parentId);
@@ -2064,6 +2326,8 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       }
     } catch {}
 
+    setHasUnsavedChanges(false);
+
     window.dispatchEvent(new Event('storage'));
     window.dispatchEvent(new CustomEvent('cbs-statements-updated', { detail: { projectId: selectedProjectId } }));
     window.dispatchEvent(new CustomEvent('cbs-contracts-updated', { detail: { projectId: selectedProjectId } }));
@@ -2074,6 +2338,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       'hamyar_statements',
       'hamyar_deleted_statement_ids',
       'hamyar_projects',
+      'hamyar_planning_activities',
       'hamyar_notifications',
     ]);
   }, [selectedProjectId, getStatementStats, computeContractDeductions, projectNodes, cbsCalculatedValues]);
@@ -2083,6 +2348,76 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     if (!deleteId) return;
 
     const targetStmt = allStatements.find(s => s.id === deleteId);
+    if (targetStmt && currentUser?.role !== 'SYSTEM_ADMIN') {
+      if (isCbsStmtCertified(targetStmt)) {
+        showToast('صورت‌وضعیت تصویب‌شده و قفل‌شده قابل حذف نیست.', 'error');
+        setIsDeleteModalOpen(false);
+        setDeleteId(null);
+        return;
+      }
+      const paidAmt = Number((targetStmt as any).paidAmount || 0);
+      const paySt = String((targetStmt as any).paymentStatus || '').toUpperCase();
+      if (paidAmt > 0 || paySt === 'PAID' || paySt === 'PARTIAL') {
+        showToast('برای این صورت‌وضعیت پرداخت مالی ثبت شده و امکان حذف آن وجود ندارد.', 'error');
+        setIsDeleteModalOpen(false);
+        setDeleteId(null);
+        return;
+      }
+      const targetNum = parsePersianInt(targetStmt.number);
+      const newerActive = projectStatements.find((s) => {
+        if (!s || s.id === targetStmt.id || (s as any).isArchived) return false;
+        const st = String(s.status || '').toUpperCase();
+        if (st === WorkflowStatus.REJECTED || st === 'REJECTED') return false;
+        return parsePersianInt(s.number) > targetNum;
+      });
+      if (newerActive) {
+        showToast(`به دلیل وجود صورت‌وضعیت بعدی (شماره ${newerActive.number})، ابتدا باید دوره‌های بعدی حذف شوند.`, 'error');
+        setIsDeleteModalOpen(false);
+        setDeleteId(null);
+        return;
+      }
+      try {
+        const finJournals = JSON.parse(localStorage.getItem('hamyar_finance_journals') || '[]');
+        const legacyJournals = JSON.parse(localStorage.getItem('hamyar_accounting_journals') || '[]');
+        const journals = [
+          ...(Array.isArray(finJournals) ? finJournals : []),
+          ...(Array.isArray(legacyJournals) ? legacyJournals : []),
+        ];
+        const stmtRefKey = `STMT:${targetStmt.id}`;
+        if (
+          journals.some(
+            (j: any) =>
+              j &&
+              String(j.status || '').toUpperCase() === 'POSTED' &&
+              (String(j.sourceRefKey || '') === stmtRefKey ||
+                String(j.sourceRecordId || '') === String(targetStmt.id) ||
+                String(j.referenceId || '') === String(targetStmt.id))
+          )
+        ) {
+          showToast('برای این صورت‌وضعیت سند حسابداری قطعی (Posted) ثبت شده و قابل حذف نیست.', 'error');
+          setIsDeleteModalOpen(false);
+          setDeleteId(null);
+          return;
+        }
+        const adjs = JSON.parse(localStorage.getItem('hamyar_adjustments') || '[]');
+        if (
+          Array.isArray(adjs) &&
+          adjs.some(
+            (a: any) =>
+              a &&
+              !a.isArchived &&
+              String(a.status || '').toUpperCase() !== 'REJECTED' &&
+              String(a.statementId || '') === String(targetStmt.id)
+          )
+        ) {
+          showToast('به این صورت‌وضعیت سند تعدیل فعال متصل است؛ ابتدا سند تعدیل مرتبط را تعیین تکلیف نمایید.', 'error');
+          setIsDeleteModalOpen(false);
+          setDeleteId(null);
+          return;
+        }
+      } catch {}
+    }
+
     const updated = allStatements.filter(s => s.id !== deleteId);
     const idsToDelete = new Set<string>([String(deleteId)]);
 
@@ -2166,6 +2501,10 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
   const handleToggleStmtDeductions = (stmtId: string) => {
     const target = allStatements.find(s => s.id === stmtId);
     if (!target) return;
+    if (!canToggleFinancialFlags(target)) {
+      showToast('تغییر وضعیت کسورات قانونی پس از ارسال یا تصویب نهایی صورت‌وضعیت قفل است.', 'error');
+      return;
+    }
     const nextVal = target.applyStatutoryDeductions === false;
     const updated = allStatements.map(s =>
       s.id === stmtId ? { ...s, applyStatutoryDeductions: nextVal } : s
@@ -2182,6 +2521,14 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
   const handleToggleStmtVat = (stmtId: string) => {
     const target = allStatements.find(s => s.id === stmtId);
     if (!target) return;
+    if (!canToggleFinancialFlags(target)) {
+      showToast('تغییر وضعیت مالیات ارزش افزوده (VAT) پس از ارسال یا تصویب نهایی صورت‌وضعیت قفل است.', 'error');
+      return;
+    }
+    if (currentProject && (currentProject as any).includeVat === false && target.applyVat === false) {
+      showToast('در شرایط این پیمان، مالیات بر ارزش افزوده غیرفعال تنظیم شده است.', 'error');
+      return;
+    }
     const nextVal = target.applyVat === false;
     const updated = allStatements.map(s =>
       s.id === stmtId ? { ...s, applyVat: nextVal } : s
@@ -2205,8 +2552,14 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       return;
     }
 
-    const maxNum = projectStatements.reduce((max, s) => Math.max(max, parseInt(s.number) || 0), 0);
-    const nextNum = (maxNum + 1).toString();
+    const maxNum = projectStatements.reduce((max, s) => Math.max(max, parsePersianInt(s.number)), 0);
+    const nextNumInt = maxNum + 1;
+    const priorUnapproved = findPriorUnapprovedCbsStatement(nextNumInt);
+    if (priorUnapproved) {
+      showToast(`طبق ضوابط پیمان، پیش از تصویب نهایی صورت‌وضعیت شماره ${priorUnapproved.number} توسط کارفرما امکان ایجاد دوره جدید وجود ندارد.`, 'error');
+      return;
+    }
+    const nextNum = nextNumInt.toString();
     const countablePrev = projectStatements.filter(s => {
       const st = String(s.status || '').toUpperCase();
       return st !== WorkflowStatus.DRAFT && st !== 'DRAFT' && st !== WorkflowStatus.REJECTED && st !== 'REJECTED';
@@ -2243,10 +2596,10 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         previousProgressPercent: cumPrevMap[n.id] || 0,
         contractorProgressPercent: 0,
         contractorQuantity: 0,
-        consultantProgressPercent: 0,
-        consultantQuantity: 0,
-        employerProgressPercent: 0,
-        employerQuantity: 0,
+        consultantProgressPercent: undefined,
+        consultantQuantity: undefined,
+        employerProgressPercent: undefined,
+        employerQuantity: undefined,
       })),
       ownerOrgId: initialOrgId,
       currentOrgId: initialOrgId,
@@ -2323,6 +2676,31 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       return;
     }
 
+    const nextNumInt = parsePersianInt(editNumber);
+    const duplicateNumStmt = projectStatements.find((s) => {
+      if (!s || s.id === editingStatement.id || (s as any).isArchived) return false;
+      const st = String(s.status || '').toUpperCase();
+      if (st === WorkflowStatus.REJECTED || st === 'REJECTED') return false;
+      return nextNumInt > 0 && parsePersianInt(s.number) === nextNumInt;
+    });
+    if (duplicateNumStmt) {
+      showToast(`صورت‌وضعیت شماره ${duplicateNumStmt.number} قبلاً برای این پیمان ثبت شده است.`, 'error');
+      return;
+    }
+
+    if (editStatementType === 'FINAL') {
+      const existingFinal = projectStatements.find((s) => {
+        if (!s || s.id === editingStatement.id || (s as any).isArchived) return false;
+        const st = String(s.status || '').toUpperCase();
+        if (st === WorkflowStatus.REJECTED || st === 'REJECTED') return false;
+        return s.statementType === 'FINAL';
+      });
+      if (existingFinal) {
+        showToast(`برای این پیمان قبلاً صورت‌وضعیت قطعی (شماره ${existingFinal.number}) ثبت شده است.`, 'error');
+        return;
+      }
+    }
+
     const assigneeUser = orgUsers.find(u => u.id === editAssigneeId);
     const assigneeOrg = assigneeUser?.orgId ? SystemAdminService.getOrganization(assigneeUser.orgId) : undefined;
     const assigneeNameWithTitle = assigneeUser ? formatUserDisplayFormal(assigneeUser, assigneeOrg) : undefined;
@@ -2366,10 +2744,10 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
   };
 
   const showToast = (message: string, type: 'success' | 'error' | 'info' = 'success') => {
-    setToast({ message, type });
-    setTimeout(() => {
-      setToast(null);
-    }, 4500);
+    if (type === 'success') appToast.success(message);
+    else if (type === 'error') appToast.error(message);
+    else appToast.info(message);
+    setToast(null);
   };
 
   const handleToggleExpand = (id: string) => {
@@ -2412,6 +2790,14 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       .sort((a, b) => parsePersianInt(a.number) - parsePersianInt(b.number));
     const maxNum = sortedPrior.reduce((max, s) => Math.max(max, parsePersianInt(s.number)), 0);
     const nextNum = maxNum + 1;
+    const priorUnapproved = findPriorUnapprovedCbsStatement(nextNum);
+    if (priorUnapproved) {
+      showToast(
+        `ابتدا باید صورت‌وضعیت قبلی (شماره ${priorUnapproved.number}) به تصویب نهایی کارفرما برسد تا امکان ایجاد دوره جدید فراهم شود.`,
+        'error'
+      );
+      return;
+    }
     const lastPrior = sortedPrior.length > 0 ? sortedPrior[sortedPrior.length - 1] : null;
     const todayStr = new Date().toLocaleDateString('fa-IR');
     const suggestedStart = lastPrior?.endDate || currentProject?.startDate || todayStr;
@@ -2429,7 +2815,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
           : `صورت‌وضعیت موقت کارکرد شماره ${nextNum}`;
     setFormDescription(contractTitle);
     setFormApplyStatutoryDeductions(true);
-    setFormApplyVat(true);
+    setFormApplyVat((currentProject as any)?.includeVat !== false);
     setIsCreateModalOpen(true);
   };
 
@@ -2466,6 +2852,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
           }];
       return { ...s, values: newValues };
     }));
+    setHasUnsavedChanges(true);
   };
 
   const handleGenerateDefaultStructure = () => {
@@ -2527,6 +2914,38 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     }
 
     const targetNum = parsePersianInt(formNumber) || (projectStatements.length + 1);
+    const duplicateNumStmt = projectStatements.find((s) => {
+      if (!s || (s as any).isArchived) return false;
+      const st = String(s.status || '').toUpperCase();
+      if (st === WorkflowStatus.REJECTED || st === 'REJECTED') return false;
+      return targetNum > 0 && parsePersianInt(s.number) === targetNum;
+    });
+    if (duplicateNumStmt) {
+      showToast(`صورت‌وضعیت شماره ${duplicateNumStmt.number} قبلاً در این پیمان ثبت شده است.`, 'error');
+      return;
+    }
+
+    const priorUnapproved = findPriorUnapprovedCbsStatement(targetNum);
+    if (priorUnapproved) {
+      showToast(
+        `ابتدا صورت‌وضعیت قبلی (شماره ${priorUnapproved.number}) باید به تصویب نهایی کارفرما برسد.`,
+        'error'
+      );
+      return;
+    }
+
+    if (formStatementType === 'FINAL') {
+      const existingFinal = projectStatements.find((s) => {
+        if (!s || (s as any).isArchived) return false;
+        const st = String(s.status || '').toUpperCase();
+        if (st === WorkflowStatus.REJECTED || st === 'REJECTED') return false;
+        return s.statementType === 'FINAL';
+      });
+      if (existingFinal) {
+        showToast(`برای این پیمان قبلاً صورت‌وضعیت قطعی (شماره ${existingFinal.number}) ثبت شده است.`, 'error');
+        return;
+      }
+    }
     const prevStatements = projectStatements.filter(s => {
       const st = String(s.status || '').toUpperCase();
       return (
@@ -2543,6 +2962,14 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         cumulativeTotals[v.cbsId] = Math.min(100, (cumulativeTotals[v.cbsId] || 0) + (v.currentProgressPercent || 0));
       });
     });
+
+    const approvedSummary = computeApprovedCbsMinutesSummary(cumulativeTotals);
+    const autoLinkedMinuteIds =
+      approvedSummary.unbilledMinuteIds.length > 0
+        ? approvedSummary.unbilledMinuteIds
+        : approvedSummary.updatedNodeCount > 0
+          ? approvedSummary.approvedMinuteIds
+          : [];
 
     const orgs = SystemAdminService.getOrganizations();
     const resolvedOrgs = currentProject
@@ -2571,18 +2998,24 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       status: WorkflowStatus.DRAFT,
       applyStatutoryDeductions: formApplyStatutoryDeductions,
       applyVat: formApplyVat,
-      values: projectNodes.map(n => ({
-        cbsId: n.id,
-        currentProgressPercent: 0,
-        currentQuantity: 0,
-        previousProgressPercent: cumulativeTotals[n.id] || 0,
-        contractorProgressPercent: 0,
-        contractorQuantity: 0,
-        consultantProgressPercent: 0,
-        consultantQuantity: 0,
-        employerProgressPercent: 0,
-        employerQuantity: 0
-      })),
+      selectedMinuteIds: autoLinkedMinuteIds.length > 0 ? autoLinkedMinuteIds : undefined,
+      values: projectNodes.map(n => {
+        const autoVal = approvedSummary.periodByNodeId[n.id];
+        const initPct = autoVal ? autoVal.periodPercent : 0;
+        const initQty = autoVal ? autoVal.periodQuantity : 0;
+        return {
+          cbsId: n.id,
+          currentProgressPercent: initPct,
+          currentQuantity: initQty,
+          previousProgressPercent: cumulativeTotals[n.id] || 0,
+          contractorProgressPercent: initPct,
+          contractorQuantity: initQty,
+          consultantProgressPercent: undefined,
+          consultantQuantity: undefined,
+          employerProgressPercent: undefined,
+          employerQuantity: undefined
+        };
+      }),
       ownerOrgId: initialOrgId,
       currentOrgId: initialOrgId,
       createdById: activeUser?.id || '',
@@ -2599,18 +3032,302 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     setActiveStatementId(realId);
     setActiveTab('details');
     setIsCreateModalOpen(false);
-    showToast(`پیش‌نویس صورت‌وضعیت شماره ${newStatement.number} ایجاد و آماده ثبت کارکرد و ارسال شد.`, 'success');
+    if (autoLinkedMinuteIds.length > 0 && approvedSummary.updatedNodeCount > 0) {
+      showToast(
+        `پیش‌نویس صورت‌وضعیت شماره ${newStatement.number} ایجاد و کارکرد ${approvedSummary.updatedNodeCount} بسته کاری از ${autoLinkedMinuteIds.length} صورت‌جلسه مصوب کارفرما به‌صورت خودکار بارگذاری شد.`,
+        'success'
+      );
+    } else {
+      showToast(`پیش‌نویس صورت‌وضعیت شماره ${newStatement.number} ایجاد و آماده ثبت کارکرد و ارسال شد.`, 'success');
+    }
+  };
+
+  // Aggregate Employer-approved CBS minutes + metres from localStorage for the active project
+  function computeApprovedCbsMinutesSummary(
+    prevCumulativeByCbsId: Record<string, number>,
+    excludeStatementId?: string
+  ) {
+    const emptyResult = {
+      approvedMinuteIds: [] as string[],
+      unbilledMinuteIds: [] as string[],
+      approvedMinuteCount: 0,
+      unbilledMinuteCount: 0,
+      updatedNodeCount: 0,
+      periodByNodeId: {} as Record<string, { periodPercent: number; periodQuantity: number; cumulativePercent: number }>,
+    };
+    if (!selectedProjectId) return emptyResult;
+
+    try {
+      const rawMinutes = JSON.parse(localStorage.getItem('hamyar_minutes') || '[]');
+      const rawMetres = JSON.parse(localStorage.getItem('hamyar_metres') || '[]');
+      if (!Array.isArray(rawMinutes) || !Array.isArray(rawMetres)) return emptyResult;
+
+      const approvedMinutes = rawMinutes.filter((m: any) => {
+        if (!m || String(m.projectId || '').trim() !== String(selectedProjectId).trim()) return false;
+        if (m.isArchived || m.isSuperseded === true) return false;
+        const st = String(m.status || '').trim().toUpperCase();
+        return (
+          Boolean(m.isFinalFrozen) ||
+          st === WorkflowStatus.APPROVED_BY_EMPLOYER ||
+          st === 'APPROVED_BY_EMPLOYER' ||
+          st === 'APPROVED_FINAL' ||
+          st === 'FINAL_APPROVED' ||
+          st === 'APPROVED' ||
+          st === 'تایید نهایی کارفرما' ||
+          st === 'تایید نهایی' ||
+          st === 'مصوب'
+        );
+      });
+
+      if (approvedMinutes.length === 0) return emptyResult;
+
+      const approvedMinuteIdSet = new Set<string>(approvedMinutes.map((m: any) => String(m.id)));
+      const usedMinuteIdSet = new Set<string>();
+      projectStatements.forEach((s) => {
+        if (excludeStatementId && s.id === excludeStatementId) return;
+        const st = String(s.status || '').trim().toUpperCase();
+        if (st === WorkflowStatus.REJECTED || st === 'REJECTED') return;
+        (s.selectedMinuteIds || []).forEach((id) => usedMinuteIdSet.add(String(id)));
+      });
+
+      const approvedMinuteIds = Array.from(approvedMinuteIdSet);
+      const unbilledMinuteIds = approvedMinuteIds.filter((id) => !usedMinuteIdSet.has(id));
+
+      const nodeById = new Map<string, CbsNode>();
+      const nodeByCode = new Map<string, CbsNode>();
+      const parentIdSet = new Set<string>();
+      projectNodes.forEach((n) => {
+        nodeById.set(String(n.id), n);
+        const normCode = toEnglishDigits(String(n.code || '')).trim().toLowerCase();
+        if (normCode) nodeByCode.set(normCode, n);
+        if (n.parentId) parentIdSet.add(String(n.parentId));
+      });
+
+      const cumPctByNodeId: Record<string, number> = {};
+      rawMetres.forEach((row: any) => {
+        if (!row || row.isArchived) return;
+        if (String(row.projectId || '').trim() !== String(selectedProjectId).trim()) return;
+        if (!row.minuteId || !approvedMinuteIdSet.has(String(row.minuteId))) return;
+
+        const normCode = toEnglishDigits(String(row.itemCode || '')).trim().toLowerCase();
+        const node =
+          (row.cbsNodeId ? nodeById.get(String(row.cbsNodeId)) : undefined) ||
+          (normCode ? nodeByCode.get(normCode) : undefined);
+        if (!node || parentIdSet.has(String(node.id))) return;
+
+        const cQty = row.contractorTotal !== undefined ? row.contractorTotal : row.partialTotal;
+        const consQty = row.consultantTotal !== undefined ? row.consultantTotal : cQty;
+        const empQty = row.employerTotal !== undefined ? row.employerTotal : consQty;
+        const finalQty = Number(empQty ?? row.partialTotal ?? 0);
+        if (!Number.isFinite(finalQty) || finalQty === 0) return;
+
+        const unitStr = String(row.unit || '').trim();
+        const isPctBasis =
+          row.cbsEntryBasis === 'PERCENT' ||
+          unitStr === 'درصد' ||
+          unitStr === '%' ||
+          unitStr === '٪';
+
+        const calcVals = cbsCalculatedValues[node.id] || { quantity: 1, unitPrice: 0, budget: 0, weightPercent: 0 };
+        const nodeTotalQty = node.quantity && node.quantity > 0 ? node.quantity : (calcVals.quantity || 1);
+
+        const rowPct = isPctBasis
+          ? finalQty
+          : nodeTotalQty > 0
+            ? (finalQty / nodeTotalQty) * 100
+            : 0;
+
+        cumPctByNodeId[node.id] = (cumPctByNodeId[node.id] || 0) + rowPct;
+      });
+
+      const periodByNodeId: Record<string, { periodPercent: number; periodQuantity: number; cumulativePercent: number }> = {};
+      let updatedNodeCount = 0;
+
+      projectNodes.forEach((n) => {
+        if (parentIdSet.has(String(n.id))) return;
+        const rawCum = cumPctByNodeId[n.id];
+        if (rawCum === undefined) return;
+        const clampedCum = Math.min(100, Math.max(0, Number(rawCum.toFixed(4))));
+        const prevPct = Math.min(100, Math.max(0, Number(prevCumulativeByCbsId[n.id] || 0)));
+        const periodPercent = Math.max(0, Number((clampedCum - prevPct).toFixed(2)));
+        const calcVals = cbsCalculatedValues[n.id] || { quantity: 1, unitPrice: 0, budget: 0, weightPercent: 0 };
+        const nodeTotalQty = n.quantity && n.quantity > 0 ? n.quantity : (calcVals.quantity || 1);
+        const periodQuantity = nodeTotalQty > 0 ? Number(((periodPercent / 100) * nodeTotalQty).toFixed(3)) : 0;
+
+        periodByNodeId[n.id] = {
+          periodPercent,
+          periodQuantity,
+          cumulativePercent: clampedCum,
+        };
+        if (periodPercent > 0) updatedNodeCount += 1;
+      });
+
+      return {
+        approvedMinuteIds,
+        unbilledMinuteIds,
+        approvedMinuteCount: approvedMinuteIds.length,
+        unbilledMinuteCount: unbilledMinuteIds.length,
+        updatedNodeCount,
+        periodByNodeId,
+      };
+    } catch {
+      return emptyResult;
+    }
+  };
+
+  const approvedCbsMinutesInfo = useMemo(() => {
+    if (!selectedProjectId) return { totalApproved: 0, unbilledCount: 0 };
+    try {
+      const rawMinutes = JSON.parse(localStorage.getItem('hamyar_minutes') || '[]');
+      if (!Array.isArray(rawMinutes)) return { totalApproved: 0, unbilledCount: 0 };
+      const approved = rawMinutes.filter((m: any) => {
+        if (!m || String(m.projectId || '').trim() !== String(selectedProjectId).trim()) return false;
+        if (m.isArchived || m.isSuperseded === true) return false;
+        const st = String(m.status || '').trim().toUpperCase();
+        return (
+          Boolean(m.isFinalFrozen) ||
+          st === WorkflowStatus.APPROVED_BY_EMPLOYER ||
+          st === 'APPROVED_BY_EMPLOYER' ||
+          st === 'APPROVED_FINAL' ||
+          st === 'FINAL_APPROVED' ||
+          st === 'APPROVED' ||
+          st === 'تایید نهایی کارفرما' ||
+          st === 'تایید نهایی' ||
+          st === 'مصوب'
+        );
+      });
+      const alreadyLinkedIds = new Set<string>();
+      allStatements.forEach((s) => {
+        if (s.projectId !== selectedProjectId || s.id === activeStatementId) return;
+        const st = String(s.status || '').toUpperCase();
+        if (st === WorkflowStatus.REJECTED || st === 'REJECTED') return;
+        (s.selectedMinuteIds || []).forEach((id) => alreadyLinkedIds.add(String(id)));
+      });
+      const unbilledCount = approved.filter((m: any) => !alreadyLinkedIds.has(String(m.id))).length;
+      return { totalApproved: approved.length, unbilledCount };
+    } catch {
+      return { totalApproved: 0, unbilledCount: 0 };
+    }
+  }, [selectedProjectId, allStatements, activeStatementId]);
+  const approvedCbsMinutesCount = approvedCbsMinutesInfo.totalApproved;
+  const unbilledApprovedCbsMinutesCount = approvedCbsMinutesInfo.unbilledCount;
+
+  const handleImportFromApprovedCbsMinutes = () => {
+    if (!activeStatement) return;
+    const currentNum = parsePersianInt(activeStatement.number) || 1;
+    const prevStatements = projectStatements.filter((s) => {
+      const st = String(s.status || '').toUpperCase();
+      return (
+        s.id !== activeStatement.id &&
+        parsePersianInt(s.number) < currentNum &&
+        st !== WorkflowStatus.DRAFT &&
+        st !== 'DRAFT' &&
+        st !== WorkflowStatus.REJECTED &&
+        st !== 'REJECTED'
+      );
+    });
+    const prevCumulative: Record<string, number> = {};
+    prevStatements.forEach((s) => {
+      (s.values || []).forEach((v) => {
+        prevCumulative[v.cbsId] = Math.min(100, (prevCumulative[v.cbsId] || 0) + (v.currentProgressPercent || 0));
+      });
+    });
+
+    const summary = computeApprovedCbsMinutesSummary(prevCumulative, activeStatement.id);
+    if (summary.approvedMinuteCount === 0) {
+      showToast('هیچ صورت‌جلسه مصوب کارفرما برای این پروژه ثبت نشده است.', 'error');
+      return;
+    }
+
+    const defaultUserOrgType = (currentUser ? SystemAdminService.getOrganization(currentUser.orgId)?.type : 'CONTRACTOR') as
+      | 'CONTRACTOR'
+      | 'CONSULTANT'
+      | 'EMPLOYER';
+
+    const linkedMinuteIds = Array.from(
+      new Set([
+        ...(activeStatement.selectedMinuteIds || []),
+        ...(summary.unbilledMinuteIds.length > 0 ? summary.unbilledMinuteIds : summary.approvedMinuteIds),
+      ])
+    );
+
+    const buildUpdatedValues = (existingValues: CbsStatementValue[]): CbsStatementValue[] => {
+      const existingMap = new Map(existingValues.map((v) => [v.cbsId, v]));
+      return projectNodes.map((n) => {
+        const base: CbsStatementValue = existingMap.get(n.id) || {
+          cbsId: n.id,
+          currentProgressPercent: 0,
+          currentQuantity: 0,
+          previousProgressPercent: prevCumulative[n.id] || 0,
+          contractorProgressPercent: 0,
+          contractorQuantity: 0,
+          consultantProgressPercent: undefined,
+          consultantQuantity: undefined,
+          employerProgressPercent: undefined,
+          employerQuantity: undefined,
+        };
+        const hit = summary.periodByNodeId[n.id];
+        if (!hit) return { ...base, previousProgressPercent: prevCumulative[n.id] || 0 };
+
+        const updated: CbsStatementValue = {
+          ...base,
+          previousProgressPercent: prevCumulative[n.id] || 0,
+          currentProgressPercent: hit.periodPercent,
+          currentQuantity: hit.periodQuantity,
+        };
+        if (defaultUserOrgType === 'CONSULTANT') {
+          updated.consultantProgressPercent = hit.periodPercent;
+          updated.consultantQuantity = hit.periodQuantity;
+        } else if (defaultUserOrgType === 'EMPLOYER') {
+          updated.employerProgressPercent = hit.periodPercent;
+          updated.employerQuantity = hit.periodQuantity;
+        } else {
+          updated.contractorProgressPercent = hit.periodPercent;
+          updated.contractorQuantity = hit.periodQuantity;
+        }
+        return updated;
+      });
+    };
+
+    if (activeStatementId === 'TEMP_DRAFT' && draftNewStatement) {
+      setDraftNewStatement((prev) =>
+        prev
+          ? {
+              ...prev,
+              selectedMinuteIds: linkedMinuteIds,
+              values: buildUpdatedValues(prev.values || []),
+            }
+          : prev
+      );
+    } else {
+      const updatedAll = allStatements.map((s) =>
+        s.id === activeStatement.id
+          ? {
+              ...s,
+              selectedMinuteIds: linkedMinuteIds,
+              values: buildUpdatedValues(s.values || []),
+              updatedAt: Date.now(),
+            }
+          : s
+      );
+      persistAndSyncStatements(updatedAll);
+    }
+
+    showToast(
+      `کارکرد ${summary.updatedNodeCount} بسته کاری از ${linkedMinuteIds.length} صورت‌جلسه مصوب کارفرما فراخوانی و به صورت‌وضعیت متصل شد.`,
+      'success'
+    );
   };
 
   const updateProgress = (cbsId: string, value: number, type: 'percent' | 'cumulative_percent' | 'quantity', targetRole?: 'CONTRACTOR' | 'CONSULTANT' | 'EMPLOYER') => {
     if (!activeStatement) return;
 
-    const currentNum = parseInt(activeStatement.number) || 1;
+    const currentNum = parsePersianInt(activeStatement.number) || 1;
     const prevStatements = projectStatements.filter(s => {
       const st = String(s.status || '').toUpperCase();
       return (
         s.id !== activeStatement.id &&
-        (parseInt(s.number) || 0) < currentNum &&
+        parsePersianInt(s.number) < currentNum &&
         st !== WorkflowStatus.DRAFT &&
         st !== 'DRAFT' &&
         st !== WorkflowStatus.REJECTED &&
@@ -2789,6 +3506,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       }
       return s;
     }));
+    setHasUnsavedChanges(true);
   };
 
   const handleSyncAllContractorToConsultant = () => {
@@ -2811,10 +3529,11 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         if (activeStatementId === 'TEMP_DRAFT' && draftNewStatement) {
           setDraftNewStatement(prev => prev ? { ...prev, values: updater(prev.values) } : prev);
         } else {
-          setAllStatements(prev => prev.map(s => s.id === activeStatementId ? { ...s, values: updater(s.values) } : s));
+          const updatedAll = allStatements.map(s => s.id === activeStatementId ? { ...s, values: updater(s.values), updatedAt: Date.now() } : s);
+          persistAndSyncStatements(updatedAll);
         }
         setConfirmModal(prev => ({ ...prev, isOpen: false }));
-        showToast('کلیه مقادیر ادعایی پیمانکار به بخش تایید مشاور کپی شد.', 'success');
+        showToast('کلیه مقادیر ادعایی پیمانکار به بخش تایید مشاور کپی و ذخیره شد.', 'success');
       }
     });
   };
@@ -2843,10 +3562,11 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         if (activeStatementId === 'TEMP_DRAFT' && draftNewStatement) {
           setDraftNewStatement(prev => prev ? { ...prev, values: updater(prev.values) } : prev);
         } else {
-          setAllStatements(prev => prev.map(s => s.id === activeStatementId ? { ...s, values: updater(s.values) } : s));
+          const updatedAll = allStatements.map(s => s.id === activeStatementId ? { ...s, values: updater(s.values), updatedAt: Date.now() } : s);
+          persistAndSyncStatements(updatedAll);
         }
         setConfirmModal(prev => ({ ...prev, isOpen: false }));
-        showToast('کلیه مقادیر تایید مشاور به بخش مصوب کارفرما کپی شد.', 'success');
+        showToast('کلیه مقادیر تایید مشاور به بخش مصوب کارفرما کپی و ذخیره شد.', 'success');
       }
     });
   };
@@ -2894,7 +3614,40 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
   };
 
   const openWorkflowModal = (item: CbsStatement, action: WorkflowAction) => {
-    setWorkflowItem(item);
+    const freshestItem = allStatements.find((s) => s.id === item.id) || item;
+    const isAdvancingAction =
+      action === 'SUBMIT' ||
+      action === 'SEND_TO_CONSULTANT' ||
+      action === 'SEND_TO_EMPLOYER' ||
+      action === 'FINAL_APPROVE';
+
+    if (isAdvancingAction) {
+      const stmtNum = parsePersianInt(freshestItem.number);
+      const priorUnapproved = findPriorUnapprovedCbsStatement(stmtNum, freshestItem.id);
+      if (priorUnapproved) {
+        showToast(
+          `پیش از تصویب نهایی صورت‌وضعیت قبلی (شماره ${priorUnapproved.number}) توسط کارفرما، ارسال یا تصویب دوره ${freshestItem.number} مجاز نیست.`,
+          'error'
+        );
+        return;
+      }
+
+      if (
+        (action === 'SUBMIT' || action === 'SEND_TO_CONSULTANT') &&
+        freshestItem.statementType !== 'FINAL'
+      ) {
+        const { currentTotal } = getStatementStats(freshestItem);
+        if (currentTotal <= 0) {
+          showToast(
+            'مبلغ کارکرد این دوره صفر است. پیش از ارسال برای بررسی، حداقل برای یک بسته کاری درصد پیشرفت ثبت نمایید.',
+            'error'
+          );
+          return;
+        }
+      }
+    }
+
+    setWorkflowItem(freshestItem);
     setWorkflowActionType(action);
     setWorkflowComment("");
     setWorkflowAssignee("");
@@ -3201,16 +3954,112 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         roleKey: getRoleKeyForUser(currentUser),
       };
 
+      // Always operate on the freshest statement record so any recent unsaved progress edits are preserved
+      const liveWorkflowTarget = allStatements.find((s) => s.id === workflowItem.id) || workflowItem;
+
       // Perform the action via central WorkflowService
       const updatedItem = WorkflowService.performAction(
-        workflowItem as any,
+        liveWorkflowTarget as any,
         workflowActionType,
         currentUser,
         payload,
       ) as any;
 
-      // Update state & localStorage with full financial summary & EVM sync
-      const stampedItem: CbsStatement = { ...(updatedItem as CbsStatement), updatedAt: Date.now() };
+      // Auto-stamp untouched Employer approval columns when Employer performs FINAL_APPROVE (matching server freeze)
+      const actorOrgType = currentUser.orgId
+        ? SystemAdminService.getOrganization(currentUser.orgId)?.type
+        : undefined;
+      const isEmployerFinalizing =
+        actorOrgType === OrganizationType.EMPLOYER &&
+        (workflowActionType === 'FINAL_APPROVE' ||
+          updatedItem.isFinalFrozen ||
+          String(updatedItem.status || '').toUpperCase() === WorkflowStatus.APPROVED_BY_EMPLOYER);
+
+      const finalValues = isEmployerFinalizing
+        ? (updatedItem.values || []).map((v: CbsStatementValue) => {
+            const resolvedPct =
+              v.employerProgressPercent !== undefined
+                ? v.employerProgressPercent
+                : v.consultantProgressPercent !== undefined
+                  ? v.consultantProgressPercent
+                  : v.contractorProgressPercent !== undefined
+                    ? v.contractorProgressPercent
+                    : v.currentProgressPercent || 0;
+            const resolvedQty =
+              v.employerQuantity !== undefined
+                ? v.employerQuantity
+                : v.consultantQuantity !== undefined
+                  ? v.consultantQuantity
+                  : v.contractorQuantity !== undefined
+                    ? v.contractorQuantity
+                    : v.currentQuantity || 0;
+            return {
+              ...v,
+              employerProgressPercent: resolvedPct,
+              employerQuantity: resolvedQty,
+              currentProgressPercent: resolvedPct,
+              currentQuantity: resolvedQty,
+            };
+          })
+        : updatedItem.values;
+
+      // Update state & localStorage with full financial summary, immutable Employer snapshot & EVM sync
+      const stampedDraft: CbsStatement = {
+        ...(updatedItem as CbsStatement),
+        values: finalValues,
+        updatedAt: Date.now(),
+      };
+
+      let stampedItem: CbsStatement = stampedDraft;
+      if (isEmployerFinalizing && !(stampedDraft as any).financialSnapshot) {
+        const freezeBreakdown = getCbsStmtFinancialBreakdown(stampedDraft, false);
+        const nowIso = new Date().toISOString();
+        const frozenByLabel = currentUser?.fullName || currentUser?.username || 'کارفرما';
+        const d = freezeBreakdown.deductions;
+        stampedItem = {
+          ...stampedDraft,
+          isFinalFrozen: true,
+          frozenAt: nowIso,
+          frozenBy: frozenByLabel,
+          previousAmount: freezeBreakdown.previousGross,
+          grossAmount: freezeBreakdown.periodGross,
+          cumulativeAmount: freezeBreakdown.cumulativeGross,
+          totalDeductions: d.totalDeductions,
+          vatAmount: d.vatAmount,
+          netAmount: d.netPayable,
+          netPayableAmount: d.netPayable,
+          periodProgressPercent: Number(freezeBreakdown.periodProgressPct.toFixed(2)),
+          cumulativeProgressPercent: Number(freezeBreakdown.cumulativeProgressPct.toFixed(2)),
+          financialSnapshot: {
+            previousGrossAmount: freezeBreakdown.previousGross,
+            periodGrossAmount: freezeBreakdown.periodGross,
+            cumulativeGrossAmount: freezeBreakdown.cumulativeGross,
+            managementFeeAmount: d.managementFeeAmount,
+            periodRetention: d.performanceBond,
+            periodInsurance: d.insurance,
+            periodTax: d.withholdingTax,
+            periodAdvanceRecovery: d.advanceAmortization,
+            periodTotalDeductions: d.totalDeductions,
+            periodVat: d.vatAmount,
+            periodNetPayable: d.netPayable,
+            periodProgressPercent: Number(freezeBreakdown.periodProgressPct.toFixed(2)),
+            cumulativeProgressPercent: Number(freezeBreakdown.cumulativeProgressPct.toFixed(2)),
+            applyStatutoryDeductions: d.applyDed,
+            applyVat: d.applyVat,
+            rates: {
+              performanceBondPercent: d.performanceBondPercent,
+              insurancePercent: d.insurancePercent,
+              withholdingTaxPercent: d.withholdingTaxPercent,
+              advancePercent: d.advancePercent,
+              vatPercent: d.vatPercent,
+              managementFeePercent: d.managementFeePercent,
+            },
+            frozenAt: nowIso,
+            frozenBy: frozenByLabel,
+          },
+        } as any;
+      }
+
       const updatedStatements = allStatements.map((s) =>
         s.id === stampedItem.id ? stampedItem : s,
       );
@@ -3238,20 +4087,20 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       return;
     }
 
-    const currentNum = parseInt(stmt.number) || 1;
+    const currentNum = parsePersianInt(stmt.number) || 1;
     const prevStmts = projectStatements
       .filter(s => {
         const st = String(s.status || '').toUpperCase();
         return (
           s.id !== stmt.id &&
-          (parseInt(s.number) || 0) < currentNum &&
+          parsePersianInt(s.number) < currentNum &&
           st !== WorkflowStatus.DRAFT &&
           st !== 'DRAFT' &&
           st !== WorkflowStatus.REJECTED &&
           st !== 'REJECTED'
         );
       })
-      .sort((a, b) => (parseInt(a.number) || 0) - (parseInt(b.number) || 0));
+      .sort((a, b) => parsePersianInt(a.number) - parsePersianInt(b.number));
 
     const getEffBudget = (id: string, fallback = 0) =>
       cbsCalculatedValues[id]?.budget !== undefined && cbsCalculatedValues[id].budget > 0
@@ -3420,7 +4269,10 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       prevFeeSum += (m.prevVal * nodeFeePct) / 100;
     });
 
-    const deds = computeContractDeductions(periodGross, prevGross, periodFeeSum, prevFeeSum);
+    const deds = computeContractDeductions(periodGross, prevGross, periodFeeSum, prevFeeSum, {
+      applyDeductions: stmt.applyStatutoryDeductions !== false,
+      applyVat: stmt.applyVat !== false,
+    });
     const contractLabel =
       isLumpSum ? 'قرارداد سرجمع (Lump Sum)' : isCostPlus ? 'قرارداد مدیریت پیمان (Cost Plus)' : 'ساختار شکست هزینه (CBS)';
 
@@ -3508,20 +4360,20 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       employerValue: number;
     }> = {};
 
-    const currentNum = parseInt(statement.number) || 1;
+    const currentNum = parsePersianInt(statement.number) || 1;
     const prevStatements = projectStatements
       .filter(s => {
         const st = String(s.status || '').toUpperCase();
         return (
           s.id !== statement.id &&
-          (parseInt(s.number) || 0) < currentNum &&
+          parsePersianInt(s.number) < currentNum &&
           st !== WorkflowStatus.DRAFT &&
           st !== 'DRAFT' &&
           st !== WorkflowStatus.REJECTED &&
           st !== 'REJECTED'
         );
       })
-      .sort((a, b) => (parseInt(a.number) || 0) - (parseInt(b.number) || 0));
+      .sort((a, b) => parsePersianInt(a.number) - parsePersianInt(b.number));
     
     const lastStatement = prevStatements[prevStatements.length - 1];
 
@@ -3692,7 +4544,16 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       }
     });
 
-    const printDeductions = computeContractDeductions(grossValueThisPeriod, prevGrossTotal, printPeriodFeeSum, printPrevFeeSum);
+    const printDeductions = computeContractDeductions(
+      grossValueThisPeriod,
+      prevGrossTotal,
+      printPeriodFeeSum,
+      printPrevFeeSum,
+      {
+        applyDeductions: statement.applyStatutoryDeductions !== false,
+        applyVat: statement.applyVat !== false,
+      }
+    );
 
     // 3. Build HTML output
     const buildTreeHtmlRows = (parentId: string | null, depth = 0): string => {
@@ -3725,8 +4586,8 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         return `
           <tr style="border-bottom: 1px solid #e2e8f0; font-size: 10px; ${hasChildren ? 'background-color: #f8fafc; font-weight: bold;' : ''}">
             <td style="padding: 6px 8px; text-align: right; ${indentStyle}">
-              <span style="font-size: 9px; font-family: monospace; background: #e2e8f0; padding: 1px 4px; border-radius: 4px; margin-left: 4px;">${node.code}</span>
-              ${node.title}
+              <span style="font-size: 9px; font-family: monospace; background: #e2e8f0; padding: 1px 4px; border-radius: 4px; margin-left: 4px;">${escapeHtml(node.code)}</span>
+              ${escapeHtml(node.title)}
             </td>
             <td style="padding: 6px 4px; text-align: center; font-family: monospace; font-weight: bold;">${Math.round(effBud).toLocaleString('fa-IR')}</td>
             <td style="padding: 6px 4px; text-align: center; color: #475569;">${effW.toFixed(2)}٪</td>
@@ -3784,28 +4645,50 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     const sigEmployerHead = getRoleSignatory('employer_head', statement);
     const sigEmployer = getRoleSignatory('employer', statement);
 
+    const safePrintImgSrc = (src?: string): string => {
+      const s = String(src || '').trim();
+      if (!s) return '';
+      if (/^(?:data:image\/(?:png|jpeg|jpg|webp|gif);base64,|https:\/\/|\/[^/])/i.test(s)) {
+        return escapeHtml(s);
+      }
+      if (/^data:image\/svg\+xml;(?:utf8|charset=utf-8|base64),/i.test(s)) {
+        let decoded = s;
+        try { decoded = decodeURIComponent(s); } catch {}
+        if (!/<script|on\w+\s*=|javascript:/i.test(decoded)) {
+          return escapeHtml(s);
+        }
+      }
+      return '';
+    };
+
     const renderPrintSigItem = (roleHeader: string, signatory: any) => {
+      const safeSigImg = signatory?.signature ? safePrintImgSrc(signatory.signature) : '';
       const isSigned = !!(signatory && signatory.signature);
+      const safeRoleHeader = escapeHtml(roleHeader);
+      const safeName = escapeHtml(signatory?.name || '');
+      const safeTitle = escapeHtml(signatory?.title || '');
+      const safeOrgName = escapeHtml(signatory?.orgName || '');
+      const safeDate = escapeHtml(signatory?.date || formatSignatureDate());
       if (isSigned) {
         return `
           <div class="sig-box" style="flex: 1 1 0%; min-width: 0; text-align: center; background: #ffffff; border: 1px solid #10b981; border-radius: 4px; padding: 4px 3px; box-sizing: border-box; overflow: hidden; display: flex; flex-direction: column; justify-content: space-between; min-height: 88px;">
-            <p style="font-weight: bold; font-size: 8px; margin: 0 0 1px 0; color: #047857; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${roleHeader}">${roleHeader}</p>
-            <div style="font-size: 7.5px; font-weight: bold; color: #1e293b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${signatory.name}">${signatory.name}</div>
-            ${signatory.title ? `<div style="font-size: 6.5px; color: #475569; font-weight: bold; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${signatory.title}">${signatory.title}</div>` : ''}
-            ${signatory.orgName ? `<div style="font-size: 6px; color: #64748b; font-weight: bold; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${signatory.orgName}">${signatory.orgName}</div>` : ''}
+            <p style="font-weight: bold; font-size: 8px; margin: 0 0 1px 0; color: #047857; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${safeRoleHeader}">${safeRoleHeader}</p>
+            <div style="font-size: 7.5px; font-weight: bold; color: #1e293b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${safeName}">${safeName}</div>
+            ${signatory.title ? `<div style="font-size: 6.5px; color: #475569; font-weight: bold; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${safeTitle}">${safeTitle}</div>` : ''}
+            ${signatory.orgName ? `<div style="font-size: 6px; color: #64748b; font-weight: bold; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${safeOrgName}">${safeOrgName}</div>` : ''}
             <div style="height: 28px; display: flex; align-items: center; justify-content: center;">
-              <img src="${signatory.signature}" style="max-height: 26px; max-width: 65px; object-fit: contain;" alt="امضا" />
+              ${safeSigImg ? `<img src="${safeSigImg}" style="max-height: 26px; max-width: 65px; object-fit: contain;" alt="امضا" />` : '<span style="font-size: 7px; color: #059669;">امضای تاییدشده</span>'}
             </div>
-            <div style="font-size: 6.5px; color: #059669; font-weight: bold;">تاریخ امضا: ${signatory.date || formatSignatureDate()}</div>
+            <div style="font-size: 6.5px; color: #059669; font-weight: bold;">تاریخ امضا: ${safeDate}</div>
           </div>
         `;
       }
       
-      const personName = signatory?.name ? `<div style="font-size: 7.5px; font-weight: bold; color: #334155; margin-bottom: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${signatory.name}">${signatory.name}</div>` : '';
+      const personName = signatory?.name ? `<div style="font-size: 7.5px; font-weight: bold; color: #334155; margin-bottom: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${safeName}">${safeName}</div>` : '';
 
       return `
         <div class="sig-box" style="flex: 1 1 0%; min-width: 0; text-align: center; background: #ffffff; border: 1px dashed #cbd5e1; border-radius: 4px; padding: 4px 3px; box-sizing: border-box; overflow: hidden; display: flex; flex-direction: column; justify-content: space-between; min-height: 88px;">
-          <p style="font-weight: bold; font-size: 8px; margin: 0 0 1px 0; color: #0f172a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${roleHeader}">${roleHeader}</p>
+          <p style="font-weight: bold; font-size: 8px; margin: 0 0 1px 0; color: #0f172a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${safeRoleHeader}">${safeRoleHeader}</p>
           ${personName}
           <div style="height: 28px; display: flex; align-items: center; justify-content: center; font-size: 7px; color: #94a3b8; font-style: italic;">مهر / امضاء</div>
           <div class="sig-line" style="border-top: 1px dashed #cbd5e1; padding-top: 1px; font-size: 7px; color: #64748b;">نام / سمت / شرکت / امضاء</div>
@@ -3815,10 +4698,13 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
 
     // Hidden iframe print execution (iframe-safe)
     const cbsLogos = SystemAdminService.getProjectOrgLogos(currentProject);
+    const empLogoSafe = safePrintImgSrc(cbsLogos.employerLogo);
+    const conLogoSafe = safePrintImgSrc(cbsLogos.consultantLogo);
+    const ctrLogoSafe = safePrintImgSrc(cbsLogos.contractorLogo);
     const cbsLogoHtml = [
-      cbsLogos.employerLogo ? `<img src="${cbsLogos.employerLogo}" style="height: 40px; max-width: 90px; object-fit: contain;" alt="کارفرما" />` : '',
-      cbsLogos.consultantLogo ? `<img src="${cbsLogos.consultantLogo}" style="height: 40px; max-width: 90px; object-fit: contain;" alt="مشاور" />` : '',
-      cbsLogos.contractorLogo ? `<img src="${cbsLogos.contractorLogo}" style="height: 40px; max-width: 90px; object-fit: contain;" alt="پیمانکار" />` : ''
+      empLogoSafe ? `<img src="${empLogoSafe}" style="height: 40px; max-width: 90px; object-fit: contain;" alt="کارفرما" />` : '',
+      conLogoSafe ? `<img src="${conLogoSafe}" style="height: 40px; max-width: 90px; object-fit: contain;" alt="مشاور" />` : '',
+      ctrLogoSafe ? `<img src="${ctrLogoSafe}" style="height: 40px; max-width: 90px; object-fit: contain;" alt="پیمانکار" />` : ''
     ].filter(Boolean).join('');
 
     const contractSubtitle =
@@ -3828,12 +4714,19 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
           ? `دفتر فنی پروژه - دوره صورت‌وضعیت شماره ${statement.number} (مدیریت پیمان - اسناد مثبته + حق‌الزحمه)`
           : `دفتر فنی پروژه - دوره صورت‌وضعیت شماره ${statement.number} (ساختار شکست هزینه CBS)`;
 
+    const safeActiveCurrency = escapeHtml(activeCurrency);
+    const safeStmtNumber = escapeHtml(statement.number);
+    const safeStmtTypeLabel = escapeHtml(getStatementTypeLabel(statement.statementType));
+    const safeEmployer = escapeHtml(projectEmployer);
+    const safeConsultant = escapeHtml(projectConsultant);
+    const safeContractor = escapeHtml(projectContractor);
+
     const printHtml = `
       <!DOCTYPE html>
       <html dir="rtl" lang="fa">
         <head>
           <meta charset="utf-8" />
-          <title>${title}</title>
+          <title>${escapeHtml(title)}</title>
           <style>
             @font-face { font-family: 'Vazir'; src: url('https://cdn.jsdelivr.net/gh/rastikerdar/vazir-font@v30.1.0/dist/Vazir.woff2'); }
             * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; color-adjust: exact !important; box-sizing: border-box; font-variant-numeric: tabular-nums; }
@@ -3848,8 +4741,8 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
             tr { page-break-inside: avoid; break-inside: avoid; }
             @media print { 
               .no-print { display: none; } 
-              body { padding: 5mm; margin: 0; width: 100%; } 
-              @page { size: A4 landscape; margin: 8mm; }
+              body { padding: 6mm 7mm; margin: 0; width: 100%; box-sizing: border-box; } 
+              @page { size: A4 landscape; margin: 10mm 10mm 12mm 10mm; }
             }
           </style>
         </head>
@@ -3861,30 +4754,30 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
               <h1 style="margin: 0; color: #1e40af; font-size: 20px;">گزارش رسمی دفتر فنی پروژه</h1>
             </div>
             <div style="text-align: left; font-size: 11px;">
-              <p style="margin: 0;">تاریخ چاپ: ${new Date().toLocaleDateString("fa-IR")}</p>
-              <p style="margin: 0;">صورت‌وضعیت شماره ${statement.number}</p>
+              <p style="margin: 0;">تاریخ چاپ: ${escapeHtml(new Date().toLocaleDateString("fa-IR"))}</p>
+              <p style="margin: 0;">صورت‌وضعیت شماره ${safeStmtNumber}</p>
             </div>
           </div>
 
           <div class="content">
             <!-- Project Header Banner -->
             <div style="border-bottom: 2px solid #1e40af; padding-bottom: 15px; margin-bottom: 15px;">
-              <h2 style="margin: 0; color: #1e40af; text-align: center; font-size: 18px;">صورت‌وضعیت ${getStatementTypeLabel(statement.statementType)} کارکرد ساختار شکست هزینه (CBS)</h2>
+              <h2 style="margin: 0; color: #1e40af; text-align: center; font-size: 18px;">صورت‌وضعیت ${safeStmtTypeLabel} کارکرد ساختار شکست هزینه (CBS)</h2>
               <div style="text-align: center; margin-top: 6px;">
                 <span style="display: inline-block; background: #eff6ff; color: #1e40af; border: 1px solid #bfdbfe; padding: 2px 12px; border-radius: 12px; font-size: 10px; font-weight: bold;">
-                  ${contractSubtitle} — نوع: ${getStatementTypeLabel(statement.statementType)}
+                  ${escapeHtml(contractSubtitle)} — نوع: ${safeStmtTypeLabel}
                 </span>
                 ${statement.isFinalFrozen ? '<span style="display: inline-block; background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; padding: 2px 10px; border-radius: 12px; font-size: 10px; font-weight: bold; margin-right: 6px;">مصوب قطعی و قفل‌شده</span>' : ''}
               </div>
               <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; font-size: 11.5px; background: #f8fafc; padding: 10px; border-radius: 8px; border: 1px solid #e2e8f0;">
-                <div><strong>پروژه:</strong> ${projectTitle}</div>
-                <div><strong>شماره پیمان:</strong> ${currentProject?.contractNumber || "---"}</div>
-                <div><strong>کارفرما:</strong> ${projectEmployer}</div>
-                <div><strong>مشاور:</strong> ${projectConsultant}</div>
-                <div><strong>پیمانکار:</strong> ${projectContractor}</div>
-                <div><strong>مبلغ کل قرارداد (BAC):</strong> ${projectBudget}</div>
-                <div><strong>مدت پیمان:</strong> ${projectTimeline}</div>
-                <div><strong>دوره کارکرد:</strong> ${statementPeriodStr}</div>
+                <div><strong>پروژه:</strong> ${escapeHtml(projectTitle)}</div>
+                <div><strong>شماره پیمان:</strong> ${escapeHtml(currentProject?.contractNumber || "---")}</div>
+                <div><strong>کارفرما:</strong> ${safeEmployer}</div>
+                <div><strong>مشاور:</strong> ${safeConsultant}</div>
+                <div><strong>پیمانکار:</strong> ${safeContractor}</div>
+                <div><strong>مبلغ کل قرارداد (BAC):</strong> ${escapeHtml(projectBudget)}</div>
+                <div><strong>مدت پیمان:</strong> ${escapeHtml(projectTimeline)}</div>
+                <div><strong>دوره کارکرد:</strong> ${escapeHtml(statementPeriodStr)}</div>
               </div>
             </div>
 
@@ -3897,7 +4790,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                 <thead>
                   <tr style="background: #f1f5f9;">
                     <th style="padding: 6px; border: 1px solid #ddd; text-align: right;">کد و شرح بسته کاری (CBS)</th>
-                    <th style="padding: 6px; border: 1px solid #ddd; width: 95px;">مبلغ مصوب ردیف (${activeCurrency})</th>
+                    <th style="padding: 6px; border: 1px solid #ddd; width: 95px;">مبلغ مصوب ردیف (${safeActiveCurrency})</th>
                     <th style="padding: 6px; border: 1px solid #ddd; width: 50px;">وزن ٪</th>
                     <th style="padding: 6px; border: 1px solid #ddd; width: 70px;">تجمعی قبل</th>
                     <th style="padding: 6px; border: 1px solid #ddd; width: 65px; background-color: #dbeafe; color: #1e40af;">ادعای پیمانکار</th>
@@ -3905,8 +4798,8 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                     <th style="padding: 6px; border: 1px solid #ddd; width: 65px; background-color: #f3e8ff; color: #6b21a8;">تصویب کارفرما</th>
                     <th style="padding: 6px; border: 1px solid #ddd; width: 65px; background-color: #d1fae5; color: #065f46;">٪ این دوره</th>
                     <th style="padding: 6px; border: 1px solid #ddd; width: 60px;">٪ تجمعی کل</th>
-                    <th style="padding: 6px; border: 1px solid #ddd; width: 95px;">کارکرد این دوره (${activeCurrency})</th>
-                    <th style="padding: 6px; border: 1px solid #ddd; width: 95px;">کارکرد تجمعی (${activeCurrency})</th>
+                    <th style="padding: 6px; border: 1px solid #ddd; width: 95px;">کارکرد این دوره (${safeActiveCurrency})</th>
+                    <th style="padding: 6px; border: 1px solid #ddd; width: 95px;">کارکرد تجمعی (${safeActiveCurrency})</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -3925,7 +4818,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
             <!-- Statutory Contract Deductions & Net Payable Table -->
             <div style="margin-top: 18px; page-break-inside: avoid; break-inside: avoid;">
               <h3 style="border-bottom: 2px solid #047857; padding-bottom: 5px; color: #047857; font-size: 12.5px; font-weight: bold;">
-                ۲. خلاصه مالی صورت‌وضعیت و کسورات قانونی پیمان (مقادیر به ${activeCurrency})
+                ۲. خلاصه مالی صورت‌وضعیت و کسورات قانونی پیمان (مقادیر به ${safeActiveCurrency})
               </h3>
               <table style="width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 10px;">
                 <thead>
@@ -3977,7 +4870,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                   <tr>
                     <td style="padding: 5px 6px; border: 1px solid #cbd5e1; color: #b91c1c;">
                       کسر می‌شود: استرداد اقساط پیش‌پرداخت
-                      ${printDeductions.totalAdvanceGranted > 0 ? `<div style="font-size: 8px; color: #64748b;">مانده تعهد پیش‌پرداخت نزد پیمانکار: ${printDeductions.remainingAdvanceBalance.toLocaleString('fa-IR')} ${activeCurrency}</div>` : ''}
+                      ${printDeductions.totalAdvanceGranted > 0 ? `<div style="font-size: 8px; color: #64748b;">مانده تعهد پیش‌پرداخت نزد پیمانکار: ${printDeductions.remainingAdvanceBalance.toLocaleString('fa-IR')} ${safeActiveCurrency}</div>` : ''}
                     </td>
                     <td style="padding: 5px 6px; border: 1px solid #cbd5e1; text-align: center;">${printDeductions.advancePercent}٪</td>
                     <td style="padding: 5px 6px; border: 1px solid #cbd5e1; text-align: center; font-family: monospace;">(${(printDeductions.cumAdvanceAmortization - printDeductions.advanceAmortization).toLocaleString('fa-IR')})</td>
@@ -3990,6 +4883,15 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                     <td style="padding: 6px; border: 1px solid #cbd5e1; text-align: center; font-family: monospace;">(${printDeductions.totalDeductions.toLocaleString('fa-IR')})</td>
                     <td style="padding: 6px; border: 1px solid #cbd5e1; text-align: center; font-family: monospace;">(${printDeductions.cumTotalDeductions.toLocaleString('fa-IR')})</td>
                   </tr>
+                  ${(hseArticle21Summary.totalPenaltyRial > 0 || hseArticle21Summary.openSwoCount > 0) ? `
+                  <tr style="background: #fffbeb; color: #92400e;">
+                    <td style="padding: 5px 6px; border: 1px solid #cbd5e1;" colspan="2">
+                      <strong>اطلاعیه کسورات و هشدارهای ایمنی ماده ۲۱ (منبع: HSE):</strong>
+                      ${hseArticle21Summary.openSwoCount > 0 ? `${hseArticle21Summary.openSwoCount.toLocaleString('fa-IR')} دستور توقف کار (SWO) باز` : `${hseArticle21Summary.openNcrCount.toLocaleString('fa-IR')} اخطار ماده ۲۱ باز`}
+                    </td>
+                    <td style="padding: 5px 6px; border: 1px solid #cbd5e1; text-align: center; font-family: monospace;" colspan="2">جرایم باز: ${hseArticle21Summary.openPenaltyRial.toLocaleString('fa-IR')} ${safeActiveCurrency}</td>
+                    <td style="padding: 5px 6px; border: 1px solid #cbd5e1; text-align: center; font-family: monospace; font-weight: bold;">(${hseArticle21Summary.totalPenaltyRial.toLocaleString('fa-IR')}) ${safeActiveCurrency}</td>
+                  </tr>` : ''}
                   ${printDeductions.vatPercent > 0 ? `
                   <tr style="background: #f0fdf4; color: #166534;">
                     <td style="padding: 5px 6px; border: 1px solid #cbd5e1;">اضافه می‌شود: مالیات و عوارض ارزش افزوده (VAT)</td>
@@ -4001,8 +4903,8 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                   <tr style="background: #ecfdf5; font-weight: 900; font-size: 11px; color: #065f46;">
                     <td style="padding: 8px 6px; border: 2px solid #10b981;" colspan="2">خالص قابل پرداخت به پیمانکار (Net Payable Amount)</td>
                     <td style="padding: 8px 6px; border: 2px solid #10b981; text-align: center; font-family: monospace;">${(printDeductions.cumNetPayable - printDeductions.netPayable).toLocaleString('fa-IR')}</td>
-                    <td style="padding: 8px 6px; border: 2px solid #10b981; text-align: center; font-family: monospace; font-size: 12px;">${printDeductions.netPayable.toLocaleString('fa-IR')} ${activeCurrency}</td>
-                    <td style="padding: 8px 6px; border: 2px solid #10b981; text-align: center; font-family: monospace;">${printDeductions.cumNetPayable.toLocaleString('fa-IR')} ${activeCurrency}</td>
+                    <td style="padding: 8px 6px; border: 2px solid #10b981; text-align: center; font-family: monospace; font-size: 12px;">${printDeductions.netPayable.toLocaleString('fa-IR')} ${safeActiveCurrency}</td>
+                    <td style="padding: 8px 6px; border: 2px solid #10b981; text-align: center; font-family: monospace;">${printDeductions.cumNetPayable.toLocaleString('fa-IR')} ${safeActiveCurrency}</td>
                   </tr>
                 </tbody>
               </table>
@@ -4017,7 +4919,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
             <div style="display: flex; flex-direction: row; justify-content: space-between; gap: 6px; width: 100%; box-sizing: border-box;">
               <div style="flex: 1 1 0%; min-width: 0; border: 1px solid #93c5fd; background: #eff6ff; border-radius: 6px; padding: 4px; box-sizing: border-box;">
                 <div style="font-weight: bold; font-size: 9px; color: #1e40af; text-align: center; border-bottom: 1px solid #bfdbfe; padding-bottom: 2px; margin-bottom: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
-                  پیمانکار: ${projectContractor}
+                  پیمانکار: ${safeContractor}
                 </div>
                 <div style="display: flex; flex-direction: row; gap: 3px; width: 100%;">
                   ${renderPrintSigItem('کارشناس / تنظیم‌کننده', sigContractorTech)}
@@ -4028,7 +4930,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
 
               <div style="flex: 1 1 0%; min-width: 0; border: 1px solid #6ee7b7; background: #ecfdf5; border-radius: 6px; padding: 4px; box-sizing: border-box;">
                 <div style="font-weight: bold; font-size: 9px; color: #065f46; text-align: center; border-bottom: 1px solid #a7f3d0; padding-bottom: 2px; margin-bottom: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
-                  مشاور: ${projectConsultant}
+                  مشاور: ${safeConsultant}
                 </div>
                 <div style="display: flex; flex-direction: row; gap: 3px; width: 100%;">
                   ${renderPrintSigItem('کارشناس / ناظر مقیم', sigConsultantTech)}
@@ -4039,7 +4941,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
 
               <div style="flex: 1 1 0%; min-width: 0; border: 1px solid #d8b4fe; background: #faf5ff; border-radius: 6px; padding: 4px; box-sizing: border-box;">
                 <div style="font-weight: bold; font-size: 9px; color: #6b21a8; text-align: center; border-bottom: 1px solid #e9d5ff; padding-bottom: 2px; margin-bottom: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
-                  کارفرما: ${projectEmployer}
+                  کارفرما: ${safeEmployer}
                 </div>
                 <div style="display: flex; flex-direction: row; gap: 3px; width: 100%;">
                   ${renderPrintSigItem('کارشناس / بررسی‌کننده', sigEmployerTech)}
@@ -4406,6 +5308,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                           max={maxAllowedPeriodPct}
                           disabled={!canEditContractor}
                           value={val?.contractorProgressPercent !== undefined && val?.contractorProgressPercent !== null ? val.contractorProgressPercent : (val?.currentProgressPercent ?? 0)}
+                          onFocus={(e) => e.currentTarget.select()}
                           onChange={(e) => {
                             const raw = e.target.value;
                             const num = raw === '' ? 0 : parseFloat(raw);
@@ -4444,6 +5347,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                           max={maxAllowedPeriodPct}
                           disabled={!canEditConsultant}
                           value={val?.consultantProgressPercent !== undefined && val?.consultantProgressPercent !== null ? val.consultantProgressPercent : (val?.currentProgressPercent ?? 0)}
+                          onFocus={(e) => e.currentTarget.select()}
                           onChange={(e) => {
                             const raw = e.target.value;
                             const num = raw === '' ? 0 : parseFloat(raw);
@@ -4457,11 +5361,15 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                       <span className="text-[10px] font-mono tabular-nums font-bold text-amber-700 dark:text-amber-300">
                         {Math.round(metrics.consultantValue).toLocaleString('fa-IR')}
                       </span>
-                      {Math.abs(consVsContDelta) >= 0.1 && (
+                      {val?.consultantProgressPercent === undefined || val?.consultantProgressPercent === null ? (
+                        <span className="text-[9px] font-bold text-stone-400 dark:text-slate-500">
+                          در انتظار بررسی مشاور
+                        </span>
+                      ) : Math.abs(consVsContDelta) >= 0.1 ? (
                         <span className={`text-[9px] font-mono tabular-nums font-black ${consVsContDelta > 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
                           اختلاف: {consVsContDelta > 0 ? '+' : ''}{consVsContDelta}٪
                         </span>
-                      )}
+                      ) : null}
                     </div>
                   )}
                 </td>
@@ -4487,6 +5395,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                           max={maxAllowedPeriodPct}
                           disabled={!canEditEmployer}
                           value={val?.employerProgressPercent !== undefined && val?.employerProgressPercent !== null ? val.employerProgressPercent : (val?.consultantProgressPercent ?? val?.currentProgressPercent ?? 0)}
+                          onFocus={(e) => e.currentTarget.select()}
                           onChange={(e) => {
                             const raw = e.target.value;
                             const num = raw === '' ? 0 : parseFloat(raw);
@@ -4500,11 +5409,15 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                       <span className="text-[10px] font-mono tabular-nums font-bold text-purple-700 dark:text-purple-300">
                         {Math.round(metrics.employerValue).toLocaleString('fa-IR')}
                       </span>
-                      {Math.abs(empVsConsDelta) >= 0.1 && (
+                      {val?.employerProgressPercent === undefined || val?.employerProgressPercent === null ? (
+                        <span className="text-[9px] font-bold text-stone-400 dark:text-slate-500">
+                          در انتظار تصویب کارفرما
+                        </span>
+                      ) : Math.abs(empVsConsDelta) >= 0.1 ? (
                         <span className={`text-[9px] font-mono tabular-nums font-black ${empVsConsDelta > 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
                           اختلاف: {empVsConsDelta > 0 ? '+' : ''}{empVsConsDelta}٪
                         </span>
-                      )}
+                      ) : null}
                     </div>
                   )}
                 </td>
@@ -4538,6 +5451,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                         max={maxAllowedPeriodPct}
                         disabled={!isEditable}
                         value={val?.currentProgressPercent !== undefined && val?.currentProgressPercent !== null ? val.currentProgressPercent : 0}
+                        onFocus={(e) => e.currentTarget.select()}
                         onChange={(e) => {
                           const raw = e.target.value;
                           const num = raw === '' ? 0 : parseFloat(raw);
@@ -4571,6 +5485,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                         min={0}
                         max={Math.max(0, Math.round(displayBudget - prevFinancialVal))}
                         value={Math.round(metrics.currentPeriodValue)}
+                        onFocus={(e) => e.currentTarget.select()}
                         onChange={(e) => {
                           const rawAmt = parseFloat(e.target.value) || 0;
                           const maxAllowedAmt = Math.max(0, displayBudget - prevFinancialVal);
@@ -4741,6 +5656,38 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     : 0;
   const lumpSumMaxVariationPct = 100 + Number(currentProject?.lumpSumTerms?.maxVariationCeilingPercent ?? 10);
 
+  const runWithUnsavedGuard = (
+    onProceed: () => void,
+    options?: { title?: string; message?: string; confirmLabel?: string; discardDraft?: boolean }
+  ) => {
+    const isDirtyDraft = activeStatementId === 'TEMP_DRAFT';
+    const hasPendingEdits = activeTab === 'details' && (isDirtyDraft || hasUnsavedChanges);
+    if (!hasPendingEdits) {
+      onProceed();
+      return;
+    }
+    setConfirmModal({
+      isOpen: true,
+      title: options?.title || (isDirtyDraft ? 'لغو صورت‌وضعیت جدید ذخیره‌نشده' : 'تغییرات ذخیره‌نشده در صورت‌وضعیت'),
+      message:
+        options?.message ||
+        (isDirtyDraft
+          ? 'صورت‌وضعیت جدید هنوز ذخیره نشده است. با خروج از این صفحه، پیش‌نویس ایجادشده حذف خواهد شد. آیا مطمئن هستید؟'
+          : 'تغییرات واردشده در جدول کارکرد هنوز ذخیره نهایی نشده‌اند. آیا بدون ذخیره تغییرات از این صفحه خارج می‌شوید؟'),
+      confirmLabel: options?.confirmLabel || 'خروج بدون ذخیره',
+      isDanger: true,
+      onConfirm: () => {
+        setHasUnsavedChanges(false);
+        if (options?.discardDraft || isDirtyDraft) {
+          setDraftNewStatement(null);
+          if (isDirtyDraft) setActiveStatementId(null);
+        }
+        setConfirmModal((prev) => ({ ...prev, isOpen: false }));
+        onProceed();
+      },
+    });
+  };
+
   return (
     <div className="space-y-6 pb-12 text-right" dir="rtl">
       {/* Standalone Route Project Selector Bar (Hidden inside Technical Office) */}
@@ -4770,23 +5717,15 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
               value={selectedProjectId}
               onChange={(e) => {
                 const nextId = e.target.value;
-                if (activeStatementId === 'TEMP_DRAFT') {
-                  setConfirmModal({
-                    isOpen: true,
-                    title: 'لغو صورت‌وضعیت ذخیره‌نشده',
-                    message: 'تغییرات صورت‌وضعیت جدید ذخیره نشده است. آیا مایل به تغییر پروژه و لغو صورت‌وضعیت جدید هستید؟',
+                runWithUnsavedGuard(
+                  () => setSelectedProjectId(nextId),
+                  {
+                    title: 'تغییر پروژه با تغییرات ذخیره‌نشده',
+                    message: 'تغییرات فعلی صورت‌وضعیت ذخیره نشده است. آیا مایل به تغییر پروژه بدون ذخیره تغییرات هستید؟',
                     confirmLabel: 'بله، پروژه تغییر یابد',
-                    isDanger: true,
-                    onConfirm: () => {
-                      setDraftNewStatement(null);
-                      setActiveStatementId(null);
-                      setSelectedProjectId(nextId);
-                      setConfirmModal(prev => ({ ...prev, isOpen: false }));
-                    }
-                  });
-                  return;
-                }
-                setSelectedProjectId(nextId);
+                    discardDraft: true,
+                  }
+                );
               }}
               className="flex-1 sm:w-64 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-stone-900 dark:text-white outline-none focus:border-amber-500 transition-colors"
             >
@@ -4803,7 +5742,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         <div className="flex bg-stone-100/90 dark:bg-slate-800/90 p-1.5 rounded-2xl gap-1 border border-stone-200/70 dark:border-slate-700 w-fit">
           <button
             type="button"
-            onClick={() => setActiveTab('history')}
+            onClick={() => runWithUnsavedGuard(() => setActiveTab('history'))}
             className={`flex items-center gap-2 px-5 py-2 rounded-xl text-xs font-black transition-all cursor-pointer whitespace-nowrap shrink-0 ${
               activeTab === 'history'
                 ? 'bg-stone-900 dark:bg-slate-950 text-white shadow-xs'
@@ -4819,7 +5758,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
               if (activeStatementId) {
                 setActiveTab('details');
               } else if (projectStatements.length > 0) {
-                const latest = [...projectStatements].sort((a, b) => (parseInt(b.number) || 0) - (parseInt(a.number) || 0))[0];
+                const latest = [...projectStatements].sort((a, b) => parsePersianInt(b.number) - parsePersianInt(a.number))[0];
                 setActiveStatementId(latest.id);
                 setActiveTab('details');
               } else if (canCreateStatement) {
@@ -5216,6 +6155,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                       const isExpanded = expandedStatementId === row.id;
                       const isUnread = unreadRecordIds.has(String(row.id));
                       const isRecordDedEnabled = row.applyStatutoryDeductions !== false;
+                      const canToggleRowFinFlags = canToggleFinancialFlags(row);
                       const stmtTypeLabel =
                         row.statementType === 'FINAL'
                           ? 'قطعی'
@@ -5392,15 +6332,23 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                                   )}
                                   <button
                                     type="button"
+                                    disabled={!canToggleRowFinFlags}
                                     onClick={() => handleToggleStmtDeductions(row.id)}
-                                    className={`px-1.5 py-0.5 rounded text-[9px] font-black transition-all border cursor-pointer ${
-                                      isRecordDedEnabled
-                                        ? 'bg-white dark:bg-slate-800 text-stone-600 dark:text-slate-300 border-stone-200 dark:border-slate-700 hover:bg-rose-50 hover:text-rose-700 dark:hover:text-rose-400'
-                                        : 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                                    className={`px-1.5 py-0.5 rounded text-[9px] font-black transition-all border inline-flex items-center gap-0.5 ${
+                                      !canToggleRowFinFlags
+                                        ? 'bg-stone-100 dark:bg-slate-800/60 text-stone-400 dark:text-slate-500 border-stone-200 dark:border-slate-700 cursor-not-allowed opacity-75'
+                                        : isRecordDedEnabled
+                                          ? 'bg-white dark:bg-slate-800 text-stone-600 dark:text-slate-300 border-stone-200 dark:border-slate-700 hover:bg-rose-50 hover:text-rose-700 dark:hover:text-rose-400 cursor-pointer'
+                                          : 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700 cursor-pointer'
                                     }`}
-                                    title="تغییر وضعیت اعمال یا عدم اعمال کسورات قانونی برای این صورت‌وضعیت"
+                                    title={
+                                      canToggleRowFinFlags
+                                        ? 'تغییر وضعیت اعمال یا عدم اعمال کسورات قانونی برای این صورت‌وضعیت'
+                                        : 'وضعیت کسورات قانونی پس از ارسال یا تصویب نهایی قفل است'
+                                    }
                                   >
-                                    {isRecordDedEnabled ? 'حذف کسور' : 'اعمال کسور'}
+                                    {!canToggleRowFinFlags && <Lock size={9} />}
+                                    <span>{isRecordDedEnabled ? 'حذف کسور' : 'اعمال کسور'}</span>
                                   </button>
                                 </div>
                               </div>
@@ -5587,14 +6535,18 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                                     <div className="flex flex-wrap items-center gap-2">
                                       <button
                                         type="button"
+                                        disabled={!canToggleRowFinFlags}
                                         onClick={() => handleToggleStmtDeductions(row.id)}
-                                        className={`px-3 py-1.5 rounded-xl text-[10px] font-black transition-all flex items-center gap-1.5 border cursor-pointer ${
-                                          isRecordDedEnabled
-                                            ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800'
-                                            : 'bg-amber-50 dark:bg-amber-950/60 text-amber-900 dark:text-amber-300 border-amber-300 dark:border-amber-800'
+                                        className={`px-3 py-1.5 rounded-xl text-[10px] font-black transition-all flex items-center gap-1.5 border ${
+                                          !canToggleRowFinFlags
+                                            ? 'bg-stone-100 dark:bg-slate-800/70 text-stone-400 dark:text-slate-500 border-stone-200 dark:border-slate-700 cursor-not-allowed'
+                                            : isRecordDedEnabled
+                                              ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800 cursor-pointer'
+                                              : 'bg-amber-50 dark:bg-amber-950/60 text-amber-900 dark:text-amber-300 border-amber-300 dark:border-amber-800 cursor-pointer'
                                         }`}
+                                        title={canToggleRowFinFlags ? 'تغییر وضعیت کسورات قانونی' : 'پس از ارسال یا تصویب نهایی قفل است'}
                                       >
-                                        <CheckSquare size={13} />
+                                        {canToggleRowFinFlags ? <CheckSquare size={13} /> : <Lock size={12} />}
                                         <span>
                                           وضعیت کسورات قانونی: {isRecordDedEnabled ? 'فعال (محاسبه می‌شود)' : 'غیرفعال (ناخالص)'}
                                         </span>
@@ -5602,14 +6554,21 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
 
                                       <button
                                         type="button"
+                                        disabled={!canToggleRowFinFlags}
                                         onClick={() => handleToggleStmtVat(row.id)}
-                                        className={`px-3 py-1.5 rounded-xl text-[10px] font-black transition-all border cursor-pointer ${
-                                          row.applyVat !== false
-                                            ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 border-blue-200 dark:border-blue-800'
-                                            : 'bg-stone-100 dark:bg-slate-800 text-stone-500 dark:text-slate-400 border-stone-200 dark:border-slate-700'
+                                        className={`px-3 py-1.5 rounded-xl text-[10px] font-black transition-all border inline-flex items-center gap-1.5 ${
+                                          !canToggleRowFinFlags
+                                            ? 'bg-stone-100 dark:bg-slate-800/70 text-stone-400 dark:text-slate-500 border-stone-200 dark:border-slate-700 cursor-not-allowed'
+                                            : row.applyVat !== false
+                                              ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 border-blue-200 dark:border-blue-800 cursor-pointer'
+                                              : 'bg-stone-100 dark:bg-slate-800 text-stone-500 dark:text-slate-400 border-stone-200 dark:border-slate-700 cursor-pointer'
                                         }`}
+                                        title={canToggleRowFinFlags ? 'تغییر وضعیت مالیات ارزش افزوده' : 'پس از ارسال یا تصویب نهایی قفل است'}
                                       >
-                                        مالیات ارزش افزوده (VAT): {row.applyVat !== false ? `لحاظ شده (${bd.deductions.vatPct}٪+)` : 'لحاظ نشده (۰٪)'}
+                                        {!canToggleRowFinFlags && <Lock size={12} />}
+                                        <span>
+                                          مالیات ارزش افزوده (VAT): {row.applyVat !== false ? `لحاظ شده (${bd.deductions.vatPct}٪+)` : 'لحاظ نشده (۰٪)'}
+                                        </span>
                                       </button>
 
                                       <button
@@ -5845,7 +6804,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                     <div className="flex items-start sm:items-center gap-3">
                       <button
                         type="button"
-                        onClick={() => setActiveTab('history')}
+                        onClick={() => runWithUnsavedGuard(() => setActiveTab('history'))}
                         className="px-3 py-2 rounded-xl bg-stone-100 dark:bg-slate-800 text-stone-700 dark:text-slate-200 hover:bg-stone-200 dark:hover:bg-slate-700 text-xs font-black transition-colors flex items-center gap-1.5 cursor-pointer shrink-0"
                       >
                         <ArrowLeftCircle size={15} />
@@ -5901,16 +6860,51 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                         </div>
                       )}
 
+                      {(activeStatement.selectedMinuteIds?.length || 0) > 0 && (
+                        <span
+                          title="این صورت‌وضعیت به صورت‌جلسات مصوب کارفرما متصل است"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[10px] font-black bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 whitespace-nowrap shrink-0"
+                        >
+                          <FileCheck size={13} />
+                          متصل به {(activeStatement.selectedMinuteIds?.length || 0).toLocaleString('fa-IR')} صورت‌جلسه مصوب
+                        </span>
+                      )}
+
                       {isEditable && (
                         <>
                           <button
                             type="button"
+                            onClick={handleImportFromApprovedCbsMinutes}
+                            disabled={approvedCbsMinutesCount === 0}
+                            title={
+                              approvedCbsMinutesCount > 0
+                                ? `فراخوانی کارکرد تاییدشده از ${approvedCbsMinutesCount} صورت‌جلسه مصوب کارفرما (${unbilledApprovedCbsMinutesCount} مورد جدید در انتظار درج در صورت‌وضعیت)`
+                                : 'هیچ صورت‌جلسه مصوب کارفرما برای این پروژه ثبت نشده است'
+                            }
+                            className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-[11px] font-black transition-all border whitespace-nowrap shrink-0 ${
+                              approvedCbsMinutesCount > 0
+                                ? 'bg-indigo-50 dark:bg-indigo-950/40 text-indigo-800 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 cursor-pointer'
+                                : 'bg-stone-100 dark:bg-slate-800 text-stone-400 dark:text-slate-500 border-stone-200 dark:border-slate-700 cursor-not-allowed opacity-60'
+                            }`}
+                          >
+                            <FileCheck size={13} />
+                            فراخوانی از صورت‌جلسات مصوب
+                            {approvedCbsMinutesCount > 0 && (
+                              <span className={`px-1.5 py-0.5 rounded-md text-white text-[10px] font-mono ${unbilledApprovedCbsMinutesCount > 0 ? 'bg-indigo-600' : 'bg-stone-500'}`}>
+                                {unbilledApprovedCbsMinutesCount > 0
+                                  ? `${unbilledApprovedCbsMinutesCount.toLocaleString('fa-IR')} جدید`
+                                  : approvedCbsMinutesCount.toLocaleString('fa-IR')}
+                              </span>
+                            )}
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => {
                               if (!isCbsRecipient) {
-                                setToast({
-                                  message: 'شما کاربر گیرنده کارکردهای ارسالی از بخش اجرا نیستید یا کارکرد ارسالی در انتظار دریافت وجود ندارد.',
-                                  type: 'error'
-                                });
+                                showToast(
+                                  'شما کاربر گیرنده کارکردهای ارسالی از بخش اجرا نیستید یا کارکرد ارسالی در انتظار دریافت وجود ندارد.',
+                                  'error'
+                                );
                                 return;
                               }
                               setIsImportDailyReportsModalOpen(true);
@@ -5928,10 +6922,14 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                           <button
                             type="button"
                             onClick={() => setIsSaveConfirmModalOpen(true)}
-                            className="flex items-center gap-1.5 bg-amber-500 text-stone-950 px-4 py-2 rounded-xl text-[11px] font-black hover:bg-amber-400 transition-all shadow-xs cursor-pointer whitespace-nowrap shrink-0"
+                            className={`relative flex items-center gap-1.5 px-4 py-2 rounded-xl text-[11px] font-black transition-all shadow-xs cursor-pointer whitespace-nowrap shrink-0 ${
+                              hasUnsavedChanges
+                                ? 'bg-amber-500 text-stone-950 hover:bg-amber-400 ring-2 ring-amber-400/60'
+                                : 'bg-amber-500 text-stone-950 hover:bg-amber-400'
+                            }`}
                           >
                             <Save size={14} />
-                            ذخیره تغییرات
+                            <span>{hasUnsavedChanges ? 'ذخیره تغییرات*' : 'ذخیره تغییرات'}</span>
                           </button>
                         </>
                       )}
@@ -6022,6 +7020,11 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                         {costPlusCeilingMetrics.ceilingBudget > 0 && (
                           <span className={`font-black font-mono ${costPlusCeilingMetrics.isOverCeiling ? 'text-rose-700 dark:text-rose-400' : costPlusCeilingMetrics.isWarning90 ? 'text-amber-700 dark:text-amber-300' : 'text-emerald-700 dark:text-emerald-400'}`}>
                             جذب سقف پیمان: {costPlusCeilingMetrics.consumedPct.toFixed(1)}٪
+                          </span>
+                        )}
+                        {costPlusMissingVoucherCount > 0 && (
+                          <span className="text-rose-700 dark:text-rose-400 font-black">
+                            نقص مستندات: {costPlusMissingVoucherCount.toLocaleString('fa-IR')} ردیف بدون شماره سند مثبته
                           </span>
                         )}
                       </div>
@@ -6459,33 +7462,75 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                             </p>
                           </div>
 
-                          {activeStatementId !== 'TEMP_DRAFT' && (
-                            <div className="flex flex-wrap items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() => handleToggleStmtDeductions(activeStatement.id)}
-                                className={`px-3 py-2 rounded-xl text-[11px] font-black border transition-all cursor-pointer ${
-                                  activeStatement.applyStatutoryDeductions !== false
-                                    ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-                                    : 'bg-stone-100 dark:bg-slate-800 text-stone-600 dark:text-slate-400 border-stone-200 dark:border-slate-700'
-                                }`}
-                              >
-                                کسورات قانونی: {activeStatement.applyStatutoryDeductions !== false ? 'فعال' : 'غیرفعال'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleToggleStmtVat(activeStatement.id)}
-                                className={`px-3 py-2 rounded-xl text-[11px] font-black border transition-all cursor-pointer ${
-                                  activeStatement.applyVat !== false
-                                    ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-800 dark:text-blue-300 border-blue-200 dark:border-blue-800'
-                                    : 'bg-stone-100 dark:bg-slate-800 text-stone-600 dark:text-slate-400 border-stone-200 dark:border-slate-700'
-                                }`}
-                              >
-                                ارزش افزوده (VAT): {activeStatement.applyVat !== false ? `لحاظ (${summaryStats.deductions.vatPct}٪+)` : '۰٪'}
-                              </button>
-                            </div>
-                          )}
+                          {activeStatementId !== 'TEMP_DRAFT' && (() => {
+                            const canToggleActiveFinFlags = canToggleFinancialFlags(activeStatement);
+                            return (
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={!canToggleActiveFinFlags}
+                                  title={
+                                    canToggleActiveFinFlags
+                                      ? 'تغییر وضعیت اعمال کسورات قانونی برای این صورت‌وضعیت'
+                                      : 'قفل مالی: پس از ارسال سند یا تصویب نهایی، تغییر کسورات فقط توسط کارفرما قبل از فریز مجاز است'
+                                  }
+                                  onClick={() => handleToggleStmtDeductions(activeStatement.id)}
+                                  className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-[11px] font-black border transition-all ${
+                                    !canToggleActiveFinFlags
+                                      ? 'opacity-65 cursor-not-allowed bg-stone-100 dark:bg-slate-800 text-stone-500 dark:text-slate-400 border-stone-200 dark:border-slate-700'
+                                      : activeStatement.applyStatutoryDeductions !== false
+                                        ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 cursor-pointer'
+                                        : 'bg-stone-100 dark:bg-slate-800 text-stone-600 dark:text-slate-400 border-stone-200 dark:border-slate-700 cursor-pointer'
+                                  }`}
+                                >
+                                  {!canToggleActiveFinFlags && <Lock size={12} />}
+                                  کسورات قانونی: {activeStatement.applyStatutoryDeductions !== false ? 'فعال' : 'غیرفعال'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={!canToggleActiveFinFlags}
+                                  title={
+                                    canToggleActiveFinFlags
+                                      ? 'تغییر وضعیت لحاظ مالیات بر ارزش افزوده (VAT) برای این صورت‌وضعیت'
+                                      : 'قفل مالی: پس از ارسال سند یا تصویب نهایی، تغییر VAT فقط توسط کارفرما قبل از فریز مجاز است'
+                                  }
+                                  onClick={() => handleToggleStmtVat(activeStatement.id)}
+                                  className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-[11px] font-black border transition-all ${
+                                    !canToggleActiveFinFlags
+                                      ? 'opacity-65 cursor-not-allowed bg-stone-100 dark:bg-slate-800 text-stone-500 dark:text-slate-400 border-stone-200 dark:border-slate-700'
+                                      : activeStatement.applyVat !== false
+                                        ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-800 dark:text-blue-300 border-blue-200 dark:border-blue-800 cursor-pointer'
+                                        : 'bg-stone-100 dark:bg-slate-800 text-stone-600 dark:text-slate-400 border-stone-200 dark:border-slate-700 cursor-pointer'
+                                  }`}
+                                >
+                                  {!canToggleActiveFinFlags && <Lock size={12} />}
+                                  ارزش افزوده (VAT): {activeStatement.applyVat !== false ? `لحاظ (${summaryStats.deductions.vatPct}٪+)` : '۰٪'}
+                                </button>
+                              </div>
+                            );
+                          })()}
                         </div>
+
+                        {activeStatement.isFinalFrozen && (activeStatement as any).financialSnapshot && (
+                          <div className="bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/70 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold text-emerald-900 dark:text-emerald-200">
+                            <div className="flex items-center gap-2">
+                              <Lock size={15} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
+                              <span>
+                                <strong className="font-black">تصویر مالی قطعی (Frozen Snapshot):</strong> ارقام این صورت‌وضعیت در لحظه تصویب نهایی کارفرما تثبیت و غیرقابل تغییر شده‌اند و تغییر نرخ‌های آینده قرارداد اثری روی این سند نخواهد داشت.
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-3 text-[10px] font-mono tabular-nums text-emerald-800 dark:text-emerald-300">
+                              {(activeStatement as any).financialSnapshot?.frozenBy && (
+                                <span>تصویب‌کننده: {(activeStatement as any).financialSnapshot.frozenBy}</span>
+                              )}
+                              {(activeStatement as any).financialSnapshot?.frozenAt && (
+                                <span>
+                                  تاریخ فریز: {new Date((activeStatement as any).financialSnapshot.frozenAt).toLocaleDateString('fa-IR')}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        )}
 
                         {/* Statutory Deductions & Net Settlement Ledger */}
                         <div className="rounded-2xl border border-stone-200/80 dark:border-slate-800 overflow-hidden">
@@ -7208,7 +8253,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                           محاسبه و اعمال کسورات قانونی پیمان (پیشنهادی)
                         </div>
                         <div className="text-[10px] font-bold text-stone-500 mt-1 leading-relaxed">
-                          کسر سپرده بیمه ({currentProject?.insurancePercent ?? 5}٪)، حسن انجام کار ({currentProject?.performanceBondPercent ?? currentProject?.goodPerformanceRetentionPercent ?? 10}٪)، مالیات تکلیفی ({currentProject?.isTaxExempt ? 0 : (currentProject?.taxPercent ?? 3)}٪) و پیش‌پرداخت
+                          کسر سپرده بیمه ({currentProject?.insurancePercent ?? 5}٪)، حسن انجام کار ({currentProject?.goodPerformanceRetentionPercent ?? currentProject?.performanceBondPercent ?? 10}٪)، مالیات تکلیفی ({currentProject?.isTaxExempt ? 0 : (currentProject?.taxPercent ?? 3)}٪) و پیش‌پرداخت
                         </div>
                       </div>
                     </button>
@@ -7569,6 +8614,36 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                   <AlertTriangle size={18} className="text-amber-600 shrink-0 mt-0.5" />
                   <div>
                     <span>هشدار سقف بودجه مدیریت پیمان: جمع هزینه‌های تجمعی و حق‌الزحمه از سقف برآوردی قرارداد فراتر رفته است ({costPlusCeilingMetrics.consumedPct.toFixed(1)}٪).</span>
+                  </div>
+                </div>
+              )}
+              {currentProject?.contractType === 'COST_PLUS' && costPlusMissingVoucherCount > 0 && (
+                <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-amber-900 flex items-start gap-2.5 text-xs font-bold leading-relaxed">
+                  <AlertTriangle size={18} className="text-amber-600 shrink-0 mt-0.5" />
+                  <div>
+                    <span>هشدار اسناد مثبته (Cost-Plus): برای </span>
+                    <span className="font-black font-mono tabular-nums">{costPlusMissingVoucherCount.toLocaleString('fa-IR')}</span>
+                    <span> ردیف دارای کارکرد در این صورت‌وضعیت هنوز شماره فاکتور / سند مثبته (MRS) ثبت نشده است.</span>
+                  </div>
+                </div>
+              )}
+              {(hseArticle21Summary.openSwoCount > 0 || hseArticle21Summary.openPenaltyRial > 0) && (
+                <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-900 flex items-start gap-2.5 text-xs font-bold leading-relaxed">
+                  <AlertTriangle size={18} className="text-rose-600 shrink-0 mt-0.5" />
+                  <div>
+                    <span>هشدار ایمنی و بهداشت ماده ۲۱ (HSE): </span>
+                    {hseArticle21Summary.openSwoCount > 0 && (
+                      <span>
+                        <span className="font-black font-mono tabular-nums">{hseArticle21Summary.openSwoCount.toLocaleString('fa-IR')}</span> دستور توقف کار (SWO) باز
+                      </span>
+                    )}
+                    {hseArticle21Summary.openSwoCount > 0 && hseArticle21Summary.openPenaltyRial > 0 && <span> و </span>}
+                    {hseArticle21Summary.openPenaltyRial > 0 && (
+                      <span>
+                        مبلغ <span className="font-black font-mono tabular-nums">{hseArticle21Summary.openPenaltyRial.toLocaleString('fa-IR')}</span> {activeCurrency} جریمه باز ماده ۲۱
+                      </span>
+                    )}
+                    <span> ثبت شده است. پیش از تایید یا پرداخت، هماهنگی با واحد HSE توصیه می‌شود.</span>
                   </div>
                 </div>
               )}

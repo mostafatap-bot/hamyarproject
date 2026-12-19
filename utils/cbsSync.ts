@@ -1,4 +1,5 @@
 import { Project, CbsMappingItem, CbsRevision } from '../types';
+import { getTodayShamsi, addDaysToShamsiDate } from './dateUtils';
 
 export const normalizeDigits = (val: string): string =>
   String(val || '')
@@ -191,7 +192,7 @@ export const recalcCbsTreeRollups = (
       (s, ch) => s + computeBudget(ch.id, new Set(visited)),
       0
     );
-    const eff = childrenSum > 0 ? childrenSum : Number(node.budget || 0);
+    const eff = childrenSum;
     budgetCache[nodeId] = eff;
     return eff;
   };
@@ -212,10 +213,7 @@ export const recalcCbsTreeRollups = (
       (s, ch) => s + computeWeight(ch.id, new Set(visited)),
       0
     );
-    const eff =
-      childrenSum > 0
-        ? Number(childrenSum.toFixed(2))
-        : Number(node.weightPercent || 0);
+    const eff = Number(childrenSum.toFixed(2));
     weightCache[nodeId] = eff;
     return eff;
   };
@@ -263,9 +261,12 @@ export const syncProjectMappingToCbsNodes = (
   const projectExisting = existingAll.filter((n) => String(n.projectId).trim() === projId);
   const otherNodes = existingAll.filter((n) => String(n.projectId).trim() !== projId);
 
+  const isCbsContract = project.contractType === 'CBS';
   const effectiveMapping: CbsMappingItem[] =
     options?.overrideMapping && options.overrideMapping.length > 0
       ? options.overrideMapping
+      : isCbsContract && project.cbsMapping && project.cbsMapping.length > 0
+      ? project.cbsMapping
       : project.wbsScheduleMapping && project.wbsScheduleMapping.length > 0
       ? project.wbsScheduleMapping
       : project.cbsMapping && project.cbsMapping.length > 0
@@ -412,7 +413,7 @@ export const syncProjectMappingToCbsNodes = (
           user: options?.actorName || 'سیستم',
           action: 'SYNC_FROM_CONTRACT',
           details: 'همگام‌سازی خودکار از مشخصات قرارداد و ساختار شکست',
-          date: new Date().toLocaleDateString('fa-IR'),
+          date: getTodayShamsi(),
         },
       ],
     };
@@ -453,6 +454,7 @@ export const syncCbsNodesToProjectAndPlanning = (
       directiveNumber?: string;
       description: string;
       netAmountDelta: number;
+      durationDifference?: number;
       remove?: boolean;
     };
   }
@@ -480,20 +482,63 @@ export const syncCbsNodesToProjectAndPlanning = (
     const rootNodes = projNodes.filter((n) => !n.parentId);
     const totalContractBudget = rootNodes.reduce((s, n) => s + (Number(n.budget) || 0), 0);
 
-    // Build mapping preserving any existing dates/predecessors on project
+    // Build financial CBS mapping preserving any existing metadata on project
+    const todayShamsi = getTodayShamsi();
     const storedProjs = JSON.parse(localStorage.getItem('hamyar_projects') || '[]');
     let activeProjectObj: Project | undefined;
+    let hasPreservedCustomSchedule = false;
+    const budgetByNormCode = new Map<string, number>();
+    sourceNodes.forEach((n) => {
+      const nc = normalizeCbsCode(n.code);
+      if (nc) budgetByNormCode.set(nc, Number(n.budget || 0));
+    });
+
+    const proRateScheduleItemsByCbs = <T extends { allocatedAmount?: number; durationDays?: number; isSummary?: boolean; isSummaryTask?: boolean; activityType?: string }>(
+      items: T[],
+      getCbsKey: (item: T) => string
+    ): T[] => {
+      const groupedIndices = new Map<string, number[]>();
+      items.forEach((item, idx) => {
+        if (item.isSummary || item.isSummaryTask || item.activityType === 'MILESTONE') return;
+        const k = normalizeCbsCode(getCbsKey(item));
+        if (!k || !budgetByNormCode.has(k)) return;
+        const arr = groupedIndices.get(k) || [];
+        arr.push(idx);
+        groupedIndices.set(k, arr);
+      });
+
+      const next = items.map((item) => ({ ...item }));
+      groupedIndices.forEach((indices, cbsKey) => {
+        const targetBudget = budgetByNormCode.get(cbsKey) || 0;
+        if (indices.length === 1) {
+          next[indices[0]] = { ...next[indices[0]], allocatedAmount: targetBudget };
+          return;
+        }
+        const totalDur = indices.reduce((s, i) => s + Math.max(1, Number(next[i].durationDays || 1)), 0);
+        let allocatedSoFar = 0;
+        indices.forEach((itemIdx, pos) => {
+          const share =
+            pos === indices.length - 1
+              ? Math.max(0, targetBudget - allocatedSoFar)
+              : Math.round((targetBudget * Math.max(1, Number(next[itemIdx].durationDays || 1))) / totalDur);
+          allocatedSoFar += share;
+          next[itemIdx] = { ...next[itemIdx], allocatedAmount: share };
+        });
+      });
+      return next;
+    };
+
     if (Array.isArray(storedProjs)) {
       activeProjectObj = storedProjs.find((p: any) => String(p.id).trim() === projId);
-      const existingWbsMap = new Map<string, CbsMappingItem>();
-      (activeProjectObj?.wbsScheduleMapping || activeProjectObj?.cbsMapping || []).forEach(
+      const existingCbsMap = new Map<string, CbsMappingItem>();
+      (activeProjectObj?.cbsMapping || activeProjectObj?.wbsScheduleMapping || []).forEach(
         (m: CbsMappingItem) => {
-          existingWbsMap.set(normalizeCbsCode(m.cbsCode), m);
+          existingCbsMap.set(normalizeCbsCode(m.cbsCode), m);
         }
       );
 
-      const newWbsMapping: CbsMappingItem[] = sourceNodes.map((n) => {
-        const old = existingWbsMap.get(normalizeCbsCode(n.code));
+      const newCbsMapping: CbsMappingItem[] = sourceNodes.map((n) => {
+        const old = existingCbsMap.get(normalizeCbsCode(n.code));
         return {
           ...(old || {}),
           cbsCode: n.code,
@@ -516,14 +561,45 @@ export const syncCbsNodesToProjectAndPlanning = (
         };
       });
 
-      const buildSyncedRevisions = (existingRevs: any[] = []) => {
+      const existingSchedule = Array.isArray(activeProjectObj?.wbsScheduleMapping)
+        ? activeProjectObj!.wbsScheduleMapping!
+        : [];
+      hasPreservedCustomSchedule =
+        existingSchedule.length > 0 &&
+        (existingSchedule.some(
+          (row) =>
+            row.activityType === 'MILESTONE' ||
+            Boolean(row.isSummary) ||
+            Boolean(row.predecessorCodes && String(row.predecessorCodes).trim()) ||
+            (row.wbsCode && normalizeCbsCode(row.wbsCode) !== normalizeCbsCode(row.cbsCode))
+        ) ||
+          (activeProjectObj?.contractType === 'CBS' && existingSchedule.length !== newCbsMapping.length));
+
+      const nextScheduleMapping: CbsMappingItem[] = hasPreservedCustomSchedule
+        ? proRateScheduleItemsByCbs(existingSchedule, (row) => row.cbsCode || row.linkedContractCode || '').map(
+            (row) => ({
+              ...row,
+              financialWeightPercent:
+                totalContractBudget > 0 && Number(row.allocatedAmount || 0) > 0
+                  ? Number((((Number(row.allocatedAmount) || 0) / totalContractBudget) * 100).toFixed(2))
+                  : row.financialWeightPercent,
+            })
+          )
+        : newCbsMapping;
+
+      const computeVoRevisionSync = (existingRevs: any[] = []) => {
         const voSync = options?.variationOrderSync;
-        if (!voSync) return existingRevs;
+        if (!voSync) return { nextRevisions: existingRevs, daysDelta: 0 };
+        const existingRev = existingRevs.find(
+          (r: any) => r.sourceVariationId === voSync.variationId || r.id === `rev_vo_${voSync.variationId}`
+        );
+        const prevDays = Math.max(-3650, Math.min(3650, Math.round(Number(existingRev?.durationDifference || 0)) || 0));
         const filtered = existingRevs.filter(
           (r: any) => r.sourceVariationId !== voSync.variationId && r.id !== `rev_vo_${voSync.variationId}`
         );
-        if (voSync.remove) return filtered;
+        if (voSync.remove) return { nextRevisions: filtered, daysDelta: -prevDays };
 
+        const nextDays = Math.max(-3650, Math.min(3650, Math.round(Number(voSync.durationDifference || 0)) || 0));
         const mappedType: 'AMENDMENT' | 'SCOPE_CHANGE' =
           voSync.variationType === 'CEILING_AMENDMENT' || voSync.variationType === 'QUANTITY_CHANGE'
             ? 'AMENDMENT'
@@ -533,26 +609,33 @@ export const syncCbsNodesToProjectAndPlanning = (
           id: `rev_vo_${voSync.variationId}`,
           version: `تغییر مقادیر شماره ${voSync.variationNumber || '۱'}`,
           type: mappedType,
-          date: voSync.variationDate || new Date().toLocaleDateString('fa-IR'),
-          approvedDate: new Date().toLocaleDateString('fa-IR'),
+          date: voSync.variationDate || todayShamsi,
+          approvedDate: todayShamsi,
           changesDescription:
             voSync.description || `ابلاغیه تغییر مقادیر پیمان شماره ${voSync.variationNumber || ''}`,
           amountDifference: Math.round(Number(voSync.netAmountDelta || 0)),
-          durationDifference: 0,
+          durationDifference: nextDays,
           status: 'APPROVED' as const,
           orderNumber: voSync.directiveNumber || voSync.variationNumber || '',
-          clauseRef: 'تغییر مقادیر پیمان (ساختار شکست)',
+          clauseRef:
+            activeProjectObj?.contractType === 'CBS'
+              ? 'تغییر محدوده و مقادیر پیمان EPC (ماده ۲۲ نشریه ۵۴۹۰)'
+              : 'تغییر مقادیر پیمان (ساختار شکست)',
           sourceVariationId: voSync.variationId,
           sourceOrigin: 'TECHNICAL_OFFICE_VARIATION' as const,
         };
-        return [...filtered, revEntry];
+        return { nextRevisions: [...filtered, revEntry], daysDelta: nextDays - prevDays };
       };
 
       const updatedProjs = storedProjs.map((p: any) => {
         if (String(p.id).trim() === projId) {
-          const nextRevisions = options?.variationOrderSync
-            ? buildSyncedRevisions(p.revisions || [])
-            : p.revisions;
+          const revResult = options?.variationOrderSync
+            ? computeVoRevisionSync(p.revisions || [])
+            : { nextRevisions: p.revisions, daysDelta: 0 };
+          const nextEndDate =
+            options?.variationOrderSync && revResult.daysDelta !== 0 && p.endDate
+              ? addDaysToShamsiDate(p.endDate, revResult.daysDelta)
+              : undefined;
           // CRITICAL: Never overwrite immutable initialBudget when syncing a Variation Order!
           const shouldUpdateInitialBudget =
             Boolean(options?.updateContractAmount) &&
@@ -560,9 +643,10 @@ export const syncCbsNodesToProjectAndPlanning = (
             totalContractBudget > 0;
           return {
             ...p,
-            wbsScheduleMapping: newWbsMapping,
-            cbsMapping: newWbsMapping,
-            ...(nextRevisions !== undefined ? { revisions: nextRevisions } : {}),
+            wbsScheduleMapping: nextScheduleMapping,
+            cbsMapping: newCbsMapping,
+            ...(revResult.nextRevisions !== undefined ? { revisions: revResult.nextRevisions } : {}),
+            ...(nextEndDate ? { endDate: nextEndDate } : {}),
             ...(shouldUpdateInitialBudget ? { initialBudget: totalContractBudget } : {}),
           };
         }
@@ -570,23 +654,28 @@ export const syncCbsNodesToProjectAndPlanning = (
       });
       localStorage.setItem('hamyar_projects', JSON.stringify(updatedProjs));
 
-      // Update hamyar_cbs_contracts
+      // Update hamyar_cbs_contracts (always keep financial CBS tree)
       try {
         const storedContracts = JSON.parse(localStorage.getItem('hamyar_cbs_contracts') || '[]');
         if (Array.isArray(storedContracts)) {
           const updatedContracts = storedContracts.map((c: any) => {
             if (String(c.projectId).trim() === projId) {
-              const nextRevisions = options?.variationOrderSync
-                ? buildSyncedRevisions(c.revisions || [])
-                : c.revisions;
+              const revResult = options?.variationOrderSync
+                ? computeVoRevisionSync(c.revisions || [])
+                : { nextRevisions: c.revisions, daysDelta: 0 };
+              const nextCurrentEndDate =
+                options?.variationOrderSync && revResult.daysDelta !== 0 && c.currentEndDate
+                  ? addDaysToShamsiDate(c.currentEndDate, revResult.daysDelta)
+                  : undefined;
               const shouldUpdateInitialAmount =
                 Boolean(options?.updateContractAmount) &&
                 !options?.variationOrderSync &&
                 totalContractBudget > 0;
               return {
                 ...c,
-                cbsMapping: newWbsMapping,
-                ...(nextRevisions !== undefined ? { revisions: nextRevisions } : {}),
+                cbsMapping: newCbsMapping,
+                ...(revResult.nextRevisions !== undefined ? { revisions: revResult.nextRevisions } : {}),
+                ...(nextCurrentEndDate ? { currentEndDate: nextCurrentEndDate } : {}),
                 ...(shouldUpdateInitialAmount ? { initialAmount: totalContractBudget } : {}),
               };
             }
@@ -597,50 +686,201 @@ export const syncCbsNodesToProjectAndPlanning = (
       } catch {}
     }
 
-    // Update hamyar_planning_activities (preserving actualProgress & dates, adding new variation leaves)
+    // Update hamyar_planning_activities (NEVER flatten/wipe an existing custom WBS schedule with milestones/predecessors)
     try {
       const storedActs = JSON.parse(localStorage.getItem('hamyar_planning_activities') || '[]');
-      const prevProjActsMap = new Map<string, any>();
-      if (Array.isArray(storedActs)) {
-        storedActs
-          .filter((a: any) => String(a.projectId || '').trim() === projId)
-          .forEach((a: any) => {
-            const k = normalizeCbsCode(a.code || a.cbsNodeId || '');
-            if (k) prevProjActsMap.set(k, a);
-          });
-      }
+      const existingProjActs = Array.isArray(storedActs)
+        ? storedActs.filter((a: any) => String(a.projectId || '').trim() === projId)
+        : [];
       const otherActs = Array.isArray(storedActs)
         ? storedActs.filter((a: any) => String(a.projectId || '').trim() !== projId)
         : [];
-      const syncedActs = sourceNodes.map((n, idx) => {
-        const key = normalizeCbsCode(n.code);
-        const prevAct = prevProjActsMap.get(key);
-        return {
-          ...(prevAct || {}),
-          id: prevAct?.id || `act_${projId}_${key}_${idx}`,
-          projectId: projId,
-          code: n.code,
-          title: n.title,
-          cbsNodeId: n.code,
-          weightPercent: Number(n.weightPercent || 0),
-          financialWeightPercent:
-            totalContractBudget > 0
-              ? Number((((Number(n.budget) || 0) / totalContractBudget) * 100).toFixed(2))
-              : Number(n.weightPercent || 0),
-          baselineStartDate:
-            prevAct?.baselineStartDate || activeProjectObj?.startDate || '1404/01/01',
-          baselineEndDate:
-            prevAct?.baselineEndDate || activeProjectObj?.endDate || '1404/12/29',
-          durationDays: prevAct?.durationDays || 90,
-          plannedProgress: prevAct?.plannedProgress || 0,
-          actualProgress: prevAct?.actualProgress || 0,
-          status: prevAct?.status || 'NOT_STARTED',
-          unit: n.unit || 'پروژه',
-          totalQuantity: Number(n.quantity || 1),
-          unitPrice: Number(n.unitPrice || n.budget || 0),
-          allocatedAmount: Number(n.budget || 0),
+
+      const hasRichExistingPlanning =
+        hasPreservedCustomSchedule ||
+        (existingProjActs.length > 0 &&
+          existingProjActs.some(
+            (a: any) =>
+              a.activityType === 'MILESTONE' ||
+              Boolean(a.isSummaryTask) ||
+              Boolean(a.predecessorCodes && String(a.predecessorCodes).trim()) ||
+              (a.code && a.cbsNodeId && normalizeCbsCode(a.code) !== normalizeCbsCode(a.cbsNodeId))
+          ));
+
+      const rescaleActualProgress = (
+        prevActualPct: number,
+        prevAllocated: number,
+        nextAllocated: number,
+      ): number => {
+        const pct = Number(prevActualPct || 0);
+        if (!Number.isFinite(pct) || pct <= 0) return 0;
+        if (prevAllocated > 0 && nextAllocated > 0 && Math.abs(nextAllocated - prevAllocated) > 1) {
+          const earnedWork = (pct / 100) * prevAllocated;
+          return Math.min(100, Math.max(0, Number(((earnedWork / nextAllocated) * 100).toFixed(2))));
+        }
+        return pct;
+      };
+
+      let syncedActs: any[];
+      if (hasRichExistingPlanning) {
+        const nodeCodeById = new Map<string, string>();
+        sourceNodes.forEach((n: any) => {
+          if (n?.id && n?.code) nodeCodeById.set(String(n.id).trim(), normalizeCbsCode(n.code));
+        });
+        const resolveActCbsCode = (a: any): string => {
+          if (Array.isArray(a.mappedBoqCodes) && a.mappedBoqCodes.length > 0 && a.mappedBoqCodes[0]) {
+            return normalizeCbsCode(a.mappedBoqCodes[0]);
+          }
+          if (a.linkedContractCode) return normalizeCbsCode(a.linkedContractCode);
+          const nid = String(a.cbsNodeId || '').trim();
+          if (nid && nodeCodeById.has(nid)) return nodeCodeById.get(nid)!;
+          return normalizeCbsCode(a.cbsNodeId || a.code || '');
         };
-      });
+
+        const prevAllocByIdx = existingProjActs.map((a: any) => Number(a.allocatedAmount || 0));
+        // Compute previous budget per CBS code directly from existing planning activities (only exact 1-to-1 ratio per node)
+        const prevGroupBudgetByCode = new Map<string, number>();
+        existingProjActs.forEach((a: any, idx: number) => {
+          if (a.isSummary || a.isSummaryTask || a.activityType === 'MILESTONE') return;
+          const ck = resolveActCbsCode(a);
+          if (!ck) return;
+          prevGroupBudgetByCode.set(ck, (prevGroupBudgetByCode.get(ck) || 0) + (prevAllocByIdx[idx] || 0));
+        });
+
+        // Pro-rate each CBS group proportionally by its existing allocatedAmount weights (preserving split ratios like 14%/10%)
+        const nextActs = existingProjActs.map((a: any) => ({ ...a }));
+        const indicesByCode = new Map<string, number[]>();
+        nextActs.forEach((a: any, idx: number) => {
+          if (a.isSummary || a.isSummaryTask || a.activityType === 'MILESTONE') return;
+          const ck = resolveActCbsCode(a);
+          if (!ck || !budgetByNormCode.has(ck)) return;
+          const list = indicesByCode.get(ck) || [];
+          list.push(idx);
+          indicesByCode.set(ck, list);
+        });
+
+        indicesByCode.forEach((indices, ck) => {
+          const targetBudget = budgetByNormCode.get(ck) || 0;
+          const prevGroupSum = prevGroupBudgetByCode.get(ck) || 0;
+          if (indices.length === 1) {
+            nextActs[indices[0]].allocatedAmount = targetBudget;
+            return;
+          }
+          const basisTotal =
+            prevGroupSum > 0
+              ? prevGroupSum
+              : indices.reduce((s, i) => s + Math.max(1, Number(nextActs[i].durationDays || 1)), 0);
+          let allocatedSoFar = 0;
+          indices.forEach((itemIdx, pos) => {
+            const shareWeight =
+              prevGroupSum > 0
+                ? prevAllocByIdx[itemIdx] || 0
+                : Math.max(1, Number(nextActs[itemIdx].durationDays || 1));
+            const share =
+              pos === indices.length - 1
+                ? Math.max(0, targetBudget - allocatedSoFar)
+                : Math.round((targetBudget * shareWeight) / basisTotal);
+            allocatedSoFar += share;
+            nextActs[itemIdx].allocatedAmount = share;
+          });
+        });
+
+        syncedActs = nextActs.map((a: any, i: number) => {
+          const nextAlloc = Number(a.allocatedAmount || 0);
+          const scaledActual = options?.variationOrderSync
+            ? rescaleActualProgress(Number(a.actualProgress || 0), prevAllocByIdx[i] || 0, nextAlloc)
+            : Number(a.actualProgress || 0);
+          const nextWt =
+            totalContractBudget > 0 && nextAlloc > 0
+              ? Number(((nextAlloc / totalContractBudget) * 100).toFixed(2))
+              : Number(a.weightPercent ?? a.financialWeightPercent ?? 0);
+          return {
+            ...a,
+            actualProgress: scaledActual,
+            weightPercent: nextWt,
+            financialWeightPercent: nextWt,
+          };
+        });
+
+        // Append newly added VO leaf CBS work packages missing from the rich schedule
+        if (options?.variationOrderSync && !options.variationOrderSync.remove) {
+          const coveredCodes = new Set<string>(indicesByCode.keys());
+          const leafNodesForPlan = sourceNodes.filter((n: any) => !parentIdSet.has(n.id));
+          leafNodesForPlan.forEach((n: any, idx: number) => {
+            const ck = normalizeCbsCode(n.code);
+            if (!ck || coveredCodes.has(ck)) return;
+            const alloc = Number(n.budget || 0);
+            const wt =
+              totalContractBudget > 0 && alloc > 0
+                ? Number(((alloc / totalContractBudget) * 100).toFixed(2))
+                : Number(n.weightPercent || 0);
+            syncedActs.push({
+              id: `act_${projId}_vo_${ck}_${idx}`,
+              projectId: projId,
+              code: n.code,
+              title: n.title,
+              cbsNodeId: n.id,
+              mappedBoqCodes: [n.code],
+              weightPercent: wt,
+              financialWeightPercent: wt,
+              baselineStartDate: activeProjectObj?.startDate || todayShamsi,
+              baselineEndDate: activeProjectObj?.endDate || todayShamsi,
+              durationDays: 90,
+              plannedProgress: 0,
+              actualProgress: 0,
+              isCriticalPath: false,
+              isSummaryTask: false,
+              level: 2,
+              status: 'NOT_STARTED',
+              unit: n.unit || 'بسته',
+              totalQuantity: Number(n.quantity || 1),
+              unitPrice: Number(n.unitPrice || alloc),
+              allocatedAmount: alloc,
+              sourceVariationId: options.variationOrderSync!.variationId,
+            });
+          });
+        }
+      } else {
+        const prevProjActsMap = new Map<string, any>();
+        existingProjActs.forEach((a: any) => {
+          const k = normalizeCbsCode(a.code || a.cbsNodeId || '');
+          if (k) prevProjActsMap.set(k, a);
+        });
+        syncedActs = sourceNodes.map((n, idx) => {
+          const key = normalizeCbsCode(n.code);
+          const prevAct = prevProjActsMap.get(key);
+          const nextAlloc = Number(n.budget || 0);
+          const prevAlloc = Number(prevAct?.allocatedAmount || 0);
+          const scaledActual = options?.variationOrderSync
+            ? rescaleActualProgress(Number(prevAct?.actualProgress || 0), prevAlloc, nextAlloc)
+            : prevAct?.actualProgress || 0;
+          return {
+            ...(prevAct || {}),
+            id: prevAct?.id || `act_${projId}_${key}_${idx}`,
+            projectId: projId,
+            code: n.code,
+            title: n.title,
+            cbsNodeId: n.code,
+            weightPercent: Number(n.weightPercent || 0),
+            financialWeightPercent:
+              totalContractBudget > 0
+                ? Number(((nextAlloc / totalContractBudget) * 100).toFixed(2))
+                : Number(n.weightPercent || 0),
+            baselineStartDate:
+              prevAct?.baselineStartDate || activeProjectObj?.startDate || '1404/01/01',
+            baselineEndDate:
+              prevAct?.baselineEndDate || activeProjectObj?.endDate || '1404/12/29',
+            durationDays: prevAct?.durationDays || 90,
+            plannedProgress: prevAct?.plannedProgress || 0,
+            actualProgress: scaledActual,
+            status: prevAct?.status || 'NOT_STARTED',
+            unit: n.unit || 'پروژه',
+            totalQuantity: Number(n.quantity || 1),
+            unitPrice: Number(n.unitPrice || n.budget || 0),
+            allocatedAmount: nextAlloc,
+          };
+        });
+      }
       localStorage.setItem(
         'hamyar_planning_activities',
         JSON.stringify([...otherActs, ...syncedActs])
@@ -657,11 +897,14 @@ export const syncCbsNodesToProjectAndPlanning = (
         const projRevsCount = allRevs.filter(
           (r) => String(r.projectId || '').trim() === projId
         ).length;
-        const newRev: CbsRevision & { projectId?: string } = {
+        const newRev: CbsRevision & { projectId?: string; sourceVariationId?: string } = {
           id: `rev_${projId}_${Date.now()}`,
           projectId: projId,
+          ...(options?.variationOrderSync?.variationId
+            ? { sourceVariationId: options.variationOrderSync.variationId }
+            : {}),
           version: options.revisionVersion || `V1.${projRevsCount + 1}`,
-          date: new Date().toLocaleDateString('fa-IR'),
+          date: todayShamsi,
           author: options.revisionAuthor || 'سیستم',
           changes:
             options.revisionChanges ||

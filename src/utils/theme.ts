@@ -248,10 +248,10 @@ export function setSavedThemeColor(color: string) {
 }
 
 export function getSavedThemeModePreference(): ThemeModePreference {
-  if (typeof window === 'undefined') return 'light';
+  if (typeof window === 'undefined') return 'system';
   const saved = localStorage.getItem('theme');
-  if (saved === 'dark' || saved === 'system') return saved;
-  return 'light';
+  if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
+  return 'system';
 }
 
 export function resolveEffectiveThemeMode(pref?: ThemeModePreference): 'dark' | 'light' {
@@ -285,7 +285,7 @@ export function applyThemeMode(modeOrPref: ThemeModePreference) {
 
   const metaThemeColor = document.querySelector('meta[name="theme-color"]');
   if (metaThemeColor) {
-    metaThemeColor.setAttribute('content', isDark ? '#161618' : '#f5f5f7');
+    metaThemeColor.setAttribute('content', isDark ? '#09090b' : '#fafafa');
   }
 
   if (typeof window !== 'undefined') {

@@ -25,7 +25,16 @@ import {
   Zap,
   RefreshCw,
   HardDrive,
+  X,
 } from 'lucide-react';
+import { AnimatePresence, motion } from 'framer-motion';
+import {
+  Button,
+  MODAL_OVERLAY_VARIANTS,
+  MODAL_CONTENT_VARIANTS,
+  TAB_CONTENT_VARIANTS,
+  appToast,
+} from './ui';
 import {
   CURATED_THEMES,
   CuratedTheme,
@@ -154,8 +163,6 @@ export default function SystemSettingsModal({
     };
   }, []);
 
-  if (!isOpen) return null;
-
   const accentContrast = getContrastTextColor(themeColor);
   const contrastRatioWithText = getContrastRatio(themeColor, accentContrast);
 
@@ -193,6 +200,7 @@ export default function SystemSettingsModal({
     setIsRefreshingDb(true);
     try {
       await DatabaseBackupService.checkDatabaseStatus();
+      appToast.info('وضعیت پایگاه داده بروزرسانی شد.');
     } finally {
       setTimeout(() => setIsRefreshingDb(false), 300);
     }
@@ -214,6 +222,7 @@ export default function SystemSettingsModal({
       window.dispatchEvent(new CustomEvent('hamyar_dock_minimized_changed', { detail: false }));
     } catch {}
     setResetSuccessMsg(true);
+    appToast.success('تنظیمات ظاهری و اعلان‌ها به حالت پیش‌فرض بازنشانی شد.');
     setTimeout(() => setResetSuccessMsg(false), 3000);
   };
 
@@ -227,165 +236,186 @@ export default function SystemSettingsModal({
   );
 
   return (
-    <div
-      className="fixed inset-0 z-[350] flex items-center justify-center p-3 sm:p-5 bg-black/55 backdrop-blur-md animate-fadeIn select-none"
-      onClick={onClose}
-      role="dialog"
-      aria-modal="true"
-      data-modal="true"
-      dir="rtl"
-    >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="bg-[#f5f5f7] dark:bg-[#1c1c1e] rounded-[22px] border border-white/75 dark:border-white/15 shadow-[0_32px_90px_rgba(0,0,0,0.55)] w-full max-w-4xl overflow-hidden flex flex-col h-[86vh] max-h-[760px] animate-scaleIn text-right"
-      >
-        {/* macOS System Settings Window Titlebar */}
-        <div className="px-5 py-3.5 border-b border-black/10 dark:border-white/10 flex items-center justify-between bg-white/85 dark:bg-[#2c2c2e]/85 backdrop-blur-2xl shrink-0">
-          <div className="flex items-center gap-3">
-            <div
-              className="w-9 h-9 rounded-[10px] flex items-center justify-center shadow-sm"
-              style={{ backgroundColor: themeColor, color: accentContrast }}
-            >
-              <Settings size={19} />
-            </div>
-            <div>
-              <h2 className="text-sm md:text-base font-bold text-[#1d1d1f] dark:text-white">
-                تنظیمات سامانه و شخصی‌سازی ظاهر
-              </h2>
-              <p className="text-[11px] text-[#6e6e73] dark:text-[#98989d]">
-                مدیریت ظاهر روشن/تیره/خودکار، اندازه قلم، اعلان‌ها، پالت رنگ سفارشی و پایگاه داده
-              </p>
-            </div>
-          </div>
-
-          {/* macOS Window Traffic Lights */}
-          <div className="flex items-center gap-2" dir="ltr">
-            <button
-              onClick={onClose}
-              className="w-3.5 h-3.5 rounded-full bg-[#ff5f57] border border-[#e0443e] flex items-center justify-center text-[#4d0000] hover:opacity-90 cursor-pointer"
-              title="بستن پنجره تنظیمات"
-            >
-              <span className="text-[9px] font-bold leading-none">×</span>
-            </button>
-            <span className="w-3.5 h-3.5 rounded-full bg-[#febc2e] border border-[#dea123]" />
-            <span className="w-3.5 h-3.5 rounded-full bg-[#28c840] border border-[#1aab29]" />
-          </div>
-        </div>
-
-        {/* Split-Pane macOS System Settings Body */}
-        <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden">
-          {/* Right Sidebar (macOS Settings Navigation) */}
-          <div className="w-full md:w-64 bg-[#ebebf0]/85 dark:bg-[#161618]/90 border-b md:border-b-0 md:border-l border-black/10 dark:border-white/10 p-3.5 flex flex-col justify-between shrink-0">
-            <div className="space-y-2">
-              {/* User Profile Mini Card */}
-              <div className="hidden md:flex items-center gap-3 p-2.5 rounded-xl bg-white/75 dark:bg-white/[0.06] border border-black/5 dark:border-white/10 mb-3">
+    <AnimatePresence>
+      {isOpen && (
+        <motion.div
+          variants={MODAL_OVERLAY_VARIANTS}
+          initial="hidden"
+          animate="visible"
+          exit="exit"
+          className="fixed inset-0 z-[350] flex items-center justify-center p-3 sm:p-5 bg-zinc-950/55 backdrop-blur-[3px] select-none"
+          onClick={onClose}
+          role="dialog"
+          aria-modal="true"
+          data-modal="true"
+          dir="rtl"
+        >
+          <motion.div
+            variants={MODAL_CONTENT_VARIANTS}
+            initial="hidden"
+            animate="visible"
+            exit="exit"
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white dark:bg-[#111113] rounded-2xl border border-zinc-200 dark:border-zinc-800 shadow-shadcn-lg w-full max-w-4xl overflow-hidden flex flex-col h-[88vh] max-h-[760px] text-right"
+          >
+            {/* Header */}
+            <div className="px-5 py-3.5 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between bg-white dark:bg-[#111113] shrink-0">
+              <div className="flex items-center gap-3 min-w-0">
                 <div
-                  className="w-10 h-10 rounded-full flex items-center justify-center font-bold text-sm shrink-0 shadow-xs"
+                  className="w-9 h-9 rounded-lg flex items-center justify-center shadow-shadcn shrink-0"
                   style={{ backgroundColor: themeColor, color: accentContrast }}
                 >
-                  {(currentUser?.fullName || currentUser?.username || 'ک').charAt(0)}
+                  <Settings size={18} />
                 </div>
-                <div className="min-w-0 flex-1">
-                  <div className="text-xs font-bold text-[#1d1d1f] dark:text-white truncate">
-                    {currentUser?.fullName || currentUser?.username || 'کاربر سیستم'}
-                  </div>
-                  <div className="text-[10px] text-[#6e6e73] dark:text-[#98989d] truncate">
-                    پروژه: {activeProjectTitle}
-                  </div>
+                <div className="min-w-0">
+                  <h2 className="text-sm md:text-base font-bold text-zinc-900 dark:text-zinc-50 truncate">
+                    تنظیمات سامانه و شخصی‌سازی ظاهر
+                  </h2>
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                    مدیریت ظاهر روشن/تیره/خودکار، اندازه قلم، اعلان‌ها، پالت رنگ سفارشی و پایگاه داده
+                  </p>
                 </div>
               </div>
 
-              {/* Navigation Tabs */}
-              <div className="flex md:flex-col gap-1 overflow-x-auto no-scrollbar">
-                <button
-                  onClick={() => setActiveSection('appearance')}
-                  className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
-                    activeSection === 'appearance'
-                      ? 'shadow-xs'
-                      : 'text-[#1d1d1f] dark:text-[#e5e5ea] hover:bg-black/5 dark:hover:bg-white/5'
-                  }`}
-                  style={
-                    activeSection === 'appearance'
-                      ? { backgroundColor: themeColor, color: accentContrast }
-                      : undefined
-                  }
-                >
-                  <Sparkles size={16} />
-                  <span>ظاهر، قلم و شفافیت</span>
-                </button>
-
-                <button
-                  onClick={() => setActiveSection('desktop_compact')}
-                  className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
-                    activeSection === 'desktop_compact'
-                      ? 'shadow-xs'
-                      : 'text-[#1d1d1f] dark:text-[#e5e5ea] hover:bg-black/5 dark:hover:bg-white/5'
-                  }`}
-                  style={
-                    activeSection === 'desktop_compact'
-                      ? { backgroundColor: themeColor, color: accentContrast }
-                      : undefined
-                  }
-                >
-                  <Minimize2 size={16} />
-                  <span>میز کار، تراکم و اعلان‌ها</span>
-                </button>
-
-                <button
-                  onClick={() => setActiveSection('colors')}
-                  className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
-                    activeSection === 'colors'
-                      ? 'shadow-xs'
-                      : 'text-[#1d1d1f] dark:text-[#e5e5ea] hover:bg-black/5 dark:hover:bg-white/5'
-                  }`}
-                  style={
-                    activeSection === 'colors'
-                      ? { backgroundColor: themeColor, color: accentContrast }
-                      : undefined
-                  }
-                >
-                  <Palette size={16} />
-                  <span>پالت رنگ و پیش‌نمایش زنده</span>
-                </button>
-
-                {isSystemAdmin && (
-                  <button
-                    onClick={() => setActiveSection('database')}
-                    className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
-                      activeSection === 'database'
-                        ? 'shadow-xs'
-                        : 'text-[#1d1d1f] dark:text-[#e5e5ea] hover:bg-black/5 dark:hover:bg-white/5'
-                    }`}
-                    style={
-                      activeSection === 'database'
-                        ? { backgroundColor: themeColor, color: accentContrast }
-                        : undefined
-                    }
-                  >
-                    <Database size={16} />
-                    <span>دیتابیس و پشتیبان‌گیری</span>
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* Reset to macOS Defaults Button */}
-            <div className="hidden md:block pt-3 border-t border-black/10 dark:border-white/10">
-              <button
-                onClick={handleResetDefaults}
-                className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-white/80 dark:bg-white/10 hover:bg-white dark:hover:bg-white/15 text-[#1d1d1f] dark:text-white border border-black/10 dark:border-white/10 text-[11px] font-semibold transition-all cursor-pointer"
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                onClick={onClose}
+                className="h-8 w-8 shrink-0"
+                title="بستن پنجره تنظیمات"
               >
-                <RotateCw size={13} />
-                <span>بازنشانی به تنظیمات پیش‌فرض</span>
-              </button>
+                <X size={17} />
+              </Button>
             </div>
-          </div>
 
-          {/* Left Content Pane */}
-          <div className="flex-1 p-5 md:p-6 overflow-y-auto space-y-5 custom-scrollbar">
-            {/* SECTION 1: APPEARANCE, FONT SCALE & TRANSLUCENT BACKGROUNDS */}
-            {activeSection === 'appearance' && (
-              <div className="space-y-4 animate-fadeIn">
+            {/* Split-Pane Settings Body */}
+            <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden">
+              {/* Right Sidebar Navigation */}
+              <div className="w-full md:w-64 bg-zinc-50 dark:bg-[#09090b] border-b md:border-b-0 md:border-l border-zinc-200 dark:border-zinc-800 p-3 flex flex-col justify-between shrink-0">
+                <div className="space-y-2">
+                  {/* User Profile Mini Card */}
+                  <div className="hidden md:flex items-center gap-3 p-2.5 rounded-xl bg-white dark:bg-[#111113] border border-zinc-200 dark:border-zinc-800 mb-2">
+                    <div
+                      className="w-9 h-9 rounded-lg flex items-center justify-center font-bold text-sm shrink-0"
+                      style={{ backgroundColor: themeColor, color: accentContrast }}
+                    >
+                      {(currentUser?.fullName || currentUser?.username || 'ک').charAt(0)}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-50 truncate">
+                        {currentUser?.fullName || currentUser?.username || 'کاربر سیستم'}
+                      </div>
+                      <div className="text-[10.5px] text-zinc-500 dark:text-zinc-400 truncate">
+                        پروژه: {activeProjectTitle}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Navigation Tabs */}
+                  <div className="flex md:flex-col gap-1 overflow-x-auto no-scrollbar">
+                    <button
+                      type="button"
+                      onClick={() => setActiveSection('appearance')}
+                      className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                        activeSection === 'appearance'
+                          ? 'shadow-shadcn'
+                          : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70'
+                      }`}
+                      style={
+                        activeSection === 'appearance'
+                          ? { backgroundColor: themeColor, color: accentContrast }
+                          : undefined
+                      }
+                    >
+                      <Sparkles size={15} />
+                      <span>ظاهر، قلم و شفافیت</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setActiveSection('desktop_compact')}
+                      className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                        activeSection === 'desktop_compact'
+                          ? 'shadow-shadcn'
+                          : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70'
+                      }`}
+                      style={
+                        activeSection === 'desktop_compact'
+                          ? { backgroundColor: themeColor, color: accentContrast }
+                          : undefined
+                      }
+                    >
+                      <Minimize2 size={15} />
+                      <span>میز کار، تراکم و اعلان‌ها</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setActiveSection('colors')}
+                      className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                        activeSection === 'colors'
+                          ? 'shadow-shadcn'
+                          : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70'
+                      }`}
+                      style={
+                        activeSection === 'colors'
+                          ? { backgroundColor: themeColor, color: accentContrast }
+                          : undefined
+                      }
+                    >
+                      <Palette size={15} />
+                      <span>پالت رنگ و پیش‌نمایش زنده</span>
+                    </button>
+
+                    {isSystemAdmin && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveSection('database')}
+                        className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                          activeSection === 'database'
+                            ? 'shadow-shadcn'
+                            : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70'
+                        }`}
+                        style={
+                          activeSection === 'database'
+                            ? { backgroundColor: themeColor, color: accentContrast }
+                            : undefined
+                        }
+                      >
+                        <Database size={15} />
+                        <span>دیتابیس و پشتیبان‌گیری</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Reset Defaults Button */}
+                <div className="hidden md:block pt-3 border-t border-zinc-200 dark:border-zinc-800">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    fullWidth
+                    onClick={handleResetDefaults}
+                    leftIcon={<RotateCw size={13} />}
+                  >
+                    بازنشانی به تنظیمات پیش‌فرض
+                  </Button>
+                </div>
+              </div>
+
+              {/* Left Content Pane */}
+              <div className="flex-1 p-5 md:p-6 overflow-y-auto space-y-5 custom-scrollbar bg-zinc-50/40 dark:bg-[#111113]">
+                <motion.div
+                  key={activeSection}
+                  variants={TAB_CONTENT_VARIANTS}
+                  initial="hidden"
+                  animate="visible"
+                >
+                {/* SECTION 1: APPEARANCE, FONT SCALE & TRANSLUCENT BACKGROUNDS */}
+                {activeSection === 'appearance' && (
+                  <div className="space-y-4">
                 <div>
                   <h3 className="text-base font-bold text-[#1d1d1f] dark:text-white">
                     ظاهر سامانه، مقیاس قلم و شفافیت پنجره‌ها
@@ -836,13 +866,17 @@ export default function SystemSettingsModal({
                     </div>
 
                     <div className="flex items-center gap-2.5">
-                      <button
+                      <Button
                         type="button"
-                        onClick={() => NotificationService.playChimeSound(true)}
-                        className="px-2.5 py-1.5 rounded-xl bg-[#f5f5f7] hover:bg-[#e5e5ea] dark:bg-white/10 dark:hover:bg-white/15 text-[#1d1d1f] dark:text-white text-[11px] font-bold transition-colors cursor-pointer"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => {
+                          NotificationService.playChimeSound(true);
+                          appToast.info('صدای اعلان تست شد.');
+                        }}
                       >
                         تست صدا
-                      </button>
+                      </Button>
                       <button
                         type="button"
                         role="switch"
@@ -1145,14 +1179,17 @@ export default function SystemSettingsModal({
                     </div>
                   </div>
 
-                  <button
+                  <Button
                     type="button"
+                    variant="outline"
+                    size="sm"
                     onClick={handleRefreshDbStatus}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#f5f5f7] hover:bg-[#e5e5ea] dark:bg-white/10 dark:hover:bg-white/15 text-[#1d1d1f] dark:text-white text-xs font-semibold transition-all cursor-pointer"
+                    isLoading={isRefreshingDb}
+                    loadingText="در حال بررسی..."
+                    leftIcon={<RefreshCw size={13} />}
                   >
-                    <RefreshCw size={13} className={isRefreshingDb ? 'animate-spin' : ''} />
-                    <span>بروزرسانی وضعیت</span>
-                  </button>
+                    بروزرسانی وضعیت
+                  </Button>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1250,48 +1287,54 @@ export default function SystemSettingsModal({
                 </div>
               </div>
             )}
-          </div>
-        </div>
+                </motion.div>
+              </div>
+            </div>
 
-        {/* Footer */}
-        <div className="px-4 sm:px-6 py-3.5 border-t border-black/10 dark:border-white/10 flex flex-wrap items-center justify-between gap-2 bg-white/85 dark:bg-[#2c2c2e]/85 shrink-0">
-          <div className="flex items-center gap-2.5 text-[11px] text-[#6e6e73] dark:text-[#98989d]">
-            {resetSuccessMsg ? (
-              <span className="inline-flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-bold animate-fadeIn">
-                <Check size={13} strokeWidth={3} />
-                <span>تنظیمات ظاهری و اعلان‌ها به حالت پیش‌فرض بازنشانی شد.</span>
-              </span>
-            ) : (
-              <>
-                <span
-                  className="w-2.5 h-2.5 rounded-full"
-                  style={{ backgroundColor: themeColor }}
-                />
-                <span>تغییرات ظاهری به‌صورت آنی و اختصاصی برای دستگاه شما ذخیره می‌شوند.</span>
-              </>
-            )}
-          </div>
+            {/* Footer */}
+            <div className="px-4 sm:px-6 py-3.5 border-t border-zinc-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 bg-white dark:bg-[#111113] shrink-0">
+              <div className="flex items-center gap-2.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                {resetSuccessMsg ? (
+                  <span className="inline-flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-semibold">
+                    <Check size={13} strokeWidth={2.5} />
+                    <span>تنظیمات ظاهری و اعلان‌ها به حالت پیش‌فرض بازنشانی شد.</span>
+                  </span>
+                ) : (
+                  <>
+                    <span
+                      className="w-2.5 h-2.5 rounded-full"
+                      style={{ backgroundColor: themeColor }}
+                    />
+                    <span>تغییرات ظاهری به‌صورت آنی و اختصاصی برای دستگاه شما ذخیره می‌شوند.</span>
+                  </>
+                )}
+              </div>
 
-          <div className="flex items-center gap-2 mr-auto">
-            <button
-              type="button"
-              onClick={handleResetDefaults}
-              className="md:hidden flex items-center gap-1 px-3 py-1.5 rounded-xl bg-black/5 dark:bg-white/10 text-[#1d1d1f] dark:text-white text-xs font-semibold cursor-pointer"
-            >
-              <RotateCw size={12} />
-              <span>پیش‌فرض</span>
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              className="px-5 py-1.5 rounded-xl text-xs font-bold shadow-xs transition-all cursor-pointer active:scale-95"
-              style={{ backgroundColor: themeColor, color: accentContrast }}
-            >
-              تایید و بستن
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
+              <div className="flex items-center gap-2 mr-auto">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={handleResetDefaults}
+                  leftIcon={<RotateCw size={12} />}
+                  className="md:hidden"
+                >
+                  پیش‌فرض
+                </Button>
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  onClick={onClose}
+                  style={{ backgroundColor: themeColor, color: accentContrast, borderColor: themeColor }}
+                >
+                  تایید و بستن
+                </Button>
+              </div>
+            </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 }

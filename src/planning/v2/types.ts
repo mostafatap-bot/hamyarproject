@@ -190,6 +190,9 @@ export interface EvmSnapshotMetricsV2 {
   ev: number;
   ac: number;
   baseAC: number;
+  statementsAC?: number;
+  unbilledMaterialsAC?: number;
+  materialsInventoryValue?: number;
   adjustmentAmount: number;
   sv: number;
   cv: number;

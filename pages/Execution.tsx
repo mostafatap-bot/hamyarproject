@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback } from "react";
+import { appToast } from "../components/ui";
 import {
   HardHat,
   CloudSun,
@@ -82,7 +83,19 @@ import { DatabaseBackupService } from "../services/databaseBackupService";
 import { DocumentCascadeService } from "../services/documentCascadeService";
 import { WorkflowService } from "../services/workflowService";
 import { HRService } from "../services/hrService";
+import {
+  buildBreakdownWorkPackages,
+  findMatchingBreakdownPackage,
+  isBreakdownProjectType,
+} from "../services/minutesMetreService";
 import { getTodayShamsi } from "../utils/dateUtils";
+import {
+  computeExecutionMaterialQuotas,
+  makeMaterialSkuKey,
+  normalizeMaterialName,
+  normalizeMaterialText,
+  validateDailyReportMaterialsBeforeSave,
+} from "../services/materialsInventoryEngine";
 import { formatUserDisplayFormal, resolveFullUserIdentity } from "../src/utils/userFormatter";
 import { WorkflowHistoryParticipants, SignaturePreviewCard } from "../src/components/common/WorkflowIdentityBadges";
 import { ModuleId, OrganizationType, SystemUser } from "../systemAdminTypes";
@@ -95,6 +108,32 @@ import {
   ExecutionReportKind,
   ExecutionWorkspaceInput,
 } from "../services/executionReportTemplate";
+import { computeEffectivePermitValidity } from "./WorkPermitsTab";
+
+const getPermitExecutionStatus = (p: WorkPermit) => {
+  const st = String((p as any).workflowStatus || p.status || "").trim().toUpperCase();
+  const isIssued =
+    Boolean(p.isFinalFrozen) ||
+    st === "APPROVED_BY_CONSULTANT" ||
+    st === "APPROVED_FINAL" ||
+    st === "APPROVED_BY_EMPLOYER" ||
+    st === "APPROVED" ||
+    String(p.disciplineRoutingStage || "").trim().toUpperCase() === "ISSUED";
+  const validity = computeEffectivePermitValidity(p);
+  const isSwo = validity === "SUSPENDED";
+  const tag = !isIssued
+    ? " [صادر نشده]"
+    : isSwo
+      ? " [توقف SWO]"
+      : validity === "CLOSED"
+        ? " [بسته شده]"
+        : validity === "EXPIRED"
+          ? " [منقضی]"
+          : validity === "NOT_STARTED"
+            ? " [در انتظار شروع]"
+            : " [معتبر ✓]";
+  return { isIssued, validity, isSwo, tag };
+};
 import {
   WorkflowCustodyBadge,
   WorkflowActionToolbar,
@@ -217,10 +256,11 @@ export default function Execution() {
   const [syncTick, setSyncTick] = useState<number>(0);
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" | "warning" | "info" } | null>(null);
   const showToast = useCallback((message: string, type: "success" | "error" | "warning" | "info" = "info") => {
-    setToast({ message, type });
-    window.setTimeout(() => {
-      setToast((prev) => (prev?.message === message ? null : prev));
-    }, 4500);
+    if (type === "success") appToast.success(message);
+    else if (type === "error") appToast.error(message);
+    else if (type === "warning") appToast.warning(message);
+    else appToast.info(message);
+    setToast(null);
   }, []);
 
   const accessibleProjects = useMemo(() => {
@@ -598,124 +638,58 @@ export default function Execution() {
   }, []);
 
 
-  // Extract unique approved materials from MIV (including Employer & Final approvals) for the current active project
-  const approvedMivMaterials = useMemo(() => {
-    const approvedMivs = mivList.filter(
-      (m) =>
-        String(m.projectId) === String(selectedProjectId) &&
-        APPROVED_MATERIAL_STATUSES.has(String(m.status || ""))
-    );
-    
-    // Group unique items by materialName + unit
-    const materialsMap: { [name: string]: { materialName: string; unit: string; approvedQty: number } } = {};
-    
-    approvedMivs.forEach(m => {
-      (m.items || []).forEach(it => {
-        if (!it.materialName) return;
-        const key = `${it.materialName.trim()}_${(it.unit || "").trim()}`;
-        if (!materialsMap[key]) {
-          materialsMap[key] = {
-            materialName: it.materialName.trim(),
-            unit: (it.unit || "").trim(),
-            approvedQty: 0
-          };
-        }
-        materialsMap[key].approvedQty += Number(it.quantity || 0);
-      });
-    });
-    
-    return Object.values(materialsMap);
-  }, [mivList, selectedProjectId]);
+  // Unified normalized composite-SKU quotas (MIV - MRV - prior Daily Reports)
+  const executionMaterialQuotas = useMemo(
+    () =>
+      computeExecutionMaterialQuotas({
+        projectId: selectedProjectId,
+        mrsList,
+        mivList,
+        mrvList,
+        reports,
+      }),
+    [selectedProjectId, mrsList, mivList, mrvList, reports],
+  );
 
-  // Extract approved Material Return Vouchers (MRV - برگشت مصالح به انبار) to offset MIV issued quotas
-  const approvedMrvReturnsMap = useMemo(() => {
-    const returnsMap: Record<string, number> = {};
-    mrvList
-      .filter(
-        (m) =>
-          String(m.projectId) === String(selectedProjectId) &&
-          APPROVED_MATERIAL_STATUSES.has(String(m.status || ""))
-      )
-      .forEach((m) => {
-        (m.items || []).forEach((it) => {
-          if (!it.materialName) return;
-          const key = it.materialName.trim();
-          returnsMap[key] = (returnsMap[key] || 0) + Number(it.quantity || 0);
-        });
-      });
-    return returnsMap;
-  }, [mrvList, selectedProjectId]);
-
-  // Calculate total consumed quantity (excluding REJECTED reports) and net remaining MIV quota (accounting for MRV returns)
-  const mivConsumptionSummary = useMemo(() => {
-    const consumptionMap: { [name: string]: number } = {};
-    
-    reports
-      .filter((r) => String(r.projectId) === String(selectedProjectId) && r.status !== WorkflowStatus.REJECTED)
-      .forEach((r) => {
-        (r.materials || []).forEach((m) => {
-          if (!m.materialName) return;
-          const key = m.materialName.trim();
-          consumptionMap[key] = (consumptionMap[key] || 0) + Number(m.consumedQty || 0);
-        });
-      });
-
-    return approvedMivMaterials.map((m) => {
-      const nameKey = m.materialName.trim();
-      const returnedQty = approvedMrvReturnsMap[nameKey] || 0;
-      const netIssuedQuota = Math.max(0, m.approvedQty - returnedQty);
-      const consumed = consumptionMap[nameKey] || 0;
-      const remaining = Math.max(0, netIssuedQuota - consumed);
-      return {
-        ...m,
-        returnedQty,
-        netIssuedQuota,
-        consumedQty: consumed,
-        remainingQty: remaining,
-      };
-    });
-  }, [approvedMivMaterials, approvedMrvReturnsMap, reports, selectedProjectId]);
+  const mivConsumptionSummary = executionMaterialQuotas.mivQuotas;
+  const approvedMrsMaterials = executionMaterialQuotas.mrsMaterials;
 
   // Exclude editingReport's own previously saved consumption when validating remaining MIV balance inside the form modal
-  const getMivValidationSummary = useCallback((materialName: string) => {
-    const base = mivConsumptionSummary.find((s) => s.materialName === materialName);
-    if (!base) return null;
-    if (!editingReport) return base;
-    const prevSavedInThisReport = (editingReport.materials || [])
-      .filter((m) => (m.materialName || "").trim() === materialName.trim())
-      .reduce((sum, m) => sum + Number(m.consumedQty || 0), 0);
-    const otherReportsConsumed = Math.max(0, base.consumedQty - prevSavedInThisReport);
-    const availableForThisReport = Math.max(0, base.netIssuedQuota - otherReportsConsumed);
-    return {
-      ...base,
-      consumedQty: otherReportsConsumed,
-      remainingQty: availableForThisReport,
-    };
-  }, [mivConsumptionSummary, editingReport]);
-
-  // Extract inbound materials from APPROVED MRS vouchers (excluding QC-REJECTED items)
-  const approvedMrsMaterials = useMemo(() => {
-    const projectMrs = mrsList.filter(
-      (m) =>
-        String(m.projectId) === String(selectedProjectId) &&
-        APPROVED_MATERIAL_STATUSES.has(String(m.status || ""))
-    );
-    const map: { [name: string]: { materialName: string; unit: string; inboundQty: number; serials: string[] } } = {};
-    projectMrs.forEach((m) => {
-      (m.items || []).forEach((it) => {
-        if (!it.materialName || it.qcStatus === "REJECTED") return;
-        const key = it.materialName.trim();
-        if (!map[key]) {
-          map[key] = { materialName: key, unit: (it.unit || "واحد").trim(), inboundQty: 0, serials: [] };
-        }
-        map[key].inboundQty += Number(it.quantity || 0);
-        if (m.serialNumber && !map[key].serials.includes(m.serialNumber)) {
-          map[key].serials.push(m.serialNumber);
-        }
-      });
-    });
-    return Object.values(map);
-  }, [mrsList, selectedProjectId]);
+  const getMivValidationSummary = useCallback(
+    (materialName: string, unit?: string) => {
+      const cleanName = normalizeMaterialText(materialName);
+      if (!cleanName) return null;
+      const cleanUnit = normalizeMaterialText(unit);
+      const exactKey = cleanUnit ? makeMaterialSkuKey(cleanName, cleanUnit) : '';
+      let base = exactKey ? executionMaterialQuotas.quotaBySku.get(exactKey) : undefined;
+      if (!base) {
+        const sameName = mivConsumptionSummary.filter(
+          (s) => normalizeMaterialName(s.materialName) === normalizeMaterialName(cleanName),
+        );
+        if (!cleanUnit && sameName.length === 1) base = sameName[0];
+        else if (!cleanUnit && sameName.length > 0) base = sameName[0];
+      }
+      if (!base) return null;
+      if (!editingReport) return base;
+      const prevSavedInThisReport = (editingReport.materials || [])
+        .filter((m) => {
+          if (normalizeMaterialName(m.materialName) !== normalizeMaterialName(base!.materialName)) {
+            return false;
+          }
+          const mUnit = normalizeMaterialText(m.unit);
+          return !mUnit || mUnit === normalizeMaterialText(base!.unit);
+        })
+        .reduce((sum, m) => sum + Number(m.consumedQty || 0), 0);
+      const otherReportsConsumed = Math.max(0, base.consumedQty - prevSavedInThisReport);
+      const availableForThisReport = Math.max(0, base.netIssuedQuota - otherReportsConsumed);
+      return {
+        ...base,
+        consumedQty: otherReportsConsumed,
+        remainingQty: availableForThisReport,
+      };
+    },
+    [executionMaterialQuotas, mivConsumptionSummary, editingReport],
+  );
 
   // Active/Approved Work Permits for the project
   const projectPermits = useMemo(() => {
@@ -1796,6 +1770,51 @@ export default function Execution() {
       return;
     }
 
+    // Hard-stop validation against live approved MIV - MRV warehouse quotas
+    const liveMrs = loadData("hamyar_mrs", mrsList) as MrsRecord[];
+    const liveMivs = loadData("hamyar_mivs", mivList) as MivRecord[];
+    const liveMrvs = loadData("hamyar_mrvs", mrvList) as MrvRecord[];
+    const matHardStop = validateDailyReportMaterialsBeforeSave({
+      formMaterials,
+      projectId: selectedProjectId,
+      mrsList: liveMrs,
+      mivList: liveMivs,
+      mrvList: liveMrvs,
+      reports,
+      editingReportId: editingReport?.id,
+      contractType: resolvedContractType,
+    });
+    if (!matHardStop.ok) {
+      showToast(matHardStop.error || "خطا در کنترل سهمیه حواله خروج مصالح (MIV).", "error");
+      return;
+    }
+
+    // Hard-stop governance check: block daily execution against Unissued or Suspended (SWO) Work Permits
+    const livePermits = loadData("hamyar_permits", permitsList) as WorkPermit[];
+    for (const wi of formWorkItems) {
+      const pNum = String(wi.permitNumber || "").trim();
+      if (!pNum) continue;
+      const matchedP = livePermits.find(
+        (p) => String(p.projectId) === String(selectedProjectId) && String(p.number).trim() === pNum
+      );
+      if (!matchedP) continue;
+      const pStat = getPermitExecutionStatus(matchedP);
+      if (!pStat.isIssued) {
+        showToast(
+          `خطای حاکمیتی مجوز کار (${matchedP.number}): این مجوز هنوز توسط مهندس مشاور تایید نهایی و صادر نشده است. ثبت کارکرد روزانه با مجوز صادرنشده مجاز نیست.`,
+          "error"
+        );
+        return;
+      }
+      if (pStat.isSwo) {
+        showToast(
+          `خطای حاکمیتی مجوز کار (${matchedP.number}): این مجوز در وضعیت توقف (SWO/Hold) قرار دارد${matchedP.suspensionReason ? ` — علت: ${matchedP.suspensionReason}` : ""}. تا رفع توقف، ثبت کارکرد روزانه مجاز نیست.`,
+          "error"
+        );
+        return;
+      }
+    }
+
     const joinedDesc = formDescriptionRows.map(r => r.text).filter(t => t.trim() !== "").join("\n");
 
     const normalizedWorkItems: DailyReportWorkItem[] = formWorkItems.map((wi) => {
@@ -2458,7 +2477,174 @@ export default function Execution() {
       const firstPermitNumber = chosenItems.find(i => i.permitNumber)?.permitNumber;
       const linkedPermitObj = firstPermitNumber ? projectPermits.find(p => p.number === firstPermitNumber) : undefined;
 
+      const existingMinutes = loadData("hamyar_minutes", []);
+      const normMinNo = (v: unknown) =>
+        String(v ?? "")
+          .trim()
+          .replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d)))
+          .replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)));
+      const targetNumNorm = normMinNo(minuteNumber);
+      if (!targetNumNorm) {
+        showToast("شماره صورت‌جلسه نمی‌تواند خالی باشد.", "error");
+        return;
+      }
+      const hasDupMin = existingMinutes.some(
+        (m: any) =>
+          String(m?.projectId) === String(selectedProjectId) &&
+          !m?.isArchived &&
+          normMinNo(m?.number) === targetNumNorm,
+      );
+      if (hasDupMin) {
+        showToast(`صورت‌جلسه شماره «${minuteNumber.trim()}» قبلاً در این پروژه ثبت شده است. لطفاً شماره یکتا وارد نمایید.`, "error");
+        return;
+      }
+
+      const isBreakdown =
+        isBreakdownProjectType(currentProject) ||
+        ["CBS", "LUMP_SUM", "COST_PLUS"].includes(resolvedContractType);
+      const breakdownPackages = isBreakdown
+        ? buildBreakdownWorkPackages({
+            project: currentProject,
+            projectId: selectedProjectId,
+            cbsNodes,
+            estimates,
+          })
+        : [];
+
       const newMinuteId = "min-gen-" + Date.now();
+      const existingMetres = loadData("hamyar_metres", []);
+      let pctRowCount = 0;
+      let qtyRowCount = 0;
+
+      const newMetres: MetreRow[] = chosenItems.map((wi, idx) => {
+        if (isBreakdown) {
+          const matchedPkg = findMatchingBreakdownPackage(
+            breakdownPackages,
+            wi.itemCode,
+            wi.cbsNodeId,
+          );
+          const wiUnit = String(wi.unit || "").trim();
+          const isWiPctUnit =
+            wiUnit === "درصد" ||
+            wiUnit === "%" ||
+            wiUnit === "٪" ||
+            wiUnit === "درصد پیشرفت";
+          const rawQty = Number(wi.quantity) || 0;
+          const nodePct = Number(wi.nodeProgressPercent) || 0;
+          const actualCost = Number(wi.actualCost) || 0;
+
+          let rowBasis: "PERCENT" | "QUANTITY" = "QUANTITY";
+          let val = rawQty;
+
+          if (rawQty > 0 && !isWiPctUnit && !(matchedPkg?.isPercentBased && nodePct > 0)) {
+            rowBasis = "QUANTITY";
+            val = rawQty;
+          } else if (nodePct > 0) {
+            rowBasis = "PERCENT";
+            val = nodePct;
+          } else if (resolvedContractType === "COST_PLUS" && actualCost > 0) {
+            if (matchedPkg?.isPercentBased && matchedPkg.budget > 0) {
+              rowBasis = "PERCENT";
+              val = Number(((actualCost / matchedPkg.budget) * 100).toFixed(4));
+            } else if (matchedPkg && matchedPkg.qtyUnitPrice > 0) {
+              rowBasis = "QUANTITY";
+              val = Number((actualCost / matchedPkg.qtyUnitPrice).toFixed(4));
+            } else {
+              rowBasis = "QUANTITY";
+              val = actualCost;
+            }
+          } else {
+            rowBasis = isWiPctUnit || matchedPkg?.isPercentBased ? "PERCENT" : "QUANTITY";
+            val = rawQty;
+          }
+
+          if (rowBasis === "PERCENT") pctRowCount += 1;
+          else qtyRowCount += 1;
+
+          const resolvedUnit =
+            rowBasis === "PERCENT"
+              ? "درصد"
+              : matchedPkg?.rawUnit || (wiUnit && wiUnit !== "---" ? wiUnit : "واحد");
+          const resolvedUnitPrice = matchedPkg
+            ? rowBasis === "PERCENT"
+              ? matchedPkg.pctUnitPrice
+              : matchedPkg.qtyUnitPrice
+            : Number(wi.unitPrice) ||
+              (resolvedContractType === "COST_PLUS" && actualCost > 0 && val === actualCost ? 1 : 0);
+          const safeVal = Number(val.toFixed(4));
+
+          return {
+            id: `metre-gen-${wi.id}-${idx}`,
+            projectId: selectedProjectId,
+            minuteId: newMinuteId,
+            priceListId: wi.priceListId,
+            discipline: wi.discipline,
+            disciplineTitle: wi.disciplineTitle,
+            wbsCode: wi.wbsCode,
+            cbsNodeId: matchedPkg?.id || wi.cbsNodeId,
+            cbsEntryBasis: rowBasis,
+            itemCode: toEnglishDigits(matchedPkg?.code || wi.itemCode),
+            itemType: "NORMAL" as any,
+            independentCoefficient: 1,
+            description:
+              matchedPkg?.description ||
+              wi.officialDescription ||
+              wi.description ||
+              `کارکرد روزانه گزارش ${wi.reportNumber}`,
+            locationNote: `گزارش روزانه ${wi.reportNumber} (${wi.reportDate}) - ${wi.location || minuteLoc}${wi.permitNumber ? ` | مجوز: ${wi.permitNumber}` : ""}`,
+            unit: resolvedUnit,
+            unitPrice: resolvedUnitPrice,
+            count: safeVal,
+            length: 1,
+            width: 1,
+            height: 1,
+            multiplier: safeVal < 0 ? -1 : 1,
+            isDeduction: safeVal < 0,
+            partialTotal: safeVal,
+            contractorCount: safeVal,
+            contractorLength: 1,
+            contractorWidth: 1,
+            contractorHeight: 1,
+            contractorMultiplier: 1,
+            contractorTotal: safeVal,
+            isManualPartialTotal: true,
+          };
+        }
+
+        const itemInfo = findPriceListItem(wi.itemCode, wi.priceListId);
+        const qtyVal = Number(wi.quantity) || 0;
+        return {
+          id: `metre-gen-${wi.id}-${idx}`,
+          projectId: selectedProjectId,
+          minuteId: newMinuteId,
+          priceListId: wi.priceListId || itemInfo?.priceListId,
+          discipline: wi.discipline || itemInfo?.discipline,
+          disciplineTitle: wi.disciplineTitle || itemInfo?.disciplineTitle,
+          wbsCode: wi.wbsCode || itemInfo?.wbsCode,
+          itemCode: toEnglishDigits(wi.itemCode),
+          itemType: ((itemInfo as any)?.itemType || "NORMAL") as any,
+          independentCoefficient: 1,
+          description: itemInfo ? itemInfo.description : (wi.description || `کارکرد روزانه گزارش ${wi.reportNumber}`),
+          locationNote: `گزارش روزانه ${wi.reportNumber} (${wi.reportDate}) - ${wi.location || minuteLoc}${wi.permitNumber ? ` | مجوز: ${wi.permitNumber}` : ''}`,
+          unit: itemInfo ? itemInfo.unit : wi.unit,
+          unitPrice: itemInfo ? itemInfo.price : 0,
+          count: 0,
+          length: 1,
+          width: 1,
+          height: 1,
+          multiplier: qtyVal < 0 ? -1 : 1,
+          isDeduction: qtyVal < 0,
+          partialTotal: Number(qtyVal.toFixed(3)),
+          contractorCount: 0,
+          contractorLength: 0,
+          contractorWidth: 0,
+          contractorHeight: 0,
+          contractorMultiplier: 0,
+          contractorTotal: Number(qtyVal.toFixed(3)),
+          isManualPartialTotal: true
+        };
+      });
+
       const newMinute: ProjectMinute = {
         id: newMinuteId,
         projectId: selectedProjectId,
@@ -2470,6 +2656,7 @@ export default function Execution() {
         disciplineTitle: resolvedDisciplineTitle,
         minuteCategory: "WORK_VOLUME",
         linkedPermitId: linkedPermitObj?.id,
+        cbsBasisMode: isBreakdown ? (pctRowCount >= qtyRowCount ? "PERCENT" : "QUANTITY") : undefined,
         status: WorkflowStatus.IN_REVIEW,
         assigneeId: minuteRecipient,
         assigneeName: recipientName,
@@ -2499,36 +2686,6 @@ export default function Execution() {
         ]
       };
 
-      const existingMetres = loadData("hamyar_metres", []);
-      const newMetres: MetreRow[] = chosenItems.map((wi, idx) => {
-        const itemInfo = findPriceListItem(wi.itemCode, wi.priceListId);
-        return {
-          id: `metre-gen-${wi.id}-${idx}`,
-          projectId: selectedProjectId,
-          minuteId: newMinuteId,
-          priceListId: wi.priceListId || itemInfo?.priceListId,
-          discipline: wi.discipline || itemInfo?.discipline,
-          disciplineTitle: wi.disciplineTitle || itemInfo?.disciplineTitle,
-          wbsCode: wi.wbsCode || itemInfo?.wbsCode,
-          itemCode: toEnglishDigits(wi.itemCode),
-          description: itemInfo ? itemInfo.description : (wi.description || `کارکرد روزانه گزارش ${wi.reportNumber}`),
-          locationNote: `گزارش روزانه ${wi.reportNumber} (${wi.reportDate}) - ${wi.location || minuteLoc}${wi.permitNumber ? ` | مجوز: ${wi.permitNumber}` : ''}`,
-          unit: itemInfo ? itemInfo.unit : wi.unit,
-          unitPrice: itemInfo ? itemInfo.price : 0,
-          count: 1,
-          length: wi.quantity,
-          width: 1,
-          height: 1,
-          multiplier: 1,
-          partialTotal: wi.quantity,
-          contractorCount: 1,
-          contractorLength: wi.quantity,
-          contractorTotal: wi.quantity,
-          isManualPartialTotal: true
-        };
-      });
-
-      const existingMinutes = loadData("hamyar_minutes", []);
       localStorage.setItem("hamyar_minutes", JSON.stringify([...existingMinutes, newMinute]));
       localStorage.setItem("hamyar_metres", JSON.stringify([...existingMetres, ...newMetres]));
 
@@ -2537,6 +2694,8 @@ export default function Execution() {
         importedLogs[id] = newMinuteId;
       });
       localStorage.setItem("hamyar_execution_imported_items", JSON.stringify(importedLogs));
+      window.dispatchEvent(new Event("minutes-updated"));
+      window.dispatchEvent(new Event("metres-updated"));
       window.dispatchEvent(new Event("storage"));
       void DatabaseBackupService.flushPendingSync(["hamyar_minutes", "hamyar_metres", "hamyar_execution_imported_items"]);
 
@@ -3507,7 +3666,7 @@ export default function Execution() {
                 </div>
                 {mivConsumptionSummary.length === 0 ? (
                   <div className="bg-white p-5 rounded-2xl border border-[#ece5d8] text-center text-xs text-stone-400 font-bold">
-                    هیچ حواله خروج مصالح (MIV) تایید شده‌ای یافت نشد. ثبت مصالح در گزارش روزانه به صورت آزاد یا از روی MRS امکان‌پذیر است.
+                    هیچ حواله خروج مصالح (MIV) تایید شده‌ای یافت نشد. برای ثبت مصرف مصالح در گزارش روزانه، ابتدا باید حواله خروج (MIV) صادر و تایید شود.
                   </div>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-64 overflow-y-auto pr-1">
@@ -4062,10 +4221,15 @@ export default function Execution() {
                     تمامی موانع رفع‌نشده گزارش‌های روزانه جهت پیگیری، مستندسازی لایحه تاخیرات و بستن آنی
                   </p>
                 </div>
-                <span className={`px-3 py-1 rounded-xl text-xs font-black ${openSiteIssues.length > 0 ? "bg-rose-100 text-rose-800" : "bg-emerald-50 text-emerald-700"}`}>
-                  {openSiteIssues.length > 0
-                    ? `${openSiteIssues.length.toLocaleString("fa-IR")} مانع فعال در انتظار رفع`
-                    : "هیچ مانع بازی ثبت نشده است ✓"}
+                <span className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-xl text-xs font-black ${openSiteIssues.length > 0 ? "bg-rose-100 text-rose-800" : "bg-emerald-50 text-emerald-700"}`}>
+                  {openSiteIssues.length > 0 ? (
+                    `${openSiteIssues.length.toLocaleString("fa-IR")} مانع فعال در انتظار رفع`
+                  ) : (
+                    <>
+                      <Check size={13} />
+                      <span>هیچ مانع بازی ثبت نشده است</span>
+                    </>
+                  )}
                 </span>
               </div>
 
@@ -4124,10 +4288,11 @@ export default function Execution() {
                               type="button"
                               disabled={Boolean(issue.isFinalFrozen)}
                               onClick={() => handleQuickResolveProblem(issue.reportId, issue.problem.id)}
-                              className="px-2.5 py-1 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[10px] font-black transition-all disabled:opacity-40 cursor-pointer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-[10px] font-black transition-all disabled:opacity-40 cursor-pointer"
                               title={issue.isFinalFrozen ? "گزارش قفل نهایی شده است" : "ثبت رفع اثر این مانع"}
                             >
-                              رفع اثر شد ✓
+                              <Check size={12} />
+                              <span>رفع اثر شد</span>
                             </button>
                           </td>
                         </tr>
@@ -5007,17 +5172,10 @@ export default function Execution() {
                             >
                               <option value="">🔗 بدون مجوز کار (اختیاری)</option>
                               {projectPermits.map(p => {
-                                const tag =
-                                  p.validityStatus === 'SUSPENDED' || p.suspensionReason
-                                    ? ' [توقف SWO]'
-                                    : p.validityStatus === 'CLOSED'
-                                      ? ' [بسته شده]'
-                                      : p.validityStatus === 'EXPIRED'
-                                        ? ' [منقضی]'
-                                        : '';
+                                const pStat = getPermitExecutionStatus(p);
                                 return (
                                   <option key={p.id} value={p.number}>
-                                    مجوز {p.number}{tag} - {p.description || p.category}
+                                    مجوز {p.number}{pStat.tag} - {p.operationTypeCustom || p.description || p.category}
                                   </option>
                                 );
                               })}
@@ -5436,8 +5594,18 @@ export default function Execution() {
                               <select
                                 value={row.permitNumber || ''}
                                 onChange={(e) => {
+                                  const pickedNum = e.target.value;
+                                  const matchedP = projectPermits.find((p) => p.number === pickedNum);
                                   const updated = [...formWorkItems];
-                                  updated[idx].permitNumber = e.target.value;
+                                  updated[idx].permitNumber = pickedNum;
+                                  if (matchedP) {
+                                    if (!updated[idx].location && matchedP.location) {
+                                      updated[idx].location = matchedP.location;
+                                    }
+                                    if (!updated[idx].itemCode && matchedP.estimateItemCode) {
+                                      updated[idx].itemCode = matchedP.estimateItemCode;
+                                    }
+                                  }
                                   setFormWorkItems(updated);
                                 }}
                                 className="w-full px-2 py-2 bg-white border border-[#e5ded0] rounded-xl text-[10px] font-bold text-indigo-800 outline-none"
@@ -5445,17 +5613,10 @@ export default function Execution() {
                               >
                                 <option value="">🔗 مجوز کار (اختیاری)</option>
                                 {projectPermits.map(p => {
-                                  const tag =
-                                    p.validityStatus === 'SUSPENDED' || p.suspensionReason
-                                      ? ' [SWO]'
-                                      : p.validityStatus === 'CLOSED'
-                                        ? ' [بسته]'
-                                        : p.validityStatus === 'EXPIRED'
-                                          ? ' [منقضی]'
-                                          : '';
+                                  const pStat = getPermitExecutionStatus(p);
                                   return (
                                     <option key={p.id} value={p.number}>
-                                      {p.number}{tag} ({p.description || p.category})
+                                      {p.number}{pStat.tag} ({p.operationTypeCustom || p.description || p.category})
                                     </option>
                                   );
                                 })}
@@ -5473,21 +5634,40 @@ export default function Execution() {
                         </>
                       )}
 
-                      {/* Inline SWO / Suspended / Expired Work Permit Governance Warning */}
+                      {/* Inline Unissued / SWO / Suspended / Expired / Not-Started Work Permit Governance Warning */}
                       {row.permitNumber && (() => {
                         const matchedPermit = projectPermits.find((p) => p.number === row.permitNumber);
                         if (!matchedPermit) return null;
-                        const isSwo = matchedPermit.validityStatus === "SUSPENDED" || Boolean(matchedPermit.suspensionReason);
-                        const isExpired = matchedPermit.validityStatus === "EXPIRED";
-                        const isClosed = matchedPermit.validityStatus === "CLOSED";
-                        if (!isSwo && !isExpired && !isClosed) return null;
+                        const pStat = getPermitExecutionStatus(matchedPermit);
+                        const isBlocking = !pStat.isIssued || pStat.isSwo;
+                        const isExpired = pStat.validity === "EXPIRED";
+                        const isClosed = pStat.validity === "CLOSED";
+                        const isNotStarted = pStat.validity === "NOT_STARTED";
+                        if (!isBlocking && !isExpired && !isClosed && !isNotStarted) return null;
+                        const statusLabel = !pStat.isIssued
+                          ? "صادر نشده (در انتظار تایید نهایی مشاور)"
+                          : pStat.isSwo
+                            ? "متوقف‌شده (SWO / Hold)"
+                            : isExpired
+                              ? "منقضی‌شده"
+                              : isNotStarted
+                                ? "در انتظار شروع تاریخ اعتبار"
+                                : "اختتام‌یافته (بسته‌شده)";
                         return (
-                          <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-bold flex items-center gap-2">
-                            <ShieldAlert size={15} className="text-rose-600 shrink-0" />
+                          <div
+                            className={`p-2.5 rounded-xl border text-[11px] font-bold flex items-center gap-2 ${
+                              isBlocking
+                                ? "bg-rose-50 border-rose-300 text-rose-900"
+                                : "bg-amber-50 border-amber-300 text-amber-900"
+                            }`}
+                          >
+                            <ShieldAlert size={15} className={isBlocking ? "text-rose-600 shrink-0" : "text-amber-600 shrink-0"} />
                             <span>
-                              هشدار حاکمیتی مجوز کار ({matchedPermit.number}): این مجوز در وضعیت «
-                              {isSwo ? "متوقف‌شده (SWO)" : isExpired ? "منقضی‌شده" : "بسته‌شده"}
-                              » قرار دارد{matchedPermit.suspensionReason ? ` — علت: ${matchedPermit.suspensionReason}` : ""}. ادامه کارکرد بدون تمدید یا رفع توقف مجاز نیست.
+                              هشدار حاکمیتی مجوز کار ({matchedPermit.number}): این مجوز در وضعیت «{statusLabel}» قرار دارد
+                              {matchedPermit.suspensionReason ? ` — علت: ${matchedPermit.suspensionReason}` : ""}.
+                              {isBlocking
+                                ? " ذخیره گزارش روزانه با این مجوز مسدود است."
+                                : " لطفاً تاریخ کارکرد یا تمدید مجوز را کنترل نمایید."}
                             </span>
                           </div>
                         );
@@ -5520,8 +5700,23 @@ export default function Execution() {
                     </div>
                   ) : (
                     formMaterials.map((row, idx) => {
-                      const selectedSummary = getMivValidationSummary(row.materialName);
+                      const selectedSummary = getMivValidationSummary(row.materialName, row.unit);
                       const isOverLimit = Boolean(selectedSummary && row.consumedQty > selectedSummary.remainingQty);
+                      const isMissingMiv = Boolean(
+                        row.consumedQty > 0 &&
+                        row.materialName?.trim() &&
+                        !selectedSummary &&
+                        !(resolvedContractType === "COST_PLUS" && Number(row.directCost || 0) > 0 && Boolean((row.invoiceRef || "").trim()))
+                      );
+                      const currentRowSku = row.materialName?.trim()
+                        ? makeMaterialSkuKey(row.materialName, row.unit || selectedSummary?.unit || "واحد")
+                        : "";
+                      const selectedDropdownValue =
+                        mivConsumptionSummary.some((m) => m.key === currentRowSku)
+                          ? currentRowSku
+                          : approvedMrsMaterials.some((m) => m.key === currentRowSku)
+                            ? currentRowSku
+                            : "";
 
                       return (
                         <div key={row.id} className="bg-[#faf8f4] p-4 rounded-2xl border border-[#ece5d8] space-y-3">
@@ -5529,36 +5724,35 @@ export default function Execution() {
                             <div className="w-56">
                               <label className="block text-[10px] text-stone-500 font-black mb-1">انتخاب سریع از انبار (MIV / MRS)</label>
                               <select
-                                value={
-                                  mivConsumptionSummary.some(m => m.materialName === row.materialName) ||
-                                  approvedMrsMaterials.some(m => m.materialName === row.materialName)
-                                    ? row.materialName
-                                    : ""
-                                }
+                                value={selectedDropdownValue}
                                 onChange={(e) => {
-                                  const selectedName = e.target.value;
-                                  if (!selectedName) return;
-                                  const foundMiv = approvedMivMaterials.find(m => m.materialName === selectedName);
-                                  const foundMrs = approvedMrsMaterials.find(m => m.materialName === selectedName);
+                                  const selectedSku = e.target.value;
+                                  if (!selectedSku) return;
+                                  const foundMiv = mivConsumptionSummary.find((m) => m.key === selectedSku);
+                                  const foundMrs = approvedMrsMaterials.find((m) => m.key === selectedSku);
                                   const updated = [...formMaterials];
-                                  updated[idx].materialName = selectedName;
-                                  if (foundMiv) updated[idx].unit = foundMiv.unit;
-                                  else if (foundMrs) updated[idx].unit = foundMrs.unit;
+                                  if (foundMiv) {
+                                    updated[idx].materialName = foundMiv.materialName;
+                                    updated[idx].unit = foundMiv.unit;
+                                  } else if (foundMrs) {
+                                    updated[idx].materialName = foundMrs.materialName;
+                                    updated[idx].unit = foundMrs.unit;
+                                  }
                                   setFormMaterials(updated);
                                 }}
                                 className="w-full px-3 py-2 bg-white border border-[#e5ded0] rounded-xl text-xs font-bold focus:border-stone-500 outline-none"
                               >
-                                <option value="">-- انتخاب از MIV / MRS یا تایپ دستی --</option>
-                                {mivConsumptionSummary.map((m, mIdx) => (
-                                  <option key={`miv-${mIdx}`} value={m.materialName}>
-                                    [MIV] {m.materialName} ({m.unit}) - مانده: {m.remainingQty.toLocaleString("fa-IR")}
+                                <option value="">-- انتخاب حواله MIV مجاز --</option>
+                                {mivConsumptionSummary.map((m) => (
+                                  <option key={`miv-${m.key}`} value={m.key}>
+                                    [MIV مجاز] {m.materialName} ({m.unit}) - مانده: {m.remainingQty.toLocaleString("fa-IR")}
                                   </option>
                                 ))}
                                 {approvedMrsMaterials
-                                  .filter(mrs => !mivConsumptionSummary.some(miv => miv.materialName === mrs.materialName))
-                                  .map((mrs, rIdx) => (
-                                    <option key={`mrs-${rIdx}`} value={mrs.materialName}>
-                                      [MRS] {mrs.materialName} ({mrs.unit}) - ورودی انبار: {mrs.inboundQty.toLocaleString("fa-IR")}
+                                  .filter((mrs) => !mivConsumptionSummary.some((miv) => miv.key === mrs.key))
+                                  .map((mrs) => (
+                                    <option key={`mrs-${mrs.key}`} value={mrs.key}>
+                                      [MRS بدون MIV] {mrs.materialName} ({mrs.unit}) - ورودی: {mrs.inboundQty.toLocaleString("fa-IR")}
                                     </option>
                                   ))}
                               </select>
@@ -5589,7 +5783,7 @@ export default function Execution() {
                                 value={row.receivedQty}
                                 onChange={(e) => {
                                   const updated = [...formMaterials];
-                                  updated[idx].receivedQty = parseFloat(toEnglishDigits(e.target.value)) || 0;
+                                  updated[idx].receivedQty = Math.max(0, parseFloat(toEnglishDigits(e.target.value)) || 0);
                                   setFormMaterials(updated);
                                 }}
                                 className="w-full px-3 py-2 bg-white border border-[#e5ded0] rounded-xl text-xs font-bold text-center"
@@ -5606,10 +5800,12 @@ export default function Execution() {
                                 value={row.consumedQty}
                                 onChange={(e) => {
                                   const updated = [...formMaterials];
-                                  updated[idx].consumedQty = parseFloat(toEnglishDigits(e.target.value)) || 0;
+                                  updated[idx].consumedQty = Math.max(0, parseFloat(toEnglishDigits(e.target.value)) || 0);
                                   setFormMaterials(updated);
                                 }}
-                                className="w-full px-3 py-2 bg-white border border-[#e5ded0] rounded-xl text-xs font-bold text-center"
+                                className={`w-full px-3 py-2 bg-white border rounded-xl text-xs font-bold text-center ${
+                                  isOverLimit || isMissingMiv ? 'border-rose-400 text-rose-700' : 'border-[#e5ded0]'
+                                }`}
                               />
                             </div>
                             <div className="w-24">
@@ -5648,7 +5844,7 @@ export default function Execution() {
                                   value={row.directCost || ""}
                                   onChange={(e) => {
                                     const updated = [...formMaterials];
-                                    updated[idx].directCost = parseFloat(toEnglishDigits(e.target.value)) || 0;
+                                    updated[idx].directCost = Math.max(0, parseFloat(toEnglishDigits(e.target.value)) || 0);
                                     setFormMaterials(updated);
                                   }}
                                   className="w-full px-3 py-1.5 bg-white border border-emerald-200 rounded-xl text-xs font-black font-mono text-emerald-700"
@@ -5685,7 +5881,7 @@ export default function Execution() {
                             </div>
                           )}
 
-                          {/* Real-time MIV balance validation display */}
+                          {/* Real-time MIV balance & hard-stop validation display */}
                           {row.materialName && selectedSummary && (
                             <div className={`p-3 rounded-xl text-xs font-bold flex items-center gap-2 ${isOverLimit ? 'bg-rose-50 text-rose-700 border border-rose-200' : 'bg-stone-50/70 text-indigo-800'}`}>
                               <Layers size={14} className="shrink-0 text-stone-500" />
@@ -5698,11 +5894,17 @@ export default function Execution() {
                                 <span>سقف مجاز این گزارش: <strong className="font-mono">{selectedSummary.remainingQty.toLocaleString("fa-IR")}</strong> {selectedSummary.unit}</span>
                               </div>
                               {isOverLimit && (
-                                <span className="text-rose-600 font-black animate-pulse flex items-center gap-1 shrink-0">
+                                <span className="text-rose-600 font-black flex items-center gap-1 shrink-0">
                                   <AlertTriangle size={14} />
-                                  مقدار وارد شده بیش از سهمیه باقیمانده است!
+                                  قفل ثبت: مقدار مصرف بیش از سهمیه باقیمانده MIV است!
                                 </span>
                               )}
+                            </div>
+                          )}
+                          {isMissingMiv && (
+                            <div className="p-3 rounded-xl text-xs font-black bg-rose-50 text-rose-700 border border-rose-200 flex items-center gap-2">
+                              <AlertTriangle size={14} className="shrink-0" />
+                              <span>قفل حواله خروج: برای ثبت مصرف این کالا در گزارش روزانه، ابتدا باید حواله خروج مصالح (MIV) تاییدشده صادر شود.</span>
                             </div>
                           )}
                         </div>

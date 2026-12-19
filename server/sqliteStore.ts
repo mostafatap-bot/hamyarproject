@@ -657,6 +657,31 @@ export class SqliteDataStore {
         });
       }
 
+      // Optional env-driven credential provisioning for seeded users missing credential rows
+      const envSeedPass = String(process.env.SEED_USERS_DEFAULT_PASSWORD || '').trim();
+      if (envSeedPass.length >= 6) {
+        const kvUsers = this.getKvValue('system_admin_users');
+        if (Array.isArray(kvUsers)) {
+          for (const u of kvUsers) {
+            if (!u || !u.username || u.isActive === false) continue;
+            const cleanUname = String(u.username).trim();
+            const unameLower = cleanUname.toLowerCase();
+            if (unameLower === 'admin' || this.getCredential(unameLower)) continue;
+            this.upsertCredential({
+              id: String(u.id || `u_seed_${unameLower}`),
+              username: cleanUname,
+              fullName: String(u.fullName || cleanUname).trim(),
+              role: String(u.role || 'ORG_USER'),
+              orgId: String(u.orgId || '').trim(),
+              isActive: true,
+              passwordHash: this.hashPasswordFn(envSeedPass),
+              mustChangePassword: true,
+              updatedAt: Date.now()
+            });
+          }
+        }
+      }
+
       if (!alreadyInitialized) {
         // Legacy JSON imports are strictly opt-in so stale backup files can NEVER resurrect deleted contracts, users, or documents on restart
         if (allowLegacyJsonImport) {
@@ -895,21 +920,44 @@ export class SqliteDataStore {
       .run();
   }
 
-  public getNotificationsForUser(userId: string, unameLower: string, sinceMs: number): any[] {
+  public getNotificationsForUser(userId: string, unameLower: string, sinceMs: number, userRole = ''): any[] {
+    const uidLower = String(userId || '').trim().toLowerCase();
+    const uname = String(unameLower || '').trim().toLowerCase();
+    const isSysAdmin = String(userRole || '').toUpperCase() === 'SYSTEM_ADMIN' || uname === 'admin' || uidLower === 'admin';
+
     const rows = this.db
       .prepare(
-        `SELECT payload_json FROM hamyar_live_notifications
+        `SELECT recipient_user_id, payload_json FROM hamyar_live_notifications
          WHERE created_at > ?
-           AND (LOWER(recipient_user_id) = ? OR LOWER(recipient_user_id) = ? OR LOWER(recipient_user_id) = 'all')
          ORDER BY created_at ASC
-         LIMIT 50`
+         LIMIT 250`
       )
-      .all(Number(sinceMs) || 0, String(userId).toLowerCase(), unameLower) as any[];
+      .all(Number(sinceMs) || 0) as any[];
 
     const out: any[] = [];
     for (const r of rows) {
+      const rawRec = String(r.recipient_user_id || '').trim().toLowerCase();
+      if (!rawRec) continue;
+
+      let matched =
+        rawRec === 'all' ||
+        (uidLower !== '' && rawRec === uidLower) ||
+        (uname !== '' && rawRec === uname) ||
+        (isSysAdmin && (rawRec === 'system_admin' || rawRec === 'admin'));
+
+      if (!matched && rawRec.includes(',')) {
+        const parts = rawRec.split(',').map((s) => s.trim()).filter(Boolean);
+        matched =
+          parts.includes('all') ||
+          (uidLower !== '' && parts.includes(uidLower)) ||
+          (uname !== '' && parts.includes(uname)) ||
+          (isSysAdmin && (parts.includes('system_admin') || parts.includes('admin')));
+      }
+
+      if (!matched) continue;
       try {
         out.push(JSON.parse(r.payload_json));
+        if (out.length >= 50) break;
       } catch {}
     }
     return out;

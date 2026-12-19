@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import {
   LayoutDashboard,
   Briefcase,
@@ -21,6 +22,8 @@ import {
 } from '../src/utils/theme';
 import { SystemAdminService } from '../services/systemAdminService';
 import { NotificationService } from '../services/notificationService';
+import { preloadAppModuleByTab } from '../src/utils/appModuleLoader';
+import { SPRING_SNAPPY } from './ui/MotionPrimitives';
 
 interface MacOSDockProps {
   activeTab: string;
@@ -32,7 +35,6 @@ interface DockItem {
   id: string;
   label: string;
   icon: React.ReactNode;
-  gradient: string;
   matchTabs: string[];
 }
 
@@ -40,57 +42,49 @@ const DOCK_ITEMS: DockItem[] = [
   {
     id: 'dashboard',
     label: 'میز کار (داشبورد)',
-    icon: <LayoutDashboard size={20} strokeWidth={2.2} />,
-    gradient: 'from-sky-400 via-blue-500 to-indigo-600',
+    icon: <LayoutDashboard size={18} strokeWidth={1.5} />,
     matchTabs: ['dashboard'],
   },
   {
     id: 'projects',
     label: 'مدیریت قراردادها',
-    icon: <Briefcase size={20} strokeWidth={2.2} />,
-    gradient: 'from-amber-400 via-amber-500 to-orange-600',
+    icon: <Briefcase size={18} strokeWidth={1.5} />,
     matchTabs: ['projects', 'project-definition'],
   },
   {
     id: 'technical-office',
     label: 'دفتر فنی و متره',
-    icon: <Calculator size={20} strokeWidth={2.2} />,
-    gradient: 'from-emerald-400 via-emerald-500 to-teal-600',
+    icon: <Calculator size={18} strokeWidth={1.5} />,
     matchTabs: ['technical-office', 'cbs-statements', 'cbs-management', 'cbs-contracts'],
   },
   {
     id: 'planning',
     label: 'برنامه‌ریزی و کنترل پروژه',
-    icon: <CalendarClock size={20} strokeWidth={2.2} />,
-    gradient: 'from-violet-400 via-purple-500 to-indigo-600',
+    icon: <CalendarClock size={18} strokeWidth={1.5} />,
     matchTabs: ['planning'],
   },
   {
     id: 'execution',
     label: 'اجرا و گزارش روزانه',
-    icon: <HardHat size={20} strokeWidth={2.2} />,
-    gradient: 'from-orange-400 via-amber-500 to-red-500',
+    icon: <HardHat size={18} strokeWidth={1.5} />,
     matchTabs: ['execution'],
   },
   {
     id: 'quality-control',
     label: 'کنترل کیفیت (QC)',
-    icon: <ClipboardCheck size={20} strokeWidth={2.2} />,
-    gradient: 'from-teal-400 via-cyan-500 to-blue-600',
+    icon: <ClipboardCheck size={18} strokeWidth={1.5} />,
     matchTabs: ['quality-control'],
   },
   {
     id: 'hse',
     label: 'ایمنی و بهداشت (HSE)',
-    icon: <ShieldAlert size={20} strokeWidth={2.2} />,
-    gradient: 'from-rose-400 via-red-500 to-rose-700',
+    icon: <ShieldAlert size={18} strokeWidth={1.5} />,
     matchTabs: ['hse'],
   },
   {
     id: 'communications-letters',
     label: 'مکاتبات و دبیرخانه',
-    icon: <Mail size={20} strokeWidth={2.2} />,
-    gradient: 'from-blue-400 via-indigo-500 to-violet-600',
+    icon: <Mail size={18} strokeWidth={1.5} />,
     matchTabs: [
       'communications',
       'communications-secretariat',
@@ -102,14 +96,13 @@ const DOCK_ITEMS: DockItem[] = [
   {
     id: 'dcc-archive',
     label: 'آرشیو فنی (DCC)',
-    icon: <FolderArchive size={20} strokeWidth={2.2} />,
-    gradient: 'from-slate-500 via-slate-600 to-slate-800',
+    icon: <FolderArchive size={18} strokeWidth={1.5} />,
     matchTabs: ['dcc-archive'],
   },
 ];
 
 export default function MacOSDock({ activeTab, onTabChange, onOpenSpotlight }: MacOSDockProps) {
-  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [prefs, setPrefs] = useState<MacOSSystemPreferences>(() => getMacOSPreferences());
   const [isMinimized, setIsMinimized] = useState<boolean>(() => {
     try {
@@ -119,7 +112,6 @@ export default function MacOSDock({ activeTab, onTabChange, onOpenSpotlight }: M
     }
   });
   const [isModalOpen, setIsModalOpen] = useState(false);
-
   const [permTick, setPermTick] = useState(0);
 
   useEffect(() => {
@@ -173,144 +165,181 @@ export default function MacOSDock({ activeTab, onTabChange, onOpenSpotlight }: M
     } catch {}
   }, [isMinimized]);
 
-  // Automatically hide Dock when any modal or form is open via the shared lightweight observer
   useEffect(() => {
     return subscribeActiveModalOpen(setIsModalOpen);
   }, []);
 
   if (isModalOpen || !prefs.showDock) return null;
 
-  if (isMinimized) {
-    return (
-      <div className="fixed bottom-2.5 left-1/2 -translate-x-1/2 z-40 hidden md:flex items-center no-print">
-        <button
-          onClick={() => setIsMinimized(false)}
-          className={`group flex items-center gap-2 px-3.5 py-1.5 rounded-full border border-stone-300/60 dark:border-white/15 shadow-lg hover:shadow-xl hover:scale-105 transition-all duration-200 text-[11px] font-black text-stone-700 dark:text-slate-200 cursor-pointer ${
-            prefs.translucentBackgrounds
-              ? 'bg-white/75 dark:bg-[#1c1c1e]/80 backdrop-blur-2xl'
-              : 'bg-white dark:bg-[#1c1c1e]'
-          }`}
-          title="نمایش نوار دسترسی سریع"
-        >
-          <Layers size={13} className="text-amber-500" />
-          <span>نوار ابزار سریع</span>
-          <ChevronUp size={13} className="text-stone-400 group-hover:-translate-y-0.5 transition-transform" />
-        </button>
-      </div>
-    );
-  }
-
   return (
-    <div
-      className="fixed bottom-3 left-1/2 -translate-x-1/2 z-40 hidden md:flex items-end no-print select-none"
-      dir="rtl"
-    >
-      <div
-        className={`flex items-center gap-1.5 px-3 py-2 rounded-[24px] border border-white/70 dark:border-white/15 shadow-[0_20px_50px_rgba(0,0,0,0.22),0_0_0_0.5px_rgba(0,0,0,0.08)] dark:shadow-[0_22px_55px_rgba(0,0,0,0.65),inset_0_0.5px_0_rgba(255,255,255,0.18)] transition-all duration-300 ${
-          prefs.translucentBackgrounds
-            ? 'bg-white/70 dark:bg-[#1c1c1e]/75 backdrop-blur-3xl'
-            : 'bg-white dark:bg-[#1c1c1e]'
-        }`}
-      >
-        {visibleDockItems.map((item, idx) => {
-          const isActive = item.matchTabs.includes(activeTab);
-          const isHovered = hoveredIndex === idx;
-          const isNeighbor =
-            hoveredIndex !== null && Math.abs(hoveredIndex - idx) === 1;
-
-          const itemUnread = item.matchTabs.reduce(
-            (sum, tabKey) => sum + (dockUnreadCounts[tabKey] || 0),
-            0
-          );
-
-          return (
-            <div
-              key={item.id}
-              className="relative flex flex-col items-center group"
-              onMouseEnter={() => setHoveredIndex(idx)}
-              onMouseLeave={() => setHoveredIndex(null)}
-            >
-              {/* macOS Floating Tooltip Pill */}
-              <div
-                className={`pointer-events-none absolute -top-10 left-1/2 -translate-x-1/2 whitespace-nowrap px-3 py-1 rounded-lg bg-[#1c1c1e]/90 dark:bg-[#2c2c2e]/95 text-white text-[11px] font-bold shadow-lg border border-white/15 backdrop-blur-xl transition-all duration-150 ${
-                  isHovered
-                    ? 'opacity-100 -translate-y-1 scale-100'
-                    : 'opacity-0 translate-y-1 scale-95'
-                }`}
-              >
-                {item.label}
-              </div>
-
-              {/* macOS Squircle App Icon */}
-              <button
-                onClick={() => onTabChange(item.id)}
-                style={{
-                  transform: prefs.reduceMotion
-                    ? 'none'
-                    : isHovered
-                    ? 'translateY(-8px) scale(1.22)'
-                    : isNeighbor
-                    ? 'translateY(-3px) scale(1.08)'
-                    : 'translateY(0) scale(1)',
-                }}
-                className={`relative w-11 h-11 rounded-[13px] bg-gradient-to-b ${item.gradient} text-white flex items-center justify-center shadow-[0_6px_14px_-3px_rgba(0,0,0,0.28),inset_0_1px_0.5px_rgba(255,255,255,0.45)] border border-white/25 transition-all duration-200 ease-out cursor-pointer active:scale-95`}
-                aria-label={item.label}
-              >
-                {item.icon}
-                {itemUnread > 0 && (
-                  <span className="absolute -top-1.5 -right-1.5 min-w-[16px] h-[16px] px-1 rounded-full bg-[#ff3b30] text-white text-[9px] font-mono font-bold flex items-center justify-center border border-white dark:border-[#1c1c1e] shadow-xs">
-                    {itemUnread}
-                  </span>
-                )}
-              </button>
-
-              {/* macOS Active Running App Indicator Dot */}
-              <span
-                className={`mt-1 w-1.5 h-1.5 rounded-full transition-all duration-300 ${
-                  isActive
-                    ? 'bg-stone-900 dark:bg-white scale-100 opacity-100 shadow-[0_0_6px_rgba(255,255,255,0.8)]'
-                    : 'scale-0 opacity-0 bg-transparent'
-                }`}
-              />
-            </div>
-          );
-        })}
-
-        {/* Vertical macOS Dock Separator */}
-        <div className="w-[1px] h-8 bg-stone-300/70 dark:bg-white/15 mx-1 self-center" />
-
-        {/* Spotlight Search Launcher Icon in Dock */}
-        {onOpenSpotlight && (
-          <div className="relative flex flex-col items-center group">
-            <div className="pointer-events-none absolute -top-10 left-1/2 -translate-x-1/2 whitespace-nowrap px-3 py-1 rounded-lg bg-[#1c1c1e]/90 dark:bg-[#2c2c2e]/95 text-white text-[11px] font-bold shadow-lg border border-white/15 backdrop-blur-xl opacity-0 group-hover:opacity-100 group-hover:-translate-y-1 transition-all duration-150">
-              جستجوی سریع (⌘K)
-            </div>
-            <button
-              onClick={onOpenSpotlight}
-              className="w-11 h-11 rounded-[13px] bg-gradient-to-b from-stone-100 to-stone-200 dark:from-slate-700 dark:to-slate-800 text-stone-800 dark:text-white flex items-center justify-center shadow-[0_6px_14px_-3px_rgba(0,0,0,0.18),inset_0_1px_0.5px_rgba(255,255,255,0.6)] border border-stone-300/60 dark:border-white/15 hover:-translate-y-1.5 hover:scale-110 transition-all duration-200 cursor-pointer active:scale-95"
-              title="جستجوی سریع (⌘K)"
-            >
-              <Search size={19} strokeWidth={2.3} />
-            </button>
-            <span className="mt-1 w-1.5 h-1.5 rounded-full opacity-0" />
-          </div>
-        )}
-
-        {/* Minimize Dock Button */}
-        <div className="relative flex flex-col items-center group">
-          <div className="pointer-events-none absolute -top-10 left-1/2 -translate-x-1/2 whitespace-nowrap px-3 py-1 rounded-lg bg-[#1c1c1e]/90 dark:bg-[#2c2c2e]/95 text-white text-[11px] font-bold shadow-lg border border-white/15 backdrop-blur-xl opacity-0 group-hover:opacity-100 group-hover:-translate-y-1 transition-all duration-150">
-            مخفی کردن داک
-          </div>
-          <button
-            onClick={() => setIsMinimized(true)}
-            className="w-8 h-11 rounded-[11px] hover:bg-stone-200/60 dark:hover:bg-white/10 text-stone-500 dark:text-slate-400 flex items-center justify-center transition-all cursor-pointer"
-            title="کوچک کردن داک"
+    <AnimatePresence mode="wait">
+      {isMinimized ? (
+        <motion.div
+          key="dock-minimized"
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: 10 }}
+          transition={{ duration: 0.16 }}
+          className="fixed bottom-3 left-1/2 -translate-x-1/2 z-40 hidden md:flex items-center no-print"
+        >
+          <motion.button
+            whileHover={{ y: -1 }}
+            whileTap={{ scale: 0.97 }}
+            onClick={() => setIsMinimized(false)}
+            className={`group flex items-center gap-2 px-3.5 py-1.5 rounded-xl border border-zinc-200/80 dark:border-white/[0.08] shadow-lg dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.08)] text-[11px] font-medium text-zinc-700 dark:text-zinc-200 cursor-pointer transition-colors hover:border-zinc-300 dark:hover:border-white/15 ${
+              prefs.translucentBackgrounds
+                ? 'bg-white/80 dark:bg-zinc-900/70 backdrop-blur-2xl'
+                : 'bg-white dark:bg-zinc-900'
+            }`}
+            title="نمایش نوار دسترسی سریع"
           >
-            <ChevronDown size={16} />
-          </button>
-          <span className="mt-1 w-1.5 h-1.5 rounded-full opacity-0" />
-        </div>
-      </div>
-    </div>
+            <Layers size={13} strokeWidth={1.5} className="text-indigo-600 dark:text-indigo-400" />
+            <span>دسترسی سریع</span>
+            <ChevronUp size={13} strokeWidth={1.5} className="text-zinc-400 group-hover:-translate-y-0.5 transition-transform" />
+          </motion.button>
+        </motion.div>
+      ) : (
+        <motion.div
+          key="dock-expanded"
+          initial={{ opacity: 0, y: 14 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: 12 }}
+          transition={{ duration: 0.18 }}
+          className="fixed bottom-3 left-1/2 -translate-x-1/2 z-40 hidden md:flex items-center no-print select-none"
+          dir="rtl"
+        >
+          <div
+            className={`flex items-center gap-1 px-2 py-1.5 rounded-xl border border-zinc-200/80 dark:border-white/[0.08] shadow-xl dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.08)] ${
+              prefs.translucentBackgrounds
+                ? 'bg-white/80 dark:bg-zinc-900/70 backdrop-blur-2xl'
+                : 'bg-white dark:bg-zinc-900'
+            }`}
+          >
+            {visibleDockItems.map((item) => {
+              const isActive = item.matchTabs.includes(activeTab);
+              const isHovered = hoveredId === item.id;
+              const itemUnread = item.matchTabs.reduce(
+                (sum, tabKey) => sum + (dockUnreadCounts[tabKey] || 0),
+                0
+              );
+
+              return (
+                <div
+                  key={item.id}
+                  className="relative flex flex-col items-center"
+                  onMouseEnter={() => {
+                    setHoveredId(item.id);
+                    preloadAppModuleByTab(item.id);
+                  }}
+                  onFocus={() => preloadAppModuleByTab(item.id)}
+                  onMouseLeave={() => setHoveredId(null)}
+                >
+                  <AnimatePresence>
+                    {isHovered && (
+                      <motion.div
+                        initial={{ opacity: 0, y: 4, scale: 0.96 }}
+                        animate={{ opacity: 1, y: 0, scale: 1 }}
+                        exit={{ opacity: 0, y: 3, scale: 0.96 }}
+                        transition={{ duration: 0.12 }}
+                        className="pointer-events-none absolute -top-9 left-1/2 -translate-x-1/2 whitespace-nowrap px-2.5 py-1 rounded-lg bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 text-[11px] font-medium shadow-md"
+                      >
+                        {item.label}
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+
+                  <motion.button
+                    whileHover={prefs.reduceMotion ? undefined : { y: -2 }}
+                    whileTap={{ scale: 0.97 }}
+                    transition={SPRING_SNAPPY}
+                    onClick={() => onTabChange(item.id)}
+                    className={`relative w-10 h-10 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+                      isActive
+                        ? 'text-zinc-900 dark:text-zinc-50'
+                        : 'text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100/80 dark:text-zinc-400 dark:hover:text-zinc-100 dark:hover:bg-white/[0.06]'
+                    }`}
+                    aria-label={item.label}
+                  >
+                    {isActive && (
+                      <motion.span
+                        layoutId="dock-active-pill"
+                        transition={SPRING_SNAPPY}
+                        className="absolute inset-0 rounded-lg bg-zinc-900/[0.08] dark:bg-white/[0.1] border border-zinc-300/80 dark:border-white/[0.14]"
+                      />
+                    )}
+                    <span className="relative z-10">{item.icon}</span>
+                    {itemUnread > 0 && (
+                      <span className="absolute -top-1 -right-1 z-20 min-w-[16px] h-[16px] px-1 rounded-full bg-rose-600 text-white text-[9px] font-mono tabular-nums font-semibold flex items-center justify-center border border-white dark:border-zinc-950">
+                        {itemUnread}
+                      </span>
+                    )}
+                  </motion.button>
+                </div>
+              );
+            })}
+
+            <div className="w-[1px] h-6 bg-zinc-200/80 dark:bg-white/[0.08] mx-1" />
+
+            {onOpenSpotlight && (
+              <div
+                className="relative flex flex-col items-center"
+                onMouseEnter={() => setHoveredId('spotlight')}
+                onMouseLeave={() => setHoveredId(null)}
+              >
+                <AnimatePresence>
+                  {hoveredId === 'spotlight' && (
+                    <motion.div
+                      initial={{ opacity: 0, y: 4, scale: 0.96 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: 3, scale: 0.96 }}
+                      transition={{ duration: 0.12 }}
+                      className="pointer-events-none absolute -top-9 left-1/2 -translate-x-1/2 whitespace-nowrap px-2.5 py-1 rounded-lg bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 text-[11px] font-medium shadow-md"
+                    >
+                      جستجوی سریع (⌘K)
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+                <motion.button
+                  whileHover={prefs.reduceMotion ? undefined : { y: -2 }}
+                  whileTap={{ scale: 0.97 }}
+                  onClick={onOpenSpotlight}
+                  className="w-10 h-10 rounded-lg text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100/80 dark:text-zinc-400 dark:hover:text-zinc-100 dark:hover:bg-white/[0.06] flex items-center justify-center transition-colors cursor-pointer"
+                  title="جستجوی سریع (⌘K)"
+                >
+                  <Search size={17} strokeWidth={1.5} />
+                </motion.button>
+              </div>
+            )}
+
+            <div
+              className="relative flex flex-col items-center"
+              onMouseEnter={() => setHoveredId('minimize')}
+              onMouseLeave={() => setHoveredId(null)}
+            >
+              <AnimatePresence>
+                {hoveredId === 'minimize' && (
+                  <motion.div
+                    initial={{ opacity: 0, y: 4, scale: 0.96 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: 3, scale: 0.96 }}
+                    transition={{ duration: 0.12 }}
+                    className="pointer-events-none absolute -top-9 left-1/2 -translate-x-1/2 whitespace-nowrap px-2.5 py-1 rounded-lg bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 text-[11px] font-medium shadow-md"
+                  >
+                    مخفی کردن نوار سریع
+                  </motion.div>
+                )}
+              </AnimatePresence>
+              <button
+                onClick={() => setIsMinimized(true)}
+                className="w-8 h-10 rounded-lg hover:bg-zinc-100/80 dark:hover:bg-white/[0.06] text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 flex items-center justify-center transition-colors cursor-pointer"
+                title="کوچک کردن نوار سریع"
+              >
+                <ChevronDown size={15} strokeWidth={1.5} />
+              </button>
+            </div>
+          </div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 }

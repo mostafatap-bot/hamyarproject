@@ -22,15 +22,46 @@ const MAX_COMPUTED_ENTRIES = 500;
 const parsedCache = new Map<string, ParsedCacheEntry>();
 const computedCache = new Map<string, ComputedCacheEntry>();
 const keyToComputedKeys = new Map<string, Set<string>>();
+const memoryOverflowStore = new Map<string, string>();
 
 let hydrated = false;
 
+function isQuotaExceededError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: string; code?: number; message?: string };
+  return (
+    e.name === 'QuotaExceededError' ||
+    e.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    e.code === 22 ||
+    e.code === 1014 ||
+    String(e.message || '').toLowerCase().includes('quota')
+  );
+}
+
+const EVICTABLE_HEAVY_PREFIXES = [
+  'hamyar_wizard_draft_',
+  'hamyar_drawings',
+  'hamyar_contract_change_requests',
+  'hamyar_official_letters',
+  'hamyar_communications_letters',
+  'hamyar_permits',
+  'hamyar_minutes',
+  'hamyar_notifications',
+];
+
+function isEvictableHeavyKey(key: string): boolean {
+  return EVICTABLE_HEAVY_PREFIXES.some((prefix) => key === prefix || key.startsWith(prefix));
+}
+
 function safeGetLocal(key: string): string | null {
   try {
+    if (memoryOverflowStore.has(key)) {
+      return memoryOverflowStore.get(key) ?? null;
+    }
     if (typeof localStorage === 'undefined') return null;
     return localStorage.getItem(key);
   } catch {
-    return null;
+    return memoryOverflowStore.has(key) ? (memoryOverflowStore.get(key) ?? null) : null;
   }
 }
 
@@ -253,7 +284,12 @@ export const GlobalCacheService = {
     parsedCache.clear();
     computedCache.clear();
     keyToComputedKeys.clear();
+    memoryOverflowStore.clear();
     hydrated = false;
+  },
+
+  getOverflowKeys(): string[] {
+    return Array.from(memoryOverflowStore.keys());
   },
 };
 
@@ -266,58 +302,157 @@ if (typeof window !== 'undefined') {
     }
   });
 
-  if (typeof localStorage !== 'undefined') {
+  if (typeof Storage !== 'undefined' && typeof localStorage !== 'undefined') {
     try {
-      const origSetItem = localStorage.setItem.bind(localStorage);
-      const origRemoveItem = localStorage.removeItem.bind(localStorage);
-      let pendingDccNotify = false;
+      const winAny = window as any;
+      if (!winAny.__hamyarStorageQuotaPatched) {
+        winAny.__hamyarStorageQuotaPatched = true;
+        const origProtoGet = Storage.prototype.getItem;
+        const origProtoSet = Storage.prototype.setItem;
+        const origProtoRemove = Storage.prototype.removeItem;
+        let pendingDccNotify = false;
 
-      const scheduleDccSyncNotify = (changedKey: string) => {
-        if (pendingDccNotify) return;
-        pendingDccNotify = true;
-        queueMicrotask(() => {
-          pendingDccNotify = false;
+        // Clean any legacy own-property overrides on localStorage so Storage.prototype wrappers stay authoritative
+        try {
+          if (Object.prototype.hasOwnProperty.call(localStorage, 'setItem')) delete (localStorage as any).setItem;
+          if (Object.prototype.hasOwnProperty.call(localStorage, 'getItem')) delete (localStorage as any).getItem;
+          if (Object.prototype.hasOwnProperty.call(localStorage, 'removeItem')) delete (localStorage as any).removeItem;
+        } catch {}
+
+        const scheduleDccSyncNotify = (changedKey: string) => {
+          if (pendingDccNotify) return;
+          pendingDccNotify = true;
+          queueMicrotask(() => {
+            pendingDccNotify = false;
+            try {
+              window.dispatchEvent(
+                new CustomEvent('dcc-documents-updated', { detail: { key: changedKey } })
+              );
+            } catch {
+              // ignore
+            }
+          });
+        };
+
+        const isWatchedAppKey = (key: string): boolean =>
+          key.startsWith('hamyar_') ||
+          key.startsWith('system_admin_') ||
+          key === 'delay_claims_list' ||
+          key === 'loss_claims_list' ||
+          key === 'current_user_id' ||
+          key === 'current_username' ||
+          key === 'user_org_id' ||
+          key === 'user_role';
+
+        const evictHeavyKeysForSpace = (storage: Storage, protectKey: string): boolean => {
+          const candidates: { key: string; len: number; val: string }[] = [];
+          for (let i = 0; i < storage.length; i++) {
+            const k = storage.key(i);
+            if (!k || k === protectKey) continue;
+            if (isEvictableHeavyKey(k)) {
+              const v = origProtoGet.call(storage, k);
+              if (v !== null) {
+                candidates.push({ key: k, len: v.length, val: v });
+              }
+            }
+          }
+          if (candidates.length === 0) return false;
+          candidates.sort((a, b) => b.len - a.len);
+          for (const c of candidates) {
+            memoryOverflowStore.set(c.key, c.val);
+            origProtoRemove.call(storage, c.key);
+            return true;
+          }
+          return false;
+        };
+
+        Storage.prototype.getItem = function (key: string): string | null {
+          let isLocal = false;
           try {
-            window.dispatchEvent(
-              new CustomEvent('dcc-documents-updated', { detail: { key: changedKey } })
-            );
-          } catch {
-            // ignore
+            isLocal = this === window.localStorage;
+          } catch {}
+          if (isLocal && memoryOverflowStore.has(key)) {
+            return memoryOverflowStore.get(key) ?? null;
           }
-        });
-      };
+          return origProtoGet.call(this, key);
+        };
 
-      const isWatchedAppKey = (key: string): boolean =>
-        key.startsWith('hamyar_') ||
-        key.startsWith('system_admin_') ||
-        key === 'delay_claims_list' ||
-        key === 'loss_claims_list' ||
-        key === 'current_user_id' ||
-        key === 'current_username' ||
-        key === 'user_org_id' ||
-        key === 'user_role';
-
-      localStorage.setItem = (key: string, value: string): void => {
-        const prev = safeGetLocal(key);
-        origSetItem(key, value);
-        if (prev !== value) {
-          GlobalCacheService.invalidate(key);
-          if (isWatchedAppKey(key)) {
-            scheduleDccSyncNotify(key);
+        Storage.prototype.setItem = function (key: string, value: string): void {
+          let isLocal = false;
+          try {
+            isLocal = this === window.localStorage;
+          } catch {}
+          const strVal = String(value);
+          if (!isLocal) {
+            origProtoSet.call(this, key, strVal);
+            return;
           }
-        }
-      };
 
-      localStorage.removeItem = (key: string): void => {
-        const prev = safeGetLocal(key);
-        origRemoveItem(key);
-        if (prev !== null) {
-          GlobalCacheService.invalidate(key);
-          if (isWatchedAppKey(key)) {
-            scheduleDccSyncNotify(key);
+          const prev = memoryOverflowStore.has(key)
+            ? (memoryOverflowStore.get(key) ?? null)
+            : origProtoGet.call(this, key);
+
+          let storedPhysically = false;
+          try {
+            origProtoSet.call(this, key, strVal);
+            storedPhysically = true;
+            memoryOverflowStore.delete(key);
+          } catch (err) {
+            if (!isQuotaExceededError(err)) throw err;
+
+            if (!isEvictableHeavyKey(key)) {
+              for (let attempt = 0; attempt < 8 && !storedPhysically; attempt++) {
+                const freed = evictHeavyKeysForSpace(this, key);
+                if (!freed) break;
+                try {
+                  origProtoSet.call(this, key, strVal);
+                  storedPhysically = true;
+                  memoryOverflowStore.delete(key);
+                } catch (retryErr) {
+                  if (!isQuotaExceededError(retryErr)) throw retryErr;
+                }
+              }
+            }
+
+            if (!storedPhysically) {
+              try {
+                origProtoRemove.call(this, key);
+              } catch {}
+              memoryOverflowStore.set(key, strVal);
+            }
           }
-        }
-      };
+
+          if (prev !== strVal) {
+            GlobalCacheService.invalidate(key);
+            if (isWatchedAppKey(key)) {
+              scheduleDccSyncNotify(key);
+            }
+          }
+        };
+
+        Storage.prototype.removeItem = function (key: string): void {
+          let isLocal = false;
+          try {
+            isLocal = this === window.localStorage;
+          } catch {}
+          if (!isLocal) {
+            origProtoRemove.call(this, key);
+            return;
+          }
+          const hadOverflow = memoryOverflowStore.has(key);
+          const prev = hadOverflow
+            ? (memoryOverflowStore.get(key) ?? null)
+            : origProtoGet.call(this, key);
+          memoryOverflowStore.delete(key);
+          origProtoRemove.call(this, key);
+          if (prev !== null) {
+            GlobalCacheService.invalidate(key);
+            if (isWatchedAppKey(key)) {
+              scheduleDccSyncNotify(key);
+            }
+          }
+        };
+      }
     } catch {
       // ignore if environment restricts overriding Storage methods
     }

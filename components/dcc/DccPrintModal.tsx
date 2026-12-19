@@ -99,7 +99,7 @@ export const DccPrintModal: React.FC<DccPrintModalProps> = ({
               className="flex items-center gap-2 px-4 py-2 bg-amber-500 hover:bg-amber-400 text-stone-950 font-black text-xs rounded-xl transition-all shadow-md shadow-amber-500/20 cursor-pointer"
             >
               <Printer size={16} />
-              چاپ سند رسمی (A4)
+              چاپ رسمی
             </button>
             <button
               type="button"

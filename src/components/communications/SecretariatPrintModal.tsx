@@ -82,7 +82,7 @@ export const SecretariatPrintModal: React.FC<SecretariatPrintModalProps> = ({
               className="flex items-center gap-2 px-5 py-2.5 bg-amber-500 hover:bg-amber-400 text-stone-950 font-black text-xs rounded-xl transition-all shadow-md active:scale-95 cursor-pointer shadow-amber-500/20"
             >
               <Printer size={16} />
-              <span>چاپ رسمی (A4)</span>
+              <span>چاپ رسمی</span>
             </button>
             <button
               type="button"

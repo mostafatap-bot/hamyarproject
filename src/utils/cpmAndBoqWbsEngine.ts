@@ -100,11 +100,11 @@ const normalizeCodeSeg = (s: string): string => {
   return c.replace(/^0+(?=\d)/, '');
 };
 
-export function analyzeScheduleHierarchy<T extends { cbsCode?: string; code?: string }>(
+export function analyzeScheduleHierarchy<T extends { wbsCode?: string; cbsCode?: string; code?: string }>(
   items: T[]
 ): HierarchyNodeMeta[] {
   if (!items || items.length === 0) return [];
-  const rawCodes = items.map((it, i) => toEnglishDigits(String(it.cbsCode ?? it.code ?? `0${i + 1}`)).trim());
+  const rawCodes = items.map((it, i) => toEnglishDigits(String(it.wbsCode || it.cbsCode || it.code || `0${i + 1}`)).trim());
 
   const shortSet = new Set<string>();
   rawCodes.forEach(c => {
@@ -183,44 +183,381 @@ const dateToDayNum = (dateStr: string | undefined, fallbackDayNum: number): numb
   return jalaliToDayNumber(p.year, p.month, p.day);
 };
 
+export interface CalendarScheduleOptions {
+  workingDays?: string[]; // e.g. ['Sat', 'Sun', 'Mon', 'Tue', 'Wed', 'Thu']
+  dailyWorkHours?: number;
+  holidays?: string[]; // YYYY/MM/DD or MM/DD
+  useIranianHolidays?: boolean;
+}
+
 /**
- * Full PMBOK / CPM Network Engine (Forward Pass, Backward Pass, Total Float, Free Float, Critical Path, Summary Rollup)
+ * Fixed Iranian national Shamsi holidays (MM/DD) commonly blocked on project calendars.
+ */
+export const DEFAULT_IRAN_FIXED_HOLIDAYS_MMDD: string[] = [
+  '01/01',
+  '01/02',
+  '01/03',
+  '01/04',
+  '01/12',
+  '01/13',
+  '03/14',
+  '03/15',
+  '11/22',
+  '12/29',
+];
+
+const WEEKDAY_KEY_ORDER = ['Sat', 'Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri'] as const;
+
+// Reference anchor: 1403/01/01 was Wednesday (index 4 in Sat=0..Fri=6).
+const ANCHOR_1403_01_01_DAYNUM = jalaliToDayNumber(1403, 1, 1);
+const ANCHOR_1403_01_01_DOW = 4; // 0=Sat, 1=Sun, 2=Mon, 3=Tue, 4=Wed, 5=Thu, 6=Fri
+
+export function getShamsiDayOfWeekFromDayNum(dayNum: number): number {
+  const diff = Math.trunc(dayNum) - ANCHOR_1403_01_01_DAYNUM;
+  return (((ANCHOR_1403_01_01_DOW + diff) % 7) + 7) % 7;
+}
+
+function buildWorkingCalendarContext(options?: CalendarScheduleOptions): {
+  active: boolean;
+  allowedDow: Set<number>;
+  exactHolidays: Set<string>;
+  recurringHolidays: Set<string>;
+} {
+  const workingDays = options?.workingDays;
+  const useIranian = Boolean(options?.useIranianHolidays);
+  const customHolidays = options?.holidays || [];
+
+  const allowedDow = new Set<number>();
+  if (workingDays && workingDays.length > 0 && workingDays.length < 7) {
+    workingDays.forEach(d => {
+      const idx = WEEKDAY_KEY_ORDER.findIndex(k => k.toLowerCase() === String(d).trim().toLowerCase());
+      if (idx >= 0) allowedDow.add(idx);
+    });
+  }
+  // If empty or all 7 selected, treat every day of week as working unless holidays apply
+  if (allowedDow.size === 0) {
+    for (let i = 0; i < 7; i++) allowedDow.add(i);
+  }
+
+  const exactHolidays = new Set<string>();
+  const recurringHolidays = new Set<string>();
+  if (useIranian) {
+    DEFAULT_IRAN_FIXED_HOLIDAYS_MMDD.forEach(mmdd => recurringHolidays.add(mmdd));
+  }
+  customHolidays.forEach(raw => {
+    const clean = toEnglishDigits(String(raw || '')).trim().replace(/-/g, '/');
+    if (/^\d{4}\/\d{2}\/\d{2}$/.test(clean)) {
+      exactHolidays.add(clean);
+    } else if (/^\d{2}\/\d{2}$/.test(clean)) {
+      recurringHolidays.add(clean);
+    }
+  });
+
+  const active = allowedDow.size < 7 || exactHolidays.size > 0 || recurringHolidays.size > 0;
+  return { active, allowedDow, exactHolidays, recurringHolidays };
+}
+
+export function isWorkingDayNum(dayNum: number, options?: CalendarScheduleOptions): boolean {
+  const ctx = buildWorkingCalendarContext(options);
+  if (!ctx.active) return true;
+  const dow = getShamsiDayOfWeekFromDayNum(dayNum);
+  if (!ctx.allowedDow.has(dow)) return false;
+  if (ctx.exactHolidays.size > 0 || ctx.recurringHolidays.size > 0) {
+    const str = dayNumberToJalali(dayNum);
+    if (ctx.exactHolidays.has(str)) return false;
+    if (ctx.recurringHolidays.has(str.slice(5))) return false;
+  }
+  return true;
+}
+
+export function snapToWorkingDayNum(
+  dayNum: number,
+  direction: 1 | -1 = 1,
+  options?: CalendarScheduleOptions
+): number {
+  const ctx = buildWorkingCalendarContext(options);
+  if (!ctx.active) return dayNum;
+  let cur = Math.trunc(dayNum);
+  for (let guard = 0; guard < 45; guard++) {
+    if (isWorkingDayNum(cur, options)) return cur;
+    cur += direction;
+  }
+  return dayNum;
+}
+
+/**
+ * Adds (or subtracts) working days to a day number.
+ * For durationDays=1, start=cur and finish=cur (inclusive single-day work) or +workingDays offset for CPM intervals.
+ */
+export function addWorkingDaysToDayNum(
+  dayNum: number,
+  workingDelta: number,
+  options?: CalendarScheduleOptions
+): number {
+  const ctx = buildWorkingCalendarContext(options);
+  const delta = Math.round(workingDelta || 0);
+  if (!ctx.active || delta === 0) return Math.trunc(dayNum) + delta;
+
+  const step = delta > 0 ? 1 : -1;
+  let remaining = Math.abs(delta);
+  let cur = Math.trunc(dayNum);
+  let guard = 0;
+  while (remaining > 0 && guard < 20000) {
+    cur += step;
+    if (isWorkingDayNum(cur, options)) {
+      remaining--;
+    }
+    guard++;
+  }
+  return cur;
+}
+
+export function diffWorkingDaysBetweenDayNums(
+  startDay: number,
+  endDay: number,
+  options?: CalendarScheduleOptions
+): number {
+  const ctx = buildWorkingCalendarContext(options);
+  const s = Math.trunc(startDay);
+  const e = Math.trunc(endDay);
+  if (e === s) return 0;
+  if (!ctx.active) return e - s;
+  const sign = e >= s ? 1 : -1;
+  const lo = Math.min(s, e);
+  const hi = Math.max(s, e);
+  let count = 0;
+  for (let d = lo; d < hi; d++) {
+    if (isWorkingDayNum(d, options)) count++;
+  }
+  return sign * count;
+}
+
+export function addWorkingDaysShamsi(
+  startDateStr: string,
+  workingDays: number,
+  options?: CalendarScheduleOptions
+): string {
+  const parsed = parseShamsiDate(startDateStr);
+  if (!parsed) return startDateStr;
+  const startDay = jalaliToDayNumber(parsed.year, parsed.month, parsed.day);
+  const target = addWorkingDaysToDayNum(startDay, workingDays, options);
+  return dayNumberToJalali(target);
+}
+
+export function diffWorkingDaysShamsi(
+  startDateStr: string,
+  endDateStr: string,
+  options?: CalendarScheduleOptions
+): number {
+  const ps = parseShamsiDate(startDateStr);
+  const pe = parseShamsiDate(endDateStr);
+  if (!ps || !pe) return 0;
+  const s = jalaliToDayNumber(ps.year, ps.month, ps.day);
+  const e = jalaliToDayNumber(pe.year, pe.month, pe.day);
+  return Math.max(0, diffWorkingDaysBetweenDayNums(s, e, options));
+}
+
+export interface ScheduleCycleResult {
+  hasCycle: boolean;
+  cyclePaths: string[];
+  involvedIndices: number[];
+}
+
+/**
+ * Detects circular dependencies (logic loops) in predecessor links using 3-color DFS.
+ */
+export function detectScheduleCycles<
+  T extends { cbsCode?: string; code?: string; activityId?: string; predecessorCodes?: string; predecessors?: string }
+>(items: T[]): ScheduleCycleResult {
+  const n = items.length;
+  if (n === 0) return { hasCycle: false, cyclePaths: [], involvedIndices: [] };
+
+  const codeToIndex = new Map<string, number>();
+  const displayCodes = items.map((it, idx) =>
+    String(it.activityId || it.cbsCode || it.code || `R${idx + 1}`).trim()
+  );
+
+  items.forEach((it, idx) => {
+    const candidates = [it.cbsCode, it.code, it.activityId];
+    candidates.forEach(raw => {
+      const clean = toEnglishDigits(String(raw || '')).trim().toLowerCase();
+      if (clean) {
+        codeToIndex.set(clean, idx);
+        const noZero = clean.replace(/^0+(?=\d)/, '');
+        if (noZero && !codeToIndex.has(noZero)) codeToIndex.set(noZero, idx);
+      }
+    });
+    if (!codeToIndex.has(String(idx + 1))) codeToIndex.set(String(idx + 1), idx);
+  });
+
+  // Graph edge: predecessor -> successor
+  const adj: number[][] = Array.from({ length: n }, () => []);
+  const selfLoops: number[] = [];
+
+  items.forEach((it, succIdx) => {
+    const predStr = it.predecessorCodes ?? it.predecessors ?? '';
+    const links = parsePredecessorString(predStr);
+    links.forEach(l => {
+      const key = toEnglishDigits(l.targetCode).trim().toLowerCase();
+      const keyNoZero = key.replace(/^0+(?=\d)/, '');
+      const predIdx = codeToIndex.get(key) ?? codeToIndex.get(keyNoZero);
+      if (predIdx === undefined) return;
+      if (predIdx === succIdx) {
+        selfLoops.push(succIdx);
+      } else {
+        adj[predIdx].push(succIdx);
+      }
+    });
+  });
+
+  const color = new Array<number>(n).fill(0); // 0=unvisited, 1=visiting, 2=visited
+  const stack: number[] = [];
+  const cycleSet = new Set<string>();
+  const involved = new Set<number>();
+
+  selfLoops.forEach(idx => {
+    involved.add(idx);
+    cycleSet.add(`${displayCodes[idx]} ← ${displayCodes[idx]} (خودارجاعی)`);
+  });
+
+  const dfs = (u: number) => {
+    color[u] = 1;
+    stack.push(u);
+    for (const v of adj[u]) {
+      if (color[v] === 1) {
+        const startPos = stack.indexOf(v);
+        if (startPos !== -1) {
+          const cycleNodes = [...stack.slice(startPos), v];
+          cycleNodes.forEach(ci => involved.add(ci));
+          const label = cycleNodes.map(ci => displayCodes[ci]).join(' ← ');
+          cycleSet.add(label);
+        }
+      } else if (color[v] === 0) {
+        dfs(v);
+      }
+    }
+    stack.pop();
+    color[u] = 2;
+  };
+
+  for (let i = 0; i < n; i++) {
+    if (color[i] === 0) dfs(i);
+  }
+
+  return {
+    hasCycle: cycleSet.size > 0,
+    cyclePaths: Array.from(cycleSet),
+    involvedIndices: Array.from(involved),
+  };
+}
+
+/**
+ * Computes leaf-only totals and rolled-up summary totals for hierarchical CBS/WBS rows
+ * to prevent double-counting parent rows alongside their children.
+ */
+export function rollupHierarchyAmounts<T extends { cbsCode?: string; code?: string }>(
+  items: T[],
+  getRawAmount: (item: T) => number
+): {
+  hierarchy: HierarchyNodeMeta[];
+  effectiveAmounts: number[];
+  leafTotal: number;
+  leafCount: number;
+  summaryCount: number;
+} {
+  const hierarchy = analyzeScheduleHierarchy(items);
+  const effectiveAmounts = items.map(it => Number(getRawAmount(it) || 0));
+  if (items.length === 0) {
+    return { hierarchy, effectiveAmounts, leafTotal: 0, leafCount: 0, summaryCount: 0 };
+  }
+
+  const maxLvl = Math.max(1, ...hierarchy.map(h => h.level));
+  for (let lvl = maxLvl; lvl >= 1; lvl--) {
+    hierarchy
+      .filter(h => h.level === lvl && !h.isLeaf && h.childIndices.length > 0)
+      .forEach(h => {
+        effectiveAmounts[h.index] = h.childIndices.reduce((sum, cIdx) => sum + effectiveAmounts[cIdx], 0);
+      });
+  }
+
+  let leafTotal = 0;
+  let leafCount = 0;
+  let summaryCount = 0;
+  hierarchy.forEach(h => {
+    if (h.isLeaf) {
+      leafTotal += effectiveAmounts[h.index];
+      leafCount++;
+    } else {
+      summaryCount++;
+    }
+  });
+
+  return { hierarchy, effectiveAmounts, leafTotal, leafCount, summaryCount };
+}
+
+/**
+ * Full PMBOK / MSP / Primavera CPM Network Engine
+ * Supports:
+ * - Forward & Backward Pass with FS/SS/FF/SF + Lag/Lead
+ * - Real Working-Day Calendar + Iranian National Holidays
+ * - True 0-day Milestones (`activityType === 'MILESTONE'` or explicit `durationDays === 0`)
+ * - Activity Constraints (`SNET`, `FNLT`, `MSO`, `MFO`)
+ * - Total Float, Free Float, Critical Path, Summary Rollup, and Circular Dependency safety
  */
 export function calculateCpmNetwork(
   items: CbsMappingItem[],
   projectStartDate: string = '1403/01/15',
   projectEndDate: string = '1403/12/29',
-  applyDatesToBaseline: boolean = false
+  applyDatesToBaseline: boolean = false,
+  calendarOptions?: CalendarScheduleOptions
 ): CbsMappingItem[] {
   if (!items || items.length === 0) return [];
   const cloned = items.map(it => ({ ...it }));
   const hierarchy = analyzeScheduleHierarchy(cloned);
+  const calCtx = buildWorkingCalendarContext(calendarOptions);
 
-  const projStartDay = dateToDayNum(projectStartDate, jalaliToDayNumber(1403, 1, 15));
+  const rawProjStartDay = dateToDayNum(projectStartDate, jalaliToDayNumber(1403, 1, 15));
+  const projStartDay = calCtx.active ? snapToWorkingDayNum(rawProjStartDay, 1, calendarOptions) : rawProjStartDay;
   const projEndDay = Math.max(projStartDay + 30, dateToDayNum(projectEndDate, projStartDay + 365));
 
   const n = cloned.length;
-  const durArr: number[] = cloned.map(it => {
-    const d = Number(it.durationDays || 0);
-    if (d > 0) return Math.round(d);
-    const diff = calculateShamsiDayDiff(it.baselineStartDate || projectStartDate, it.baselineEndDate || projectEndDate);
+  const isMilestoneArr: boolean[] = cloned.map((it, idx) => {
+    if (!hierarchy[idx].isLeaf && hierarchy[idx].childIndices.length > 0) return false;
+    if (it.activityType === 'MILESTONE') return true;
+    return typeof it.durationDays === 'number' && it.durationDays === 0;
+  });
+
+  const durArr: number[] = cloned.map((it, idx) => {
+    if (isMilestoneArr[idx]) return 0;
+    const d = Number(it.durationDays);
+    if (Number.isFinite(d) && d > 0) return Math.round(d);
+    const diff = calCtx.active
+      ? diffWorkingDaysShamsi(it.baselineStartDate || projectStartDate, it.baselineEndDate || projectEndDate, calendarOptions)
+      : calculateShamsiDayDiff(it.baselineStartDate || projectStartDate, it.baselineEndDate || projectEndDate);
     return Math.max(1, diff || 30);
   });
 
   const esArr: number[] = new Array(n).fill(projStartDay);
-  const efArr: number[] = new Array(n).fill(projStartDay + 30);
+  const efArr: number[] = new Array(n).fill(projStartDay);
   const lsArr: number[] = new Array(n).fill(projStartDay);
   const lfArr: number[] = new Array(n).fill(projEndDay);
 
-  // Code lookup map (supports both exact code and row number 1..n)
+  // Code lookup map (supports cbsCode, wbsCode, activityId, and 1-based row number)
   const codeToIndex = new Map<string, number>();
   cloned.forEach((it, idx) => {
-    const cleanCode = toEnglishDigits(String(it.cbsCode || '')).trim().toLowerCase();
-    if (cleanCode) codeToIndex.set(cleanCode, idx);
-    const noLeadingZero = cleanCode.replace(/^0+(?=\d)/, '');
-    if (noLeadingZero && !codeToIndex.has(noLeadingZero)) codeToIndex.set(noLeadingZero, idx);
+    [it.cbsCode, it.wbsCode, it.activityId].forEach(raw => {
+      const cleanCode = toEnglishDigits(String(raw || '')).trim().toLowerCase();
+      if (cleanCode) {
+        if (!codeToIndex.has(cleanCode)) codeToIndex.set(cleanCode, idx);
+        const noLeadingZero = cleanCode.replace(/^0+(?=\d)/, '');
+        if (noLeadingZero && !codeToIndex.has(noLeadingZero)) codeToIndex.set(noLeadingZero, idx);
+      }
+    });
     if (!codeToIndex.has(String(idx + 1))) codeToIndex.set(String(idx + 1), idx);
   });
+
+  const cycleInfo = detectScheduleCycles(cloned);
+  const cycleSet = new Set<number>(cycleInfo.involvedIndices);
 
   const parsedPredsPerNode: { predIdx: number; relType: PredecessorRelType; lagDays: number }[][] = cloned.map((it, idx) => {
     const links = parsePredecessorString(it.predecessorCodes);
@@ -230,47 +567,77 @@ export function calculateCpmNetwork(
       const keyNoZero = key.replace(/^0+(?=\d)/, '');
       const targetIdx = codeToIndex.get(key) ?? codeToIndex.get(keyNoZero);
       if (targetIdx !== undefined && targetIdx !== idx) {
+        // Skip back-edges inside detected cycles so CPM relaxation converges deterministically
+        if (cycleSet.has(idx) && cycleSet.has(targetIdx) && targetIdx > idx) continue;
         valid.push({ predIdx: targetIdx, relType: l.relType, lagDays: l.lagDays });
       }
     }
     return valid;
   });
 
-  // Initialize ES/EF for leaf nodes from either baselineStartDate (if no predecessors) or projectStartDate
+  const addDur = (dayNum: number, delta: number): number =>
+    calCtx.active ? addWorkingDaysToDayNum(dayNum, delta, calendarOptions) : dayNum + delta;
+
+  const snapFwd = (dayNum: number): number =>
+    calCtx.active ? snapToWorkingDayNum(dayNum, 1, calendarOptions) : dayNum;
+
+  const snapBack = (dayNum: number): number =>
+    calCtx.active ? snapToWorkingDayNum(dayNum, -1, calendarOptions) : dayNum;
+
+  // Initialize ES/EF for leaf nodes from baselineStartDate (if no predecessors) or projectStartDate
   for (let i = 0; i < n; i++) {
     const hasPreds = parsedPredsPerNode[i].length > 0;
     const manualStart = dateToDayNum(cloned[i].baselineStartDate, projStartDay);
-    esArr[i] = hasPreds ? projStartDay : Math.max(projStartDay, manualStart);
-    efArr[i] = esArr[i] + Math.max(1, durArr[i]);
+    let initEs = hasPreds ? projStartDay : Math.max(projStartDay, manualStart);
+
+    // Apply forward constraints (SNET / MSO)
+    const cType = cloned[i].constraintType;
+    const cDateNum = cloned[i].constraintDate ? dateToDayNum(cloned[i].constraintDate, -1) : -1;
+    if (cDateNum > 0 && (cType === 'SNET' || cType === 'MSO')) {
+      initEs = Math.max(initEs, cDateNum);
+    }
+
+    initEs = snapFwd(initEs);
+    esArr[i] = initEs;
+    efArr[i] = durArr[i] === 0 ? initEs : addDur(initEs, durArr[i]);
   }
 
-  // Forward Pass (Iterative relaxation up to n passes to handle any ordering)
-  for (let pass = 0; pass < Math.min(n + 2, 40); pass++) {
+  // Forward Pass
+  for (let pass = 0; pass < Math.min(n + 2, 50); pass++) {
     let changed = false;
     for (let i = 0; i < n; i++) {
-      if (!hierarchy[i].isLeaf && hierarchy[i].childIndices.length > 0) continue; // Summary rolled up after leaves
+      if (!hierarchy[i].isLeaf && hierarchy[i].childIndices.length > 0) continue;
       const preds = parsedPredsPerNode[i];
       if (preds.length === 0) continue;
 
       let maxEs = projStartDay;
-      const d = Math.max(1, durArr[i]);
+      const d = durArr[i];
       for (const p of preds) {
         const pEs = esArr[p.predIdx];
         const pEf = efArr[p.predIdx];
         let candidateEs = projStartDay;
         if (p.relType === 'FS') {
-          candidateEs = pEf + p.lagDays;
+          candidateEs = addDur(pEf, p.lagDays);
         } else if (p.relType === 'SS') {
-          candidateEs = pEs + p.lagDays;
+          candidateEs = addDur(pEs, p.lagDays);
         } else if (p.relType === 'FF') {
-          candidateEs = pEf + p.lagDays - d;
+          const targetEf = addDur(pEf, p.lagDays);
+          candidateEs = d === 0 ? targetEf : addDur(targetEf, -d);
         } else if (p.relType === 'SF') {
-          candidateEs = pEs + p.lagDays - d;
+          const targetEf = addDur(pEs, p.lagDays);
+          candidateEs = d === 0 ? targetEf : addDur(targetEf, -d);
         }
         if (candidateEs > maxEs) maxEs = candidateEs;
       }
 
-      const newEf = maxEs + d;
+      const cType = cloned[i].constraintType;
+      const cDateNum = cloned[i].constraintDate ? dateToDayNum(cloned[i].constraintDate, -1) : -1;
+      if (cDateNum > 0 && (cType === 'SNET' || cType === 'MSO')) {
+        maxEs = Math.max(maxEs, cDateNum);
+      }
+
+      maxEs = snapFwd(maxEs);
+      const newEf = d === 0 ? maxEs : addDur(maxEs, d);
       if (maxEs !== esArr[i] || newEf !== efArr[i]) {
         esArr[i] = maxEs;
         efArr[i] = newEf;
@@ -290,13 +657,15 @@ export function calculateCpmNetwork(
         const minChildEs = Math.min(...cIndices.map(cIdx => esArr[cIdx]));
         const maxChildEf = Math.max(...cIndices.map(cIdx => efArr[cIdx]));
         esArr[h.index] = minChildEs;
-        efArr[h.index] = Math.max(minChildEs + 1, maxChildEf);
-        durArr[h.index] = Math.max(1, efArr[h.index] - esArr[h.index]);
+        efArr[h.index] = Math.max(minChildEs, maxChildEf);
+        durArr[h.index] = calCtx.active
+          ? Math.max(0, diffWorkingDaysBetweenDayNums(esArr[h.index], efArr[h.index], calendarOptions))
+          : Math.max(0, efArr[h.index] - esArr[h.index]);
       });
   }
 
   // Project network finish day (max EF across all nodes)
-  const networkMaxEf = Math.max(projStartDay + 1, ...efArr);
+  const networkMaxEf = Math.max(projStartDay, ...efArr);
 
   // Build Successors list for Backward Pass
   const successorsPerNode: { succIdx: number; relType: PredecessorRelType; lagDays: number }[][] = Array.from(
@@ -315,39 +684,55 @@ export function calculateCpmNetwork(
     });
   });
 
-  // Initialize LS/LF
+  // Initialize LS/LF (applying FNLT / MFO constraints)
   for (let i = 0; i < n; i++) {
-    lfArr[i] = networkMaxEf;
-    lsArr[i] = lfArr[i] - Math.max(1, durArr[i]);
+    let initLf = networkMaxEf;
+    const cType = cloned[i].constraintType;
+    const cDateNum = cloned[i].constraintDate ? dateToDayNum(cloned[i].constraintDate, -1) : -1;
+    if (cDateNum > 0 && (cType === 'FNLT' || cType === 'MFO')) {
+      initLf = Math.min(initLf, cDateNum);
+    }
+    initLf = snapBack(initLf);
+    lfArr[i] = initLf;
+    lsArr[i] = durArr[i] === 0 ? initLf : addDur(initLf, -durArr[i]);
   }
 
-  // Backward Pass (Iterative relaxation)
-  for (let pass = 0; pass < Math.min(n + 2, 40); pass++) {
+  // Backward Pass
+  for (let pass = 0; pass < Math.min(n + 2, 50); pass++) {
     let changed = false;
     for (let i = n - 1; i >= 0; i--) {
       if (!hierarchy[i].isLeaf && hierarchy[i].childIndices.length > 0) continue;
       const succs = successorsPerNode[i];
       if (succs.length === 0) continue;
 
-      let minLf = networkMaxEf;
-      const d = Math.max(1, durArr[i]);
+      let minLf = lfArr[i];
+      const d = durArr[i];
       for (const s of succs) {
         const sLs = lsArr[s.succIdx];
         const sLf = lfArr[s.succIdx];
         let candidateLf = networkMaxEf;
         if (s.relType === 'FS') {
-          candidateLf = sLs - s.lagDays;
+          candidateLf = addDur(sLs, -s.lagDays);
         } else if (s.relType === 'SS') {
-          candidateLf = sLs - s.lagDays + d;
+          const targetLs = addDur(sLs, -s.lagDays);
+          candidateLf = d === 0 ? targetLs : addDur(targetLs, d);
         } else if (s.relType === 'FF') {
-          candidateLf = sLf - s.lagDays;
+          candidateLf = addDur(sLf, -s.lagDays);
         } else if (s.relType === 'SF') {
-          candidateLf = sLf - s.lagDays + d;
+          const targetLs = addDur(sLf, -s.lagDays);
+          candidateLf = d === 0 ? targetLs : addDur(targetLs, d);
         }
         if (candidateLf < minLf) minLf = candidateLf;
       }
 
-      const newLs = minLf - d;
+      const cType = cloned[i].constraintType;
+      const cDateNum = cloned[i].constraintDate ? dateToDayNum(cloned[i].constraintDate, -1) : -1;
+      if (cDateNum > 0 && (cType === 'FNLT' || cType === 'MFO')) {
+        minLf = Math.min(minLf, cDateNum);
+      }
+
+      minLf = snapBack(minLf);
+      const newLs = d === 0 ? minLf : addDur(minLf, -d);
       if (minLf !== lfArr[i] || newLs !== lsArr[i]) {
         lfArr[i] = minLf;
         lsArr[i] = newLs;
@@ -357,7 +742,7 @@ export function calculateCpmNetwork(
     if (!changed) break;
   }
 
-  // Roll up Summary LS/LF & Float from children
+  // Roll up Summary LS/LF from children
   for (let lvl = maxLvl; lvl >= 1; lvl--) {
     hierarchy
       .filter(h => h.level === lvl && h.childIndices.length > 0)
@@ -371,16 +756,21 @@ export function calculateCpmNetwork(
 
   // Compute Total Float, Free Float, Critical Path, and Format Dates
   for (let i = 0; i < n; i++) {
-    const tf = Math.max(0, lfArr[i] - efArr[i]);
+    const rawTf = calCtx.active
+      ? diffWorkingDaysBetweenDayNums(efArr[i], lfArr[i], calendarOptions)
+      : lfArr[i] - efArr[i];
+    const tf = rawTf; // Allow negative float if FNLT/MFO constraint violated!
     const succs = successorsPerNode[i];
-    let ff = tf;
+    let ff = Math.max(0, tf);
     if (succs.length > 0) {
       const minSuccDiff = Math.min(
         ...succs.map(s => {
-          if (s.relType === 'FS') return esArr[s.succIdx] - s.lagDays - efArr[i];
-          if (s.relType === 'SS') return esArr[s.succIdx] - s.lagDays - esArr[i];
-          if (s.relType === 'FF') return efArr[s.succIdx] - s.lagDays - efArr[i];
-          return efArr[s.succIdx] - s.lagDays - esArr[i];
+          const calcDiff = (a: number, b: number) =>
+            calCtx.active ? diffWorkingDaysBetweenDayNums(b, a, calendarOptions) : a - b;
+          if (s.relType === 'FS') return calcDiff(esArr[s.succIdx], addDur(efArr[i], s.lagDays));
+          if (s.relType === 'SS') return calcDiff(esArr[s.succIdx], addDur(esArr[i], s.lagDays));
+          if (s.relType === 'FF') return calcDiff(efArr[s.succIdx], addDur(efArr[i], s.lagDays));
+          return calcDiff(efArr[s.succIdx], addDur(esArr[i], s.lagDays));
         })
       );
       ff = Math.max(0, minSuccDiff);
@@ -391,15 +781,23 @@ export function calculateCpmNetwork(
     const lsStr = dayNumberToJalali(lsArr[i]);
     const lfStr = dayNumberToJalali(lfArr[i]);
 
+    const isSummary = !hierarchy[i].isLeaf && hierarchy[i].childIndices.length > 0;
     const hasChildCritical =
-      hierarchy[i].childIndices.length > 0 &&
-      hierarchy[i].childIndices.some(cIdx => Math.max(0, lfArr[cIdx] - efArr[cIdx]) <= 0);
+      isSummary &&
+      hierarchy[i].childIndices.some(cIdx => {
+        const cTf = calCtx.active
+          ? diffWorkingDaysBetweenDayNums(efArr[cIdx], lfArr[cIdx], calendarOptions)
+          : lfArr[cIdx] - efArr[cIdx];
+        return cTf <= 0;
+      });
 
-    const isCritical = hierarchy[i].childIndices.length > 0 ? hasChildCritical : tf <= 0;
+    const isCritical = isSummary ? hasChildCritical : tf <= 0;
 
     cloned[i] = {
       ...cloned[i],
       durationDays: durArr[i],
+      activityType: isMilestoneArr[i] ? 'MILESTONE' : (cloned[i].activityType || 'NORMAL'),
+      isSummary,
       earlyStartDate: esStr,
       earlyFinishDate: efStr,
       lateStartDate: lsStr,
@@ -1484,17 +1882,75 @@ export function calculateWbsActualProgressFromMetres(
   projectId: string
 ): PlanningActivity[] {
   const safeActs = (Array.isArray(activities) ? activities : []).filter((a): a is PlanningActivity => Boolean(a && typeof a === 'object'));
+  const pid = String(projectId || '').trim();
   const projEsts = (Array.isArray(estimates) ? estimates : [])
-    .filter((e): e is EstimateItem => Boolean(e && typeof e === 'object') && String(e.projectId || '').trim() === String(projectId || '').trim());
-  const projMetres = (Array.isArray(metres) ? metres : [])
-    .filter((m): m is MetreRow => Boolean(m && typeof m === 'object') && String(m.projectId || '').trim() === String(projectId || '').trim() && !m.isArchived);
+    .filter((e): e is EstimateItem => Boolean(e && typeof e === 'object') && String(e.projectId || '').trim() === pid);
+
+  // Strictly gate Planning/WBS actual progress to Employer-approved / finalized minutes only
+  // (exclude DRAFT, IN_REVIEW, APPROVED_INTERNAL, SENT_TO_CONSULTANT, APPROVED_BY_CONSULTANT, SENT_TO_EMPLOYER, REJECTED, archived, superseded)
+  const minuteStatusById = new Map<string, { invalid: boolean }>();
+  try {
+    const rawMins = typeof localStorage !== 'undefined' ? localStorage.getItem('hamyar_minutes') : null;
+    const parsedMins = rawMins ? JSON.parse(rawMins) : [];
+    if (Array.isArray(parsedMins)) {
+      parsedMins.forEach((min: any) => {
+        if (!min || !min.id) return;
+        const st = String(min.status || '').trim().toUpperCase();
+        const isEmployerApproved =
+          Boolean(min.isFinalFrozen) ||
+          st === 'APPROVED_BY_EMPLOYER' ||
+          st === 'APPROVED_FINAL' ||
+          st === 'FINAL_APPROVED' ||
+          st === 'APPROVED' ||
+          st === 'تایید نهایی کارفرما' ||
+          st === 'تایید نهایی' ||
+          st === 'مصوب';
+        const invalid = Boolean(min.isArchived || min.isSuperseded === true || !isEmployerApproved);
+        minuteStatusById.set(String(min.id), { invalid });
+      });
+    }
+  } catch {
+    // ignore storage read error
+  }
+
+  let projCbsNodes: any[] = [];
+  try {
+    const rawNodes = typeof localStorage !== 'undefined' ? localStorage.getItem('hamyar_cbs_nodes') : null;
+    const parsedNodes = rawNodes ? JSON.parse(rawNodes) : [];
+    if (Array.isArray(parsedNodes)) {
+      projCbsNodes = parsedNodes.filter(
+        (n: any) => n && !n.isArchived && (!n.projectId || String(n.projectId).trim() === pid),
+      );
+    }
+  } catch {
+    // ignore storage read error
+  }
+
+  const cbsNodeById = new Map<string, any>();
+  const cbsNodeByCode = new Map<string, any>();
+  projCbsNodes.forEach((n: any) => {
+    if (n.id) cbsNodeById.set(String(n.id), n);
+    const norm = toEnglishDigits(String(n.code || '')).trim().toLowerCase();
+    if (norm) cbsNodeByCode.set(norm, n);
+  });
+
+  const projMetres = (Array.isArray(metres) ? metres : []).filter((m): m is MetreRow => {
+    if (!m || typeof m !== 'object') return false;
+    if (String(m.projectId || '').trim() !== pid) return false;
+    if (m.isArchived) return false;
+    if (m.minuteId && minuteStatusById.get(String(m.minuteId))?.invalid) return false;
+    return true;
+  });
 
   if (projEsts.length === 0 && projMetres.length === 0) return safeActs;
 
   // Map each BOQ item code -> { estimatedAmount, executedAmount }
   const codeStats = new Map<string, { estAmt: number; execAmt: number; chapter: string; disc: string }>();
-  // Also track explicit WBS code executed amounts from Metre rows tagged with `wbsCode`
+  // Track explicit WBS/CBS node progress and executed amounts directly from Metre rows
   const explicitWbsExecMap = new Map<string, number>();
+  const explicitCbsPctMap = new Map<string, number>();
+  const explicitCbsQtyMap = new Map<string, number>();
+  const explicitCbsAmtMap = new Map<string, number>();
 
   projEsts.forEach(est => {
     const clean = toEnglishDigits(String(est.code || est.itemCode || '')).trim();
@@ -1510,6 +1966,7 @@ export function calculateWbsActualProgressFromMetres(
 
   projMetres.forEach(m => {
     const clean = toEnglishDigits(String(m.itemCode || '')).trim();
+    const normCodeLower = clean.toLowerCase();
     const cQty = m.contractorTotal !== undefined ? m.contractorTotal : m.partialTotal;
     const consQty = m.consultantTotal !== undefined ? m.consultantTotal : cQty;
     const empQty = m.employerTotal !== undefined ? m.employerTotal : consQty;
@@ -1518,8 +1975,66 @@ export function calculateWbsActualProgressFromMetres(
     const estMatch = clean
       ? projEsts.find(e => toEnglishDigits(String(e.code || '')).trim() === clean)
       : undefined;
-    const uPrice = Number(m.unitPrice || estMatch?.unitPrice || 0);
-    const execAmt = Math.round(finalQty * uPrice);
+    const matchedCbs =
+      (m.cbsNodeId ? cbsNodeById.get(String(m.cbsNodeId)) : undefined) ||
+      (normCodeLower ? cbsNodeByCode.get(normCodeLower) : undefined);
+
+    const matchedCbsBudget = matchedCbs
+      ? Number(matchedCbs.budget ?? matchedCbs.totalPrice ?? 0) ||
+        (Number(matchedCbs.quantity || 0) * Number(matchedCbs.unitPrice || 0))
+      : 0;
+
+    const unitStr = String(m.unit || matchedCbs?.unit || '').trim();
+    const isPctBasis =
+      m.cbsEntryBasis === 'PERCENT' ||
+      unitStr === 'درصد' ||
+      unitStr === '%' ||
+      unitStr === '٪';
+
+    let uPrice = Number(m.unitPrice || estMatch?.unitPrice || 0);
+    if (uPrice <= 0 && matchedCbs) {
+      if (isPctBasis && matchedCbsBudget > 0) {
+        uPrice = matchedCbsBudget / 100;
+      } else if (Number(matchedCbs.unitPrice || 0) > 0) {
+        uPrice = Number(matchedCbs.unitPrice);
+      } else if (matchedCbsBudget > 0 && Number(matchedCbs.quantity || 0) > 0) {
+        uPrice = matchedCbsBudget / Number(matchedCbs.quantity);
+      }
+    }
+
+    const execAmt = isPctBasis && matchedCbsBudget > 0 && Number(m.unitPrice || 0) <= 0
+      ? Math.round((finalQty / 100) * matchedCbsBudget)
+      : Math.round(finalQty * uPrice);
+
+    const cbsKeys = Array.from(
+      new Set(
+        [
+          m.cbsNodeId ? String(m.cbsNodeId).trim().toLowerCase() : '',
+          matchedCbs?.id ? String(matchedCbs.id).trim().toLowerCase() : '',
+          normCodeLower,
+          matchedCbs?.code ? toEnglishDigits(String(matchedCbs.code)).trim().toLowerCase() : '',
+        ].filter(Boolean),
+      ),
+    );
+
+    if (matchedCbs || m.cbsNodeId || m.cbsEntryBasis) {
+      cbsKeys.forEach((ck) => {
+        explicitCbsAmtMap.set(ck, (explicitCbsAmtMap.get(ck) || 0) + execAmt);
+        if (isPctBasis) {
+          explicitCbsPctMap.set(ck, (explicitCbsPctMap.get(ck) || 0) + finalQty);
+          const targetQ = Number(matchedCbs?.quantity || 0);
+          if (targetQ > 0) {
+            explicitCbsQtyMap.set(ck, (explicitCbsQtyMap.get(ck) || 0) + (finalQty / 100) * targetQ);
+          }
+        } else {
+          explicitCbsQtyMap.set(ck, (explicitCbsQtyMap.get(ck) || 0) + finalQty);
+          const targetQ = Number(matchedCbs?.quantity || 0);
+          if (targetQ > 0) {
+            explicitCbsPctMap.set(ck, (explicitCbsPctMap.get(ck) || 0) + (finalQty / targetQ) * 100);
+          }
+        }
+      });
+    }
 
     const rawWbsCode = m.wbsCode !== undefined && m.wbsCode !== null ? String(m.wbsCode).trim() : '';
     if (rawWbsCode) {
@@ -1532,16 +2047,100 @@ export function calculateWbsActualProgressFromMetres(
     const ch = digits.length >= 2 ? digits.slice(0, 2) : '01';
     const disc = m.discipline || estMatch?.discipline || 'CIVIL';
 
-    const prev = codeStats.get(clean) || { estAmt: uPrice * Math.max(1, finalQty), execAmt: 0, chapter: ch, disc };
+    const fallbackEstAmt = matchedCbsBudget > 0 ? matchedCbsBudget : uPrice * Math.max(1, finalQty);
+    const prev = codeStats.get(clean) || { estAmt: fallbackEstAmt, execAmt: 0, chapter: ch, disc };
     prev.execAmt += execAmt;
     codeStats.set(clean, prev);
   });
 
   return safeActs.map(act => {
-    if (String(act.projectId || '').trim() !== String(projectId || '').trim()) return act;
+    if (String(act.projectId || '').trim() !== pid) return act;
 
     const cleanActCode = toEnglishDigits(String(act.code || '')).trim();
+    const linkedContractCode = toEnglishDigits(String((act as any).linkedContractCode || '')).trim();
     const mapped = Array.isArray(act.mappedBoqCodes) ? act.mappedBoqCodes.filter(Boolean) : [];
+    const normalizedMappedCodes = mapped
+      .map((c) => toEnglishDigits(String(c)).trim().toLowerCase())
+      .filter(Boolean);
+
+    const actLookupKeys = Array.from(
+      new Set(
+        [
+          act.cbsNodeId ? String(act.cbsNodeId).trim().toLowerCase() : '',
+          linkedContractCode ? linkedContractCode.toLowerCase() : '',
+          ...normalizedMappedCodes,
+          act.id ? String(act.id).trim().toLowerCase() : '',
+          cleanActCode.toLowerCase(),
+        ].filter(Boolean),
+      ),
+    );
+
+    // 0. Check direct CBS package linkage first (cbsNodeId / linkedContractCode / mappedBoqCodes / CBS code)
+    let matchedCbsPct: number | undefined;
+    let matchedCbsQty = 0;
+    let matchedCbsExecAmt = 0;
+    for (const ak of actLookupKeys) {
+      const pVal = explicitCbsPctMap.get(ak);
+      const qVal = explicitCbsQtyMap.get(ak);
+      const aVal = explicitCbsAmtMap.get(ak);
+      if (pVal !== undefined && pVal !== 0) {
+        matchedCbsPct = matchedCbsPct !== undefined ? Math.max(matchedCbsPct, pVal) : pVal;
+      }
+      if (qVal !== undefined && qVal > matchedCbsQty) matchedCbsQty = qVal;
+      if (aVal !== undefined && aVal > matchedCbsExecAmt) matchedCbsExecAmt = aVal;
+    }
+
+    const actCbsNode =
+      (act.cbsNodeId ? cbsNodeById.get(String(act.cbsNodeId)) : undefined) ||
+      (linkedContractCode ? cbsNodeByCode.get(linkedContractCode.toLowerCase()) : undefined) ||
+      (normalizedMappedCodes.length === 1 ? cbsNodeByCode.get(normalizedMappedCodes[0]) : undefined) ||
+      (cleanActCode ? cbsNodeByCode.get(cleanActCode.toLowerCase()) : undefined);
+    const actBudget =
+      Number(act.allocatedAmount || 0) ||
+      Number(actCbsNode?.budget ?? actCbsNode?.totalPrice ?? 0) ||
+      (Number(act.totalQuantity || actCbsNode?.quantity || 0) * Number(act.unitPrice || actCbsNode?.unitPrice || 0));
+
+    if (matchedCbsPct !== undefined || matchedCbsExecAmt > 0 || matchedCbsQty > 0) {
+      let cbsPct = 0;
+      if (matchedCbsPct !== undefined && matchedCbsPct > 0) {
+        cbsPct = matchedCbsPct;
+      } else if (actBudget > 0 && matchedCbsExecAmt > 0) {
+        cbsPct = (matchedCbsExecAmt / actBudget) * 100;
+      } else if (Number(act.totalQuantity || 0) > 0 && matchedCbsQty > 0) {
+        cbsPct = (matchedCbsQty / Number(act.totalQuantity)) * 100;
+      }
+      const clampedPct = Math.min(100, Math.max(0, Number(cbsPct.toFixed(2))));
+      if (clampedPct > 0 || matchedCbsQty > 0) {
+        const nextStatus: PlanningActivity['status'] =
+          clampedPct >= 100
+            ? 'COMPLETED'
+            : clampedPct > 0
+              ? clampedPct < (act.plannedProgress || 0) - 5
+                ? 'DELAYED'
+                : 'IN_PROGRESS'
+              : act.status;
+        return {
+          ...act,
+          actualProgress: clampedPct,
+          executedQuantity: matchedCbsQty > 0 ? Math.round(matchedCbsQty * 1000) / 1000 : act.executedQuantity,
+          status: nextStatus,
+        };
+      }
+    }
+
+    // For CBS-structured projects or explicitly CBS-linked activities with zero approved metres,
+    // reset to 0% rather than leaking progress from unrelated packages via chapter-code guessing.
+    const isCbsStructuredProject = projCbsNodes.length > 0;
+    const hasExplicitCbsLink = Boolean(act.cbsNodeId || linkedContractCode || actCbsNode);
+    if (isCbsStructuredProject && hasExplicitCbsLink) {
+      return {
+        ...act,
+        actualProgress: 0,
+        executedQuantity: 0,
+        status: act.status === 'COMPLETED' ? 'NOT_STARTED' : act.status,
+      };
+    }
+
     let matchedEst = 0;
     let matchedExec = 0;
 
@@ -1563,9 +2162,9 @@ export function calculateWbsActualProgressFromMetres(
       }
     } else if (explicitExec > 0) {
       matchedExec = explicitExec;
-      matchedEst = Number(act.allocatedAmount || 0) || explicitExec;
-    } else {
-      // 3. Fallback: match by chapter code in act.code (e.g. "01.02" -> chapter "02")
+      matchedEst = actBudget || explicitExec;
+    } else if (!isCbsStructuredProject) {
+      // 3. Fallback (Fehrast-Baha only): match by chapter code in act.code (e.g. "01.02" -> chapter "02")
       const parts = cleanActCode.split(/[.\-/_]+/);
       const candidateCh = parts[parts.length - 1].padStart(2, '0');
       codeStats.forEach((st, itemCode) => {

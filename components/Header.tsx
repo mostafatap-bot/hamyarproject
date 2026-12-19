@@ -1,32 +1,30 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, lazy, Suspense } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import {
   Bell,
   Search,
   Settings,
-  Menu,
+  PanelRight,
   Moon,
   Sun,
-  Palette,
-  Database,
-  Download,
-  Upload,
-  RotateCcw,
-  Server,
-  X,
-  Check,
-  ShieldCheck,
-  Sliders,
   Command,
   ArrowLeft,
   Maximize2,
   Minimize2,
   Briefcase,
   LayoutDashboard,
+  ChevronLeft,
+  Home,
+  Lock,
+  LogOut,
+  Building2,
 } from 'lucide-react';
 import { NAV_ITEMS } from '../constants';
 import { SystemAdminService } from '../services/systemAdminService';
+import { HRService } from '../services/hrService';
 import { NotificationService } from '../services/notificationService';
 import { Notification } from '../types';
+import { OrganizationType } from '../systemAdminTypes';
 import {
   applyThemeColor,
   getSavedThemeColor,
@@ -39,15 +37,31 @@ import {
   MacOSSystemPreferences,
   subscribeActiveModalOpen,
 } from '../src/utils/theme';
-import SystemSettingsModal from './SystemSettingsModal';
-import { DatabaseServerManagerModal, DatabaseModalTab } from './admin/DatabaseServerManagerModal';
+import type { DatabaseModalTab } from './admin/DatabaseServerManagerModal';
 import { DatabaseBackupService, DbStatusInfo } from '../services/databaseBackupService';
+import { preloadAppModuleByTab } from '../src/utils/appModuleLoader';
+
+const SystemSettingsModal = lazy(() => import('./SystemSettingsModal'));
+const DatabaseServerManagerModal = lazy(() =>
+  import('./admin/DatabaseServerManagerModal').then((m) => ({
+    default: m.DatabaseServerManagerModal,
+  }))
+);
+import {
+  MODAL_CONTENT_VARIANTS,
+  MODAL_OVERLAY_VARIANTS,
+  BUTTON_TAP_EFFECT,
+  SPRING_UNIFIED,
+} from './ui/MotionPrimitives';
+import { Badge } from './ui/Badge';
 
 interface HeaderProps {
   activeTab: string;
   onMenuClick: () => void;
   onTabChange?: (tab: string) => void;
   onOpenNotificationCenter?: () => void;
+  isSidebarOpen?: boolean;
+  onLogout?: () => void;
 }
 
 export default function Header({
@@ -55,51 +69,174 @@ export default function Header({
   onMenuClick,
   onTabChange,
   onOpenNotificationCenter,
+  onLogout,
 }: HeaderProps) {
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showDatabaseModal, setShowDatabaseModal] = useState(false);
   const [showSpotlight, setShowSpotlight] = useState(false);
   const [spotlightQuery, setSpotlightQuery] = useState('');
   const [dbInitialTab, setDbInitialTab] = useState<DatabaseModalTab>('BACKUP');
-  const [dbStatus, setDbStatus] = useState<DbStatusInfo>(() => DatabaseBackupService.getCurrentDbStatus());
+  const [dbStatus, setDbStatus] = useState<DbStatusInfo>(() =>
+    DatabaseBackupService.getCurrentDbStatus()
+  );
   const [themeColor, setThemeColor] = useState(() => getSavedThemeColor());
-  const [macosPrefs, setMacosPrefs] = useState<MacOSSystemPreferences>(() => getMacOSPreferences());
+  const [macosPrefs, setMacosPrefs] = useState<MacOSSystemPreferences>(() =>
+    getMacOSPreferences()
+  );
   const [isFormOrModalOpen, setIsFormOrModalOpen] = useState(false);
   const [isHoveringTop, setIsHoveringTop] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [showUserMenu, setShowUserMenu] = useState(false);
+  const userMenuRef = useRef<HTMLDivElement | null>(null);
 
-  const getProjectTitle = (selectedId: string): string => {
+  const [userProfile, setUserProfile] = useState<{
+    fullName: string;
+    position: string;
+    orgName: string;
+    orgTypeLabel?: string;
+    avatar?: string;
+  }>({
+    fullName: 'کاربر سامانه',
+    position: '',
+    orgName: '',
+  });
+
+  const getProjectSummary = (selectedId: string): { title: string; statusBadge: string } => {
     try {
       const raw = localStorage.getItem('hamyar_projects');
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed) && parsed.length > 0) {
           const match = parsed.find((p: any) => String(p.id) === String(selectedId));
-          if (match) return match.title || match.name || 'پروژه فعال';
+          if (match) {
+            const statusBadge =
+              match.approvalStatus === 'PENDING_APPROVAL'
+                ? 'در انتظار تأیید'
+                : match.approvalStatus === 'REJECTED'
+                  ? 'ردشده'
+                  : match.status === 'ARCHIVED'
+                    ? 'بایگانی'
+                    : '';
+            return { title: match.title || match.name || 'پروژه فعال', statusBadge };
+          }
         }
       }
       const projects = SystemAdminService.getProjects();
       const matched = projects.find((p) => String(p.id) === String(selectedId));
-      if (matched) return matched.name || (matched as any).title || 'پروژه فعال';
-      if (projects.length > 0) return projects[0].name || (projects[0] as any).title || 'پروژه فعال';
-      return 'پروژه فعال';
+      if (matched) return { title: matched.name || (matched as any).title || 'پروژه فعال', statusBadge: '' };
+      if (projects.length > 0)
+        return { title: projects[0].name || (projects[0] as any).title || 'پروژه فعال', statusBadge: '' };
+      return { title: 'پروژه فعال', statusBadge: '' };
     } catch {
-      return 'پروژه فعال';
+      return { title: 'پروژه فعال', statusBadge: '' };
     }
   };
+
+  const getProjectTitle = (selectedId: string): string => getProjectSummary(selectedId).title;
 
   const [activeProjectTitle, setActiveProjectTitle] = useState<string>(() => {
     const selectedId = localStorage.getItem('hamyar_selected_project_id') || '1';
     return getProjectTitle(selectedId);
   });
+  const [activeProjectStatusBadge, setActiveProjectStatusBadge] = useState<string>(() => {
+    const selectedId = localStorage.getItem('hamyar_selected_project_id') || '1';
+    return getProjectSummary(selectedId).statusBadge;
+  });
+
+  useEffect(() => {
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (userMenuRef.current && !userMenuRef.current.contains(e.target as Node)) {
+        setShowUserMenu(false);
+      }
+    };
+    if (showUserMenu) {
+      document.addEventListener('mousedown', handleOutsideClick);
+    }
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, [showUserMenu]);
+
+  useEffect(() => {
+    const getOrgTypeLabel = (type?: OrganizationType) => {
+      switch (type) {
+        case OrganizationType.EMPLOYER:
+          return 'کارفرما';
+        case OrganizationType.CONSULTANT:
+          return 'دستگاه نظارت / مشاور';
+        case OrganizationType.CONTRACTOR:
+          return 'پیمانکار';
+        default:
+          return '';
+      }
+    };
+
+    const loadProfile = () => {
+      const role = sessionStorage.getItem('user_role') || localStorage.getItem('user_role');
+      const username = (
+        localStorage.getItem('current_username') ||
+        sessionStorage.getItem('current_username') ||
+        ''
+      ).trim();
+      const allPersonnel = HRService.getPersonnelList();
+
+      if (role === 'SYSTEM_ADMIN') {
+        const adminPersonnel = allPersonnel.find(
+          (p) => p.userId === 'admin' || p.personnelCode?.toLowerCase() === 'admin'
+        );
+        setUserProfile({
+          fullName: adminPersonnel?.fullName || 'مدیر کل سامانه',
+          position: adminPersonnel?.jobTitle || adminPersonnel?.jobLevel || 'راهبر کل سیستم',
+          orgName: 'مدیریت مرکزی همیار پروژه',
+          orgTypeLabel: 'مدیر سیستم',
+          avatar: adminPersonnel?.photo,
+        });
+        return;
+      }
+
+      const current = SystemAdminService.getCurrentUser();
+      const users = SystemAdminService.getUsers();
+      const user =
+        current ||
+        users.find((u) => u.username.trim().toLowerCase() === username.toLowerCase());
+
+      if (user) {
+        const profile = HRService.getUserHRProfile(user);
+        const orgs = SystemAdminService.getOrganizations();
+        const org =
+          profile.organization || orgs.find((o) => o.id === (profile.orgId || user.orgId));
+        setUserProfile({
+          fullName: (profile.fullName || user.fullName || user.username).trim(),
+          position: (profile.jobTitle || user.jobTitle || profile.jobLevel || 'کاربر سامانه').trim(),
+          orgName: org?.name || '',
+          orgTypeLabel: getOrgTypeLabel(org?.type || profile.orgType),
+          avatar: profile.photo || user.avatar,
+        });
+      }
+    };
+
+    loadProfile();
+    window.addEventListener('user-changed', loadProfile);
+    window.addEventListener('users-updated', loadProfile);
+    window.addEventListener('hr-personnel-updated', loadProfile);
+    window.addEventListener('orgs-updated', loadProfile);
+    return () => {
+      window.removeEventListener('user-changed', loadProfile);
+      window.removeEventListener('users-updated', loadProfile);
+      window.removeEventListener('hr-personnel-updated', loadProfile);
+      window.removeEventListener('orgs-updated', loadProfile);
+    };
+  }, []);
 
   useEffect(() => {
     const updateActiveProject = (e?: Event) => {
       try {
         const customEvent = e as CustomEvent<{ projectId: string }>;
         const selectedId =
-          customEvent?.detail?.projectId || localStorage.getItem('hamyar_selected_project_id') || '1';
-        setActiveProjectTitle(getProjectTitle(selectedId));
+          customEvent?.detail?.projectId ||
+          localStorage.getItem('hamyar_selected_project_id') ||
+          '1';
+        const summary = getProjectSummary(selectedId);
+        setActiveProjectTitle(summary.title);
+        setActiveProjectStatusBadge(summary.statusBadge);
       } catch (err) {
         console.error('Error updating active project in Header', err);
       }
@@ -109,6 +246,7 @@ export default function Header({
 
     window.addEventListener('project-changed', updateActiveProject);
     window.addEventListener('projects-updated', updateActiveProject);
+    window.addEventListener('contract-governance-updated', updateActiveProject);
     window.addEventListener('storage', updateActiveProject);
 
     const handleOpenDbModal = (e?: Event) => {
@@ -185,7 +323,6 @@ export default function Header({
     };
   }, []);
 
-  // Observe whether any data entry form or modal is open using the shared lightweight observer
   useEffect(() => {
     const unsubscribe = subscribeActiveModalOpen((openModalFound) => {
       setIsFormOrModalOpen((prev) => {
@@ -228,8 +365,8 @@ export default function Header({
     const nextPref: ThemeModePreference = targetMode
       ? targetMode
       : !isDarkMode
-      ? 'dark'
-      : 'light';
+        ? 'dark'
+        : 'light';
     setThemeModePref(nextPref);
     setSavedThemeMode(nextPref);
     setIsDarkMode(getSavedThemeMode() === 'dark');
@@ -298,6 +435,7 @@ export default function Header({
     };
   }, []);
 
+  let parentSectionLabel: string | null = null;
   let currentItem = NAV_ITEMS.find((item) => item.id === activeTab);
 
   if (!currentItem) {
@@ -306,6 +444,7 @@ export default function Header({
       if (parent.children) {
         const child = parent.children.find((c) => c.id === lookupId);
         if (child) {
+          parentSectionLabel = parent.label;
           currentItem = child;
           break;
         }
@@ -313,7 +452,6 @@ export default function Header({
     }
   }
 
-  // Spotlight search items (filtered modules + registered projects)
   const spotlightResults = useMemo(() => {
     const flatModules: { id: string; label: string; category: string; icon?: React.ReactNode }[] = [];
     const curUser = SystemAdminService.getCurrentUser();
@@ -335,7 +473,8 @@ export default function Header({
                 level.includes('مدیر پروژه') ||
                 title.includes('سرپرست کارگاه') ||
                 level.includes('سرپرست کارگاه');
-              if (!isAuth || !SystemAdminService.checkPermission(curUser.id, 'communications', 'view')) return;
+              if (!isAuth || !SystemAdminService.checkPermission(curUser.id, 'communications', 'view'))
+                return;
             } else if (!SystemAdminService.checkPermission(curUser.id, c.id, 'view')) {
               return;
             }
@@ -360,18 +499,28 @@ export default function Header({
       }
     });
 
-    let projectItems: { id: string; title: string; code: string }[] = [];
+    let projectItems: { id: string; title: string; code: string; statusBadge?: string }[] = [];
     try {
       const raw = localStorage.getItem('hamyar_projects');
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
           projectItems = parsed
-            .filter((p: any) => !curUser || SystemAdminService.canUserAccessProject(String(p.id), curUser))
+            .filter(
+              (p: any) => !curUser || SystemAdminService.canUserAccessProject(String(p.id), curUser)
+            )
             .map((p: any) => ({
               id: String(p.id),
               title: p.title || p.name || 'پروژه',
-              code: p.code || '',
+              code: p.contractNumber || p.code || '',
+              statusBadge:
+                p.approvalStatus === 'PENDING_APPROVAL'
+                  ? 'در انتظار تأیید'
+                  : p.approvalStatus === 'REJECTED'
+                    ? 'ردشده'
+                    : p.status === 'ARCHIVED'
+                      ? 'بایگانی (فقط‌خواندنی)'
+                      : undefined,
             }));
         }
       }
@@ -405,7 +554,7 @@ export default function Header({
           <button
             type="button"
             onClick={() => setIsHoveringTop(true)}
-            className="mt-0.5 px-3 py-0.5 rounded-b-lg bg-stone-800/75 dark:bg-white/20 text-white text-[9.5px] font-bold backdrop-blur-md shadow-sm opacity-75 hover:opacity-100 md:opacity-45 md:hover:opacity-100 transition-opacity cursor-pointer"
+            className="mt-0.5 px-3 py-0.5 rounded-b-lg bg-primary text-primary-foreground text-[10px] font-medium opacity-80 hover:opacity-100 transition-opacity cursor-pointer"
             title="نمایش نوار ابزار بالای صفحه"
             aria-label="نمایش نوار بالای صفحه"
           >
@@ -413,110 +562,136 @@ export default function Header({
           </button>
         </div>
       )}
+
+      {/* Efferd app-header-3 */}
       <header
         onMouseEnter={() => setIsHoveringTop(true)}
         onMouseLeave={() => setIsHoveringTop(false)}
-        className={`h-14 md:h-16 ${
-          macosPrefs.translucentBackgrounds
-            ? 'bg-white/80 dark:bg-[#1c1c1e]/85 backdrop-blur-3xl'
-            : 'bg-white dark:bg-[#1c1c1e]'
-        } border-b border-stone-200/80 dark:border-white/10 flex items-center justify-between px-4 md:px-6 transition-all duration-300 shrink-0 select-none ${
+        className={`h-14 bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80 border-b border-border flex items-center justify-between gap-2 px-3 sm:px-4 transition-all duration-200 shrink-0 select-none ${
           macosPrefs.autoHideHeader && isFormOrModalOpen
-            ? `fixed top-0 inset-x-0 w-full z-[100001] shadow-[0_16px_40px_rgba(0,0,0,0.18)] ${
+            ? `fixed top-0 inset-x-0 w-full z-[100001] shadow-md ${
                 isHoveringTop
                   ? 'translate-y-0 opacity-100 pointer-events-auto'
                   : '-translate-y-full opacity-0 pointer-events-none'
               }`
-            : 'sticky top-0 z-30 translate-y-0 opacity-100 pointer-events-auto shadow-[0_1px_2px_rgba(0,0,0,0.03)]'
+            : 'sticky top-0 z-30 translate-y-0 opacity-100 pointer-events-auto'
         }`}
       >
-        {/* Right Section: Sidebar Toggle + Active Window Title & Project Segmented Pill */}
-        <div className="flex items-center gap-2.5 md:gap-4">
-          <button
+        {/* Right Side (RTL start): Sidebar Trigger + Breadcrumbs */}
+        <div className="flex items-center gap-2 min-w-0">
+          <motion.button
+            type="button"
+            whileTap={BUTTON_TAP_EFFECT}
+            transition={SPRING_UNIFIED}
             onClick={onMenuClick}
-            className="p-2 hover:bg-stone-200/70 dark:hover:bg-white/10 rounded-xl text-stone-600 dark:text-slate-300 transition-all active:scale-95 flex items-center justify-center cursor-pointer border border-transparent hover:border-stone-300/50 dark:hover:border-white/10"
-            aria-label="باز و بسته کردن نوار کناری"
-            title="نوار کناری"
+            className="size-7 rounded-md border border-border bg-background hover:bg-muted text-foreground flex items-center justify-center transition-colors cursor-pointer shrink-0"
+            aria-label="باز و بسته کردن منوی کناری"
+            title="باز و بسته کردن منو (⌘B)"
           >
-            <Menu size={19} />
-          </button>
+            <PanelRight size={15} />
+          </motion.button>
 
-          <div className="flex items-center gap-3">
-            <div className="hidden sm:flex w-9 h-9 bg-gradient-to-b from-amber-400 to-amber-500 text-stone-950 rounded-[10px] items-center justify-center shadow-[0_3px_8px_rgba(217,119,6,0.28),inset_0_1px_0.5px_rgba(255,255,255,0.5)] border border-amber-300/40 shrink-0">
-              {currentItem?.icon || <LayoutDashboard size={18} />}
-            </div>
-            <div className="flex flex-col">
-              <div className="flex items-center gap-2">
-                <h1 className="text-sm md:text-base font-black text-stone-900 dark:text-white tracking-tight">
-                  {currentItem?.label || 'میز کار هوشمند'}
-                </h1>
-                <span className="hidden lg:inline-flex items-center gap-1.5 bg-emerald-500/10 dark:bg-emerald-400/15 text-emerald-700 dark:text-emerald-400 text-[10px] font-black px-2.5 py-0.5 rounded-full border border-emerald-500/20">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                  برخط
+          <div className="h-4 w-px bg-border shrink-0" />
+
+          {/* AppBreadcrumbs */}
+          <nav aria-label="مسیر صفحه" className="flex items-center gap-1.5 text-xs min-w-0">
+            <button
+              type="button"
+              onClick={() => onTabChange?.('dashboard')}
+              className="hidden sm:inline-flex items-center text-muted-foreground hover:text-foreground transition-colors cursor-pointer shrink-0"
+              title="داشبورد"
+            >
+              <Home size={13.5} />
+            </button>
+
+            {parentSectionLabel && (
+              <>
+                <ChevronLeft size={13} className="hidden md:block text-muted-foreground shrink-0" />
+                <span className="hidden md:inline text-muted-foreground truncate max-w-[140px]">
+                  {parentSectionLabel}
                 </span>
-              </div>
-              <div className="hidden sm:flex items-center gap-1.5 text-[10.5px] font-bold text-stone-500 dark:text-slate-400">
-                <span>پروژه فعال:</span>
-                <button
-                  onClick={() => onTabChange?.('projects')}
-                  className="text-stone-800 dark:text-slate-200 font-black hover:text-amber-600 dark:hover:text-amber-400 transition-colors cursor-pointer truncate max-w-[220px]"
-                  title="مشاهده و تغییر پروژه فعال"
-                >
-                  {activeProjectTitle}
-                </button>
-              </div>
+              </>
+            )}
+
+            <ChevronLeft size={13} className="hidden sm:block text-muted-foreground shrink-0" />
+
+            <div className="flex items-center gap-1.5 font-medium text-foreground truncate">
+              <span className="text-muted-foreground hidden sm:inline-flex shrink-0">
+                {currentItem?.icon || <LayoutDashboard size={14} />}
+              </span>
+              <span className="truncate">{currentItem?.label || 'داشبورد مدیریت'}</span>
             </div>
-          </div>
+
+            <ChevronLeft size={13} className="hidden xl:block text-muted-foreground shrink-0" />
+
+            <button
+              type="button"
+              onClick={() => onTabChange?.('projects')}
+              className="hidden xl:inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-xs text-muted-foreground hover:text-foreground hover:bg-muted transition-colors cursor-pointer truncate max-w-[270px]"
+              title="مشاهده و تغییر پروژه فعال"
+            >
+              <Briefcase size={12.5} className="shrink-0" />
+              <span className="truncate">{activeProjectTitle}</span>
+              {activeProjectStatusBadge && (
+                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0">
+                  {activeProjectStatusBadge}
+                </span>
+              )}
+            </button>
+          </nav>
         </div>
 
-        {/* Center Section: macOS Spotlight Trigger Bar (⌘K) */}
-        <div className="hidden md:flex items-center justify-center flex-1 max-w-md mx-4">
-          <button
+        {/* Left Side (RTL end): Compact Action Buttons + NavUser Avatar Dropdown */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {/* Quick Search Trigger */}
+          <motion.button
+            type="button"
+            whileTap={BUTTON_TAP_EFFECT}
+            transition={SPRING_UNIFIED}
             onClick={() => {
               setSpotlightQuery('');
               setShowSpotlight(true);
             }}
-            className="w-full flex items-center justify-between px-3.5 py-2 rounded-xl bg-stone-200/65 dark:bg-white/[0.07] hover:bg-stone-200/90 dark:hover:bg-white/[0.11] border border-stone-300/60 dark:border-white/10 shadow-[inset_0_1px_2px_rgba(0,0,0,0.04)] text-stone-500 dark:text-slate-400 transition-all cursor-pointer group"
+            className="h-7 px-2 rounded-md border border-border bg-background hover:bg-muted text-muted-foreground hover:text-foreground inline-flex items-center gap-2 text-xs transition-colors cursor-pointer"
+            title="جستجوی سریع (⌘K)"
+            aria-label="جستجوی سریع"
           >
-            <div className="flex items-center gap-2.5 text-xs font-bold">
-              <Search size={15} className="text-stone-400 group-hover:text-amber-500 transition-colors" />
-              <span>جستجوی سریع در ماژول‌ها و قراردادها...</span>
-            </div>
-            <kbd className="px-2 py-0.5 text-[10px] font-mono font-black bg-white/80 dark:bg-white/10 text-stone-600 dark:text-slate-300 rounded-md border border-stone-300/60 dark:border-white/15 shadow-2xs">
+            <Search size={13.5} />
+            <span className="hidden md:inline text-[11px]">جستجو...</span>
+            <kbd className="hidden md:inline-flex px-1 py-0 text-[10px] font-mono bg-muted text-muted-foreground rounded border border-border">
               ⌘K
             </kbd>
-          </button>
-        </div>
+          </motion.button>
 
-        {/* Left Section: Control Center Buttons + macOS Window Traffic Lights */}
-        <div className="flex items-center gap-2 md:gap-2.5">
-          {/* Mobile Spotlight Button */}
-          <button
-            onClick={() => {
-              setSpotlightQuery('');
-              setShowSpotlight(true);
-            }}
-            className="md:hidden p-2 bg-stone-200/60 dark:bg-white/10 rounded-xl text-stone-700 dark:text-slate-200"
-            title="جستجو (⌘K)"
-          >
-            <Search size={17} />
-          </button>
-
-          {/* Quick Appearance Toggle (macOS Control Center style) */}
-          <button
+          {/* Theme Switcher */}
+          <motion.button
+            type="button"
+            whileTap={BUTTON_TAP_EFFECT}
+            transition={SPRING_UNIFIED}
             onClick={() => toggleDarkMode()}
-            className="p-2 bg-stone-200/60 dark:bg-white/[0.08] hover:bg-stone-300/70 dark:hover:bg-white/15 rounded-xl text-stone-700 dark:text-slate-200 transition-all active:scale-95 border border-stone-300/50 dark:border-white/10 cursor-pointer"
-            title={isDarkMode ? 'تغییر به ظاهر روشن' : 'تغییر به ظاهر تیره'}
+            className="size-7 rounded-md border border-border bg-background hover:bg-muted text-foreground inline-flex items-center justify-center transition-colors cursor-pointer"
+            title={isDarkMode ? 'حالت روشن (D)' : 'حالت تیره (D)'}
+            aria-label={isDarkMode ? 'تغییر به حالت روشن' : 'تغییر به حالت تیره'}
           >
-            {isDarkMode ? (
-              <Sun size={17} className="text-amber-400 semantic-amber" />
-            ) : (
-              <Moon size={17} className="text-stone-700" />
-            )}
-          </button>
+            <AnimatePresence mode="wait" initial={false}>
+              <motion.span
+                key={isDarkMode ? 'sun' : 'moon'}
+                initial={{ opacity: 0, rotate: -35, scale: 0.75 }}
+                animate={{ opacity: 1, rotate: 0, scale: 1 }}
+                exit={{ opacity: 0, rotate: 35, scale: 0.75 }}
+                transition={SPRING_UNIFIED}
+                className="flex items-center justify-center"
+              >
+                {isDarkMode ? <Sun size={14} /> : <Moon size={14} />}
+              </motion.span>
+            </AnimatePresence>
+          </motion.button>
 
-          {/* Notifications Trigger */}
-          <button
+          {/* Notifications */}
+          <motion.button
+            type="button"
+            whileTap={BUTTON_TAP_EFFECT}
+            transition={SPRING_UNIFIED}
             onClick={() => {
               if (onOpenNotificationCenter) {
                 onOpenNotificationCenter();
@@ -524,202 +699,330 @@ export default function Header({
                 window.dispatchEvent(new Event('open-central-notifications'));
               }
             }}
-            className="p-2 bg-stone-200/60 dark:bg-white/[0.08] hover:bg-stone-300/70 dark:hover:bg-white/15 rounded-xl text-stone-700 dark:text-slate-200 relative transition-all active:scale-95 border border-stone-300/50 dark:border-white/10 cursor-pointer group"
+            className="size-7 rounded-md border border-border bg-background hover:bg-muted text-foreground relative inline-flex items-center justify-center transition-colors cursor-pointer"
             title="مرکز اعلان‌ها"
+            aria-label="مرکز اعلان‌ها"
           >
-            <Bell size={17} className="group-hover:text-amber-500 transition-colors" />
+            <Bell size={14} />
             {unreadCount > 0 && (
-              <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 bg-[#ff3b30] text-white text-[9.5px] font-black rounded-full flex items-center justify-center border-2 border-white dark:border-[#1c1c1e] shadow-xs">
+              <span className="absolute -top-1.5 -right-1.5 min-w-[16px] h-4 px-1 bg-destructive text-destructive-foreground text-[9.5px] font-mono font-medium rounded-full flex items-center justify-center border border-background tabular-nums">
                 {unreadCount}
               </span>
             )}
-          </button>
+          </motion.button>
 
-          {/* Unified macOS System Settings Button */}
-          <button
+          {/* Settings */}
+          <motion.button
+            type="button"
+            whileTap={BUTTON_TAP_EFFECT}
+            transition={SPRING_UNIFIED}
             onClick={() => setShowSettingsModal(true)}
-            className="p-2 bg-stone-200/60 dark:bg-white/[0.08] hover:bg-stone-300/70 dark:hover:bg-white/15 rounded-xl text-stone-700 dark:text-slate-200 relative transition-all active:scale-95 border border-stone-300/50 dark:border-white/10 cursor-pointer group"
+            className="size-7 rounded-md border border-border bg-background hover:bg-muted text-foreground inline-flex items-center justify-center transition-colors cursor-pointer"
             title="تنظیمات سامانه"
+            aria-label="تنظیمات سامانه"
           >
-            <Settings size={17} className="group-hover:rotate-45 group-hover:text-amber-500 transition-all duration-300" />
-          </button>
+            <Settings size={14} />
+          </motion.button>
 
-          {/* Divider before macOS Window Controls */}
-          <div className="hidden sm:block w-[1px] h-5 bg-stone-300/70 dark:bg-white/15 mx-1" />
+          <div className="h-4 w-px bg-border mx-0.5 hidden sm:block" />
 
-          {/* Authentic macOS Traffic Lights Window Controls (Red / Yellow / Green) */}
-          <div
-            className="hidden sm:flex items-center gap-2 px-1.5 py-1 rounded-full group/traffic"
-            dir="ltr"
-            title="کنترل‌های پنجره"
-          >
-            {/* Red: Go to Dashboard */}
+          {/* NavUser Avatar Dropdown */}
+          <div className="relative" ref={userMenuRef}>
             <button
-              onClick={() => onTabChange?.('dashboard')}
-              className="w-3.5 h-3.5 rounded-full bg-[#ff5f57] border border-[#e0443e] flex items-center justify-center text-[#4d0000] shadow-inner transition-transform active:scale-90 cursor-pointer"
-              title="بازگشت به میز کار اصلی"
+              type="button"
+              onClick={() => setShowUserMenu((prev) => !prev)}
+              className="flex items-center gap-2 h-7 pl-1.5 pr-1 rounded-md hover:bg-muted transition-colors cursor-pointer"
+              aria-label="منوی حساب کاربری"
             >
-              <span className="opacity-0 group-hover/traffic:opacity-100 text-[9px] font-black leading-none">
-                ×
+              {userProfile.avatar ? (
+                <img
+                  src={userProfile.avatar}
+                  alt={userProfile.fullName}
+                  className="size-6 rounded-md object-cover border border-border"
+                />
+              ) : (
+                <div className="size-6 rounded-md bg-primary text-primary-foreground flex items-center justify-center text-[11px] font-semibold">
+                  {userProfile.fullName.trim().charAt(0) || 'ک'}
+                </div>
+              )}
+              <span className="hidden lg:inline text-xs font-medium text-foreground max-w-[120px] truncate">
+                {userProfile.fullName}
               </span>
             </button>
-            {/* Yellow: Toggle Sidebar */}
-            <button
-              onClick={onMenuClick}
-              className="w-3.5 h-3.5 rounded-full bg-[#febc2e] border border-[#dea123] flex items-center justify-center text-[#5c3c00] shadow-inner transition-transform active:scale-90 cursor-pointer"
-              title="جمع‌کردن / بازکردن نوار کناری"
-            >
-              <span className="opacity-0 group-hover/traffic:opacity-100 text-[9px] font-black leading-none">
-                −
-              </span>
-            </button>
-            {/* Green: Fullscreen Mode */}
-            <button
-              onClick={toggleFullscreen}
-              className="w-3.5 h-3.5 rounded-full bg-[#28c840] border border-[#1aab29] flex items-center justify-center text-[#003b00] shadow-inner transition-transform active:scale-90 cursor-pointer"
-              title={isFullscreen ? 'خروج از حالت تمام‌صفحه' : 'نمایش تمام‌صفحه'}
-            >
-              <span className="opacity-0 group-hover/traffic:opacity-100 text-[8px] font-black leading-none">
-                {isFullscreen ? '−' : '+'}
-              </span>
-            </button>
+
+            <AnimatePresence>
+              {showUserMenu && (
+                <motion.div
+                  initial={{ opacity: 0, y: 4, scale: 0.98 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: 4, scale: 0.98 }}
+                  transition={SPRING_UNIFIED}
+                  className="absolute left-0 mt-1.5 w-64 rounded-xl border border-border bg-popover text-popover-foreground shadow-lg p-1.5 z-50"
+                >
+                  <div className="px-2.5 py-2 border-b border-border space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-semibold text-foreground truncate">
+                        {userProfile.fullName}
+                      </p>
+                      {userProfile.orgTypeLabel && (
+                        <Badge variant="secondary" className="text-[10px]">
+                          {userProfile.orgTypeLabel}
+                        </Badge>
+                      )}
+                    </div>
+                    {userProfile.position && (
+                      <p className="text-[11px] text-muted-foreground truncate">
+                        {userProfile.position}
+                      </p>
+                    )}
+                    {userProfile.orgName && (
+                      <p className="text-[10.5px] text-muted-foreground flex items-center gap-1 truncate">
+                        <Building2 size={11} className="shrink-0" />
+                        <span className="truncate">{userProfile.orgName}</span>
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="py-1 space-y-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowUserMenu(false);
+                        setShowSettingsModal(true);
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs text-foreground hover:bg-muted transition-colors cursor-pointer"
+                    >
+                      <Settings size={13.5} className="text-muted-foreground" />
+                      <span>تنظیمات سامانه</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowUserMenu(false);
+                        window.dispatchEvent(new Event('open-change-password-modal'));
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs text-foreground hover:bg-muted transition-colors cursor-pointer"
+                    >
+                      <Lock size={13.5} className="text-muted-foreground" />
+                      <span>تغییر رمز عبور</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowUserMenu(false);
+                        toggleFullscreen();
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs text-foreground hover:bg-muted transition-colors cursor-pointer"
+                    >
+                      {isFullscreen ? (
+                        <Minimize2 size={13.5} className="text-muted-foreground" />
+                      ) : (
+                        <Maximize2 size={13.5} className="text-muted-foreground" />
+                      )}
+                      <span>{isFullscreen ? 'خروج از تمام‌صفحه' : 'نمایش تمام‌صفحه'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        toggleDarkMode();
+                        setShowUserMenu(false);
+                      }}
+                      className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-md text-xs text-foreground hover:bg-muted transition-colors cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2">
+                        {isDarkMode ? (
+                          <Sun size={13.5} className="text-muted-foreground" />
+                        ) : (
+                          <Moon size={13.5} className="text-muted-foreground" />
+                        )}
+                        <span>{isDarkMode ? 'حالت روشن' : 'حالت تاریک'}</span>
+                      </span>
+                      <kbd className="px-1 text-[10px] font-mono text-muted-foreground bg-muted rounded border border-border">
+                        D
+                      </kbd>
+                    </button>
+                  </div>
+
+                  {onLogout && (
+                    <div className="pt-1 border-t border-border">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowUserMenu(false);
+                          onLogout();
+                        }}
+                        className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs text-destructive hover:bg-destructive/10 transition-colors cursor-pointer"
+                      >
+                        <LogOut size={13.5} />
+                        <span>خروج از حساب کاربری</span>
+                      </button>
+                    </div>
+                  )}
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
         </div>
       </header>
 
-      {/* macOS Spotlight Search Command Palette Modal (⌘K) */}
-      {showSpotlight && (
-        <div
-          id="macos-spotlight-backdrop"
-          className="fixed inset-0 z-[500] flex items-start justify-center pt-20 px-4 bg-black/40 backdrop-blur-md animate-fadeIn"
-          onClick={() => setShowSpotlight(false)}
-          dir="rtl"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-xl bg-white/90 dark:bg-[#1c1c1e]/90 backdrop-blur-3xl rounded-2xl border border-white/60 dark:border-white/15 shadow-[0_25px_70px_rgba(0,0,0,0.45)] overflow-hidden animate-scaleIn"
+      {/* Command Palette Modal (⌘K) */}
+      <AnimatePresence>
+        {showSpotlight && (
+          <motion.div
+            id="macos-spotlight-backdrop"
+            variants={MODAL_OVERLAY_VARIANTS}
+            initial="hidden"
+            animate="visible"
+            exit="exit"
+            className="fixed inset-0 z-[500] flex items-start justify-center pt-16 sm:pt-24 px-4 bg-black/50 backdrop-blur-[2px]"
+            onClick={() => setShowSpotlight(false)}
+            dir="rtl"
           >
-            {/* Spotlight Input Row */}
-            <div className="flex items-center gap-3 px-4 py-3.5 border-b border-stone-200/80 dark:border-white/10">
-              <Search size={20} className="text-amber-500 shrink-0" />
-              <input
-                type="text"
-                autoFocus
-                value={spotlightQuery}
-                onChange={(e) => setSpotlightQuery(e.target.value)}
-                placeholder="جستجوی ماژول، بخش، قرارداد یا پروژه..."
-                className="w-full bg-transparent text-sm md:text-base font-bold text-stone-900 dark:text-white placeholder-stone-400 dark:placeholder-slate-500 focus:outline-none"
-              />
-              <button
-                onClick={() => setShowSpotlight(false)}
-                className="px-2 py-1 text-[10px] font-mono font-bold bg-stone-200/70 dark:bg-white/10 text-stone-600 dark:text-slate-300 rounded-md hover:bg-stone-300/70 cursor-pointer"
-              >
-                ESC
-              </button>
-            </div>
-
-            {/* Spotlight Results */}
-            <div className="max-h-[60vh] overflow-y-auto p-3 space-y-4 custom-scrollbar">
-              {/* Modules */}
-              <div>
-                <div className="px-2.5 pb-1.5 text-[10px] font-black text-stone-400 dark:text-slate-400 uppercase tracking-wider">
-                  ماژول‌ها و بخش‌های نرم‌افزار
-                </div>
-                <div className="space-y-1">
-                  {spotlightResults.modules.map((mod) => (
-                    <button
-                      key={mod.id}
-                      onClick={() => {
-                        onTabChange?.(mod.id);
-                        setShowSpotlight(false);
-                      }}
-                      className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl hover:bg-amber-500 hover:text-stone-950 text-stone-800 dark:text-slate-200 transition-colors cursor-pointer group text-right"
-                    >
-                      <div className="flex items-center gap-3">
-                        <span className="p-1.5 rounded-lg bg-stone-100 dark:bg-white/10 group-hover:bg-black/10 text-amber-500 group-hover:text-stone-950">
-                          {mod.icon || <Command size={15} />}
-                        </span>
-                        <div>
-                          <div className="text-xs font-black">{mod.label}</div>
-                          <div className="text-[10px] font-bold opacity-70">{mod.category}</div>
-                        </div>
-                      </div>
-                      <ArrowLeft size={14} className="opacity-50 group-hover:opacity-100" />
-                    </button>
-                  ))}
-                </div>
+            <motion.div
+              variants={MODAL_CONTENT_VARIANTS}
+              initial="hidden"
+              animate="visible"
+              exit="exit"
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-xl bg-card rounded-xl border border-border shadow-xl overflow-hidden text-foreground"
+            >
+              <div className="flex items-center gap-3 px-4 py-3 border-b border-border">
+                <Search size={16} className="text-muted-foreground shrink-0" />
+                <input
+                  type="text"
+                  autoFocus
+                  value={spotlightQuery}
+                  onChange={(e) => setSpotlightQuery(e.target.value)}
+                  placeholder="جستجوی ماژول، بخش، قرارداد یا پروژه..."
+                  className="w-full bg-transparent !border-none !shadow-none text-sm font-normal text-foreground placeholder:text-muted-foreground focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowSpotlight(false)}
+                  className="px-2 py-0.5 text-[10px] font-mono bg-muted text-muted-foreground rounded border border-border hover:text-foreground cursor-pointer"
+                >
+                  ESC
+                </button>
               </div>
 
-              {/* Projects / Contracts */}
-              {spotlightResults.projects.length > 0 && (
-                <div className="pt-2 border-t border-stone-200/60 dark:border-white/10">
-                  <div className="px-2.5 pb-1.5 text-[10px] font-black text-stone-400 dark:text-slate-400 uppercase tracking-wider">
-                    پروژه‌ها و قراردادهای ثبت‌شده (انتخاب به عنوان پروژه فعال)
+              <div className="max-h-[60vh] overflow-y-auto p-2 space-y-3 custom-scrollbar">
+                <div>
+                  <div className="px-2.5 pb-1.5 text-[11px] font-medium text-muted-foreground">
+                    ماژول‌ها و بخش‌های نرم‌افزار
                   </div>
-                  <div className="space-y-1">
-                    {spotlightResults.projects.map((proj) => (
+                  <div className="space-y-0.5">
+                    {spotlightResults.modules.map((mod) => (
                       <button
-                        key={proj.id}
+                        key={mod.id}
+                        type="button"
+                        onMouseEnter={() => preloadAppModuleByTab(mod.id)}
+                        onFocus={() => preloadAppModuleByTab(mod.id)}
                         onClick={() => {
-                          localStorage.setItem('hamyar_selected_project_id', proj.id);
-                          window.dispatchEvent(
-                            new CustomEvent('project-changed', { detail: { projectId: proj.id } })
-                          );
-                          onTabChange?.('projects');
+                          onTabChange?.(mod.id);
                           setShowSpotlight(false);
                         }}
-                        className="w-full flex items-center justify-between px-3 py-2.5 rounded-xl hover:bg-amber-500 hover:text-stone-950 text-stone-800 dark:text-slate-200 transition-colors cursor-pointer group text-right"
+                        className="w-full flex items-center justify-between px-3 py-2 rounded-lg hover:bg-muted text-foreground transition-colors cursor-pointer group text-right"
                       >
                         <div className="flex items-center gap-3">
-                          <span className="p-1.5 rounded-lg bg-amber-500/15 text-amber-500 group-hover:bg-black/10 group-hover:text-stone-950">
-                            <Briefcase size={15} />
+                          <span className="p-1.5 rounded-md bg-muted border border-border text-foreground">
+                            {mod.icon || <Command size={14} />}
                           </span>
                           <div>
-                            <div className="text-xs font-black">{proj.title}</div>
-                            {proj.code && (
-                              <div className="text-[10px] font-mono font-bold opacity-70">
-                                کد پیمان: {proj.code}
-                              </div>
-                            )}
+                            <div className="text-xs font-medium">{mod.label}</div>
+                            <div className="text-[10.5px] text-muted-foreground">{mod.category}</div>
                           </div>
                         </div>
-                        <span className="text-[10px] font-black px-2 py-0.5 rounded-md bg-stone-100 dark:bg-white/10 group-hover:bg-black/15">
-                          انتخاب پروژه
-                        </span>
+                        <ArrowLeft
+                          size={14}
+                          className="text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity"
+                        />
                       </button>
                     ))}
                   </div>
                 </div>
-              )}
-            </div>
-          </div>
-        </div>
+
+                {spotlightResults.projects.length > 0 && (
+                  <div className="pt-2 border-t border-border">
+                    <div className="px-2.5 pb-1.5 text-[11px] font-medium text-muted-foreground">
+                      پروژه‌ها و قراردادهای ثبت‌شده
+                    </div>
+                    <div className="space-y-0.5">
+                      {spotlightResults.projects.map((proj) => (
+                        <button
+                          key={proj.id}
+                          type="button"
+                          onMouseEnter={() => preloadAppModuleByTab('projects')}
+                          onFocus={() => preloadAppModuleByTab('projects')}
+                          onClick={() => {
+                            localStorage.setItem('hamyar_selected_project_id', proj.id);
+                            window.dispatchEvent(
+                              new CustomEvent('project-changed', { detail: { projectId: proj.id } })
+                            );
+                            onTabChange?.('projects');
+                            setShowSpotlight(false);
+                          }}
+                          className="w-full flex items-center justify-between px-3 py-2 rounded-lg hover:bg-muted text-foreground transition-colors cursor-pointer group text-right"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <span className="p-1.5 rounded-md bg-muted border border-border text-foreground shrink-0">
+                              <Briefcase size={14} />
+                            </span>
+                            <div className="min-w-0">
+                              <div className="text-xs font-medium truncate">{proj.title}</div>
+                              {proj.code && (
+                                <div className="text-[10.5px] font-mono tabular-nums text-muted-foreground">
+                                  کد پیمان: {proj.code}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                          <Badge variant="outline">
+                            {proj.statusBadge || 'انتخاب پروژه'}
+                          </Badge>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {showSettingsModal && (
+        <Suspense fallback={null}>
+          <SystemSettingsModal
+            isOpen={showSettingsModal}
+            onClose={() => setShowSettingsModal(false)}
+            themeColor={themeColor}
+            onColorChange={handleColorChange}
+            isDarkMode={isDarkMode}
+            themeModePref={themeModePref}
+            onToggleDarkMode={toggleDarkMode}
+            isSystemAdmin={isSystemAdmin}
+            activeProjectTitle={activeProjectTitle}
+            currentUser={currentUser}
+            dbStatus={dbStatus}
+            onOpenDatabaseModal={(tab) => {
+              setDbInitialTab(tab);
+              setShowDatabaseModal(true);
+            }}
+          />
+        </Suspense>
       )}
 
-      <SystemSettingsModal
-        isOpen={showSettingsModal}
-        onClose={() => setShowSettingsModal(false)}
-        themeColor={themeColor}
-        onColorChange={handleColorChange}
-        isDarkMode={isDarkMode}
-        themeModePref={themeModePref}
-        onToggleDarkMode={toggleDarkMode}
-        isSystemAdmin={isSystemAdmin}
-        activeProjectTitle={activeProjectTitle}
-        currentUser={currentUser}
-        dbStatus={dbStatus}
-        onOpenDatabaseModal={(tab) => {
-          setDbInitialTab(tab);
-          setShowDatabaseModal(true);
-        }}
-      />
-
       {isSystemAdmin && showDatabaseModal && (
-        <DatabaseServerManagerModal
-          isOpen={showDatabaseModal}
-          onClose={() => setShowDatabaseModal(false)}
-          initialTab={dbInitialTab}
-        />
+        <Suspense fallback={null}>
+          <DatabaseServerManagerModal
+            isOpen={showDatabaseModal}
+            onClose={() => setShowDatabaseModal(false)}
+            initialTab={dbInitialTab}
+          />
+        </Suspense>
       )}
     </>
   );

@@ -67,14 +67,15 @@ export const StatementGeneralReport: React.FC<Props> = ({
       };
     }
     groupedPriceLists[plId].itemsCount += 1;
-    groupedPriceLists[plId].raw += row.rawAmnt || 0;
-    groupedPriceLists[plId].coeff += row.coeffAmnt || 0;
-    groupedPriceLists[plId].contractorRaw += row.contractorRawAmnt || row.rawAmnt || 0;
-    groupedPriceLists[plId].contractorCoeff += row.contractorCoeffAmnt || row.coeffAmnt || 0;
-    groupedPriceLists[plId].consultantRaw += row.consultantRawAmnt || row.rawAmnt || 0;
-    groupedPriceLists[plId].consultantCoeff += row.consultantCoeffAmnt || row.coeffAmnt || 0;
-    groupedPriceLists[plId].employerRaw += row.employerRawAmnt || row.rawAmnt || 0;
-    groupedPriceLists[plId].employerCoeff += row.employerCoeffAmnt || row.coeffAmnt || 0;
+    if (row.isHeldForUnapprovedNewPrice) return;
+    groupedPriceLists[plId].raw += Number(row.rawAmnt || 0);
+    groupedPriceLists[plId].coeff += Number(row.coeffAmnt || 0);
+    groupedPriceLists[plId].contractorRaw += Number(row.contractorRawAmnt ?? row.rawAmnt ?? 0);
+    groupedPriceLists[plId].contractorCoeff += Number(row.contractorCoeffAmnt ?? row.coeffAmnt ?? 0);
+    groupedPriceLists[plId].consultantRaw += Number(row.consultantRawAmnt ?? row.rawAmnt ?? 0);
+    groupedPriceLists[plId].consultantCoeff += Number(row.consultantCoeffAmnt ?? row.coeffAmnt ?? 0);
+    groupedPriceLists[plId].employerRaw += Number(row.employerRawAmnt ?? row.rawAmnt ?? 0);
+    groupedPriceLists[plId].employerCoeff += Number(row.employerCoeffAmnt ?? row.coeffAmnt ?? 0);
   });
 
   const plKeys = Object.keys(groupedPriceLists);
@@ -245,25 +246,25 @@ export const StatementGeneralReport: React.FC<Props> = ({
                         {g.itemsCount.toLocaleString("fa-IR")}
                       </td>
                       <td className="p-2 text-center border-l border-stone-200 font-mono text-[11px] bg-amber-50/20">
-                        {g.contractorRaw.toLocaleString("fa-IR")}
+                        {Math.round(g.contractorRaw).toLocaleString("fa-IR")}
                       </td>
                       <td className="p-2 text-center border-l border-stone-200 font-mono font-bold text-[11px] text-amber-900 bg-amber-50/30">
-                        {g.contractorCoeff.toLocaleString("fa-IR")}
+                        {Math.round(g.contractorCoeff).toLocaleString("fa-IR")}
                       </td>
                       <td className="p-2 text-center border-l border-stone-200 font-mono text-[11px] bg-blue-50/20">
-                        {g.consultantRaw.toLocaleString("fa-IR")}
+                        {Math.round(g.consultantRaw).toLocaleString("fa-IR")}
                       </td>
                       <td className="p-2 text-center border-l border-stone-200 font-mono font-bold text-[11px] text-blue-900 bg-blue-50/30">
-                        {g.consultantCoeff.toLocaleString("fa-IR")}
+                        {Math.round(g.consultantCoeff).toLocaleString("fa-IR")}
                       </td>
                       <td className="p-2 text-center border-l border-stone-200 font-mono text-[11px] bg-purple-50/20">
-                        {g.employerRaw.toLocaleString("fa-IR")}
+                        {Math.round(g.employerRaw).toLocaleString("fa-IR")}
                       </td>
                       <td className="p-2 text-center border-l border-stone-200 font-mono font-bold text-[11px] text-purple-900 bg-purple-50/30">
-                        {g.employerCoeff.toLocaleString("fa-IR")}
+                        {Math.round(g.employerCoeff).toLocaleString("fa-IR")}
                       </td>
                       <td className="p-2 text-center font-mono font-black text-emerald-700 bg-emerald-50/50">
-                        {g.coeff.toLocaleString("fa-IR")}
+                        {Math.round(g.coeff).toLocaleString("fa-IR")}
                       </td>
                     </tr>
                   );
@@ -330,25 +331,25 @@ export const StatementGeneralReport: React.FC<Props> = ({
                       )}
                     </td>
                     <td className="p-2 text-center border-l border-stone-200 font-mono text-[11px] text-stone-600 bg-amber-50/20">
-                      {(t.contractorRaw || t.raw || 0).toLocaleString("fa-IR")}
+                      {Math.round(t.payableContractorRaw ?? t.contractorRaw ?? t.raw ?? 0).toLocaleString("fa-IR")}
                     </td>
                     <td className="p-2 text-center border-l border-stone-200 font-mono font-bold text-[11px] text-amber-800 bg-amber-50/30">
-                      {(t.contractorWithCoeff || t.withCoeff || 0).toLocaleString("fa-IR")}
+                      {Math.round(t.payableContractorWithCoeff ?? t.contractorWithCoeff ?? t.withCoeff ?? 0).toLocaleString("fa-IR")}
                     </td>
                     <td className="p-2 text-center border-l border-stone-200 font-mono text-[11px] text-stone-600 bg-blue-50/20">
-                      {(t.consultantRaw || t.raw || 0).toLocaleString("fa-IR")}
+                      {Math.round(t.payableConsultantRaw ?? t.consultantRaw ?? t.raw ?? 0).toLocaleString("fa-IR")}
                     </td>
                     <td className="p-2 text-center border-l border-stone-200 font-mono font-bold text-[11px] text-blue-800 bg-blue-50/30">
-                      {(t.consultantWithCoeff || t.withCoeff || 0).toLocaleString("fa-IR")}
+                      {Math.round(t.payableConsultantWithCoeff ?? t.consultantWithCoeff ?? t.withCoeff ?? 0).toLocaleString("fa-IR")}
                     </td>
                     <td className="p-2 text-center border-l border-stone-200 font-mono text-[11px] text-stone-600 bg-purple-50/20">
-                      {(t.employerRaw || t.raw || 0).toLocaleString("fa-IR")}
+                      {Math.round(t.payableEmployerRaw ?? t.employerRaw ?? t.raw ?? 0).toLocaleString("fa-IR")}
                     </td>
                     <td className="p-2 text-center border-l border-stone-200 font-mono font-bold text-[11px] text-purple-800 bg-purple-50/30">
-                      {(t.employerWithCoeff || t.withCoeff || 0).toLocaleString("fa-IR")}
+                      {Math.round(t.payableEmployerWithCoeff ?? t.employerWithCoeff ?? t.withCoeff ?? 0).toLocaleString("fa-IR")}
                     </td>
                     <td className="p-2 text-center font-mono font-black text-[11px] text-emerald-700 bg-emerald-50/40">
-                      {(t.withCoeff || 0).toLocaleString("fa-IR")}
+                      {Math.round(t.payableWithCoeff ?? t.withCoeff ?? 0).toLocaleString("fa-IR")}
                     </td>
                   </tr>
                 );

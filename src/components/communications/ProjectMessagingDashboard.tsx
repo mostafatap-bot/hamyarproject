@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
+import { appToast } from '../../../components/ui';
 import {
   MessageSquare,
   Send,
@@ -153,13 +154,18 @@ export const ProjectMessagingDashboard: React.FC<ProjectMessagingDashboardProps>
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const showToast = useCallback((text: string, type: 'error' | 'success' | 'info' = 'info') => {
-    setToast({ text, type });
+    if (type === 'success') appToast.success(text);
+    else if (type === 'error') appToast.error(text);
+    else appToast.info(text);
+    setToast(null);
   }, []);
 
   useEffect(() => {
     if (!toast) return;
-    const timer = setTimeout(() => setToast(null), 4000);
-    return () => clearTimeout(timer);
+    if (toast.type === 'success') appToast.success(toast.text);
+    else if (toast.type === 'error') appToast.error(toast.text);
+    else appToast.info(toast.text);
+    setToast(null);
   }, [toast]);
 
   // 15-second tick to update the 15-minute self-delete window countdowns live

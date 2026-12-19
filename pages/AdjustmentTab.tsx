@@ -5,12 +5,14 @@ import {
   Clock, CheckCircle, ChevronDown, ChevronUp, AlertTriangle, PlusCircle, MinusCircle,
   Sliders, Layers, Filter, FileSpreadsheet, Download, Upload, Check, FolderKanban,
   RefreshCw, ShieldAlert, ShieldCheck, ArrowLeftRight, Sparkles, Search, Eye, CheckCircle2,
-  Receipt, Star, Scale
+  Receipt, Star, Scale, Copy
 } from 'lucide-react';
 import {
   AdjustmentRecord, AdjustmentPeriod, ChapterPeriodIndex,
+  AdjustmentFinancialSnapshot, AdjustmentSnapshotChapterLine,
   WorkflowStatus, WorkflowAction
 } from '../types';
+import { ModuleId, OrganizationType } from '../systemAdminTypes';
 import { WorkflowService } from '../services/workflowService';
 import { SystemAdminService } from '../services/systemAdminService';
 import { DocumentCascadeService } from '../services/documentCascadeService';
@@ -30,14 +32,42 @@ import {
   WorkflowActionToolbar,
   WorkflowPipelineStepper,
 } from '../src/components/workflow/WorkflowCustodyBadge';
+import {
+  calculateShamsiPeriodAndQuarters,
+  classifyCbsNodeDiscipline,
+  compareStatementsSequence,
+  computeAdjustmentChapterValue,
+  computeAdjustmentStatutoryEstimate,
+  computeCbsStatementPeriodBreakdown,
+  evaluateMetreRowFinancials,
+  evaluateStatementDelayStatus,
+  isAdjustmentRecordApproved,
+  isDocumentArchived,
+  isMinuteAllowedInStatementStatus,
+  isProjectAdjustmentDisabled,
+  isStatementActiveInChain,
+  isStatementEmployerApproved,
+  normalizeCbsCodeClean,
+  resolveCbsAdjustmentConfig,
+  resolveCbsRootEffectiveAmountFromBreakdown,
+} from '../services/financialCalculationEngine';
+import { CbsAdjustmentPanel } from '../components/adjustments/CbsAdjustmentPanel';
 
 interface AdjustmentTabProps {
   selectedProjectId: string;
+  currentProject?: any;
+  estimates?: any[];
+  variations?: any[];
   statements: any[];
   minutes: any[];
   metres: any[];
   getRowEffectivePrice: (row: any) => number;
-  getMultipliers: (code: string, type: any, independentCoef: number) => { total: number };
+  getMultipliers: (
+    code: string,
+    type: any,
+    independentCoef: number,
+    options?: { isUnbudgetedBasePriceListItem?: boolean; priceListId?: string },
+  ) => { total: number };
   currentUser: any;
   orgUsers: any[];
   openWorkflowModal: (item: any, action: any) => void;
@@ -50,12 +80,20 @@ interface AdjustmentTabProps {
   unreadRecordIds?: Set<string>;
   highlightedRecordId?: string | null;
   onRecordClick?: (recordId: string) => void;
+  canCreate?: boolean;
 }
 
 const toEngDigits = (str: string) =>
   String(str || "")
     .replace(/[۰-۹]/g, (d) => "۰۱۲۳۴۵۶۷۸۹".indexOf(d).toString())
     .replace(/[٠-٩]/g, (d) => "٠١٢٣٤٥٦٧٨٩".indexOf(d).toString());
+
+const createSafeId = (): string => {
+  if (typeof globalThis !== 'undefined' && typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
+  return `adj_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+};
 
 const parseStmtNumber = (val: any): number => {
   const cleaned = toEngDigits(String(val || "")).replace(/[^0-9]/g, "");
@@ -103,51 +141,13 @@ const parseShamsiParts = (dateStr?: string): { y: number; m: number; d: number }
   return { y: parts[0], m: parts[1], d: parts[2] };
 };
 
-const shamsiDayOfYear = (m: number, d: number): number => {
-  const prevMonthsDays = m <= 6 ? (m - 1) * 31 : 6 * 31 + (m - 7) * 30;
-  return prevMonthsDays + d;
-};
-
-const calculateShamsiPeriodAndQuarters = (startDate?: string, endDate?: string) => {
-  const s = parseShamsiParts(startDate);
-  const e = parseShamsiParts(endDate);
-  if (!s || !e) return { totalDays: 30, quarters: [] as { title: string; days: number }[] };
-
-  const startAbs = s.y * 365 + shamsiDayOfYear(s.m, s.d);
-  const endAbs = e.y * 365 + shamsiDayOfYear(e.m, e.d);
-  const totalDays = Math.max(1, endAbs - startAbs + 1);
-
-  const quarterNames = ["سه‌ماهه اول (بهار)", "سه‌ماهه دوم (تابستان)", "سه‌ماهه سوم (پاییز)", "سه‌ماهه چهارم (زمستان)"];
-  const quarterMap = new Map<string, number>();
-
-  if (endAbs >= startAbs && totalDays <= 1500) {
-    let currY = s.y;
-    let currM = s.m;
-    let currD = s.d;
-    for (let i = 0; i < totalDays; i++) {
-      const qIdx = Math.min(3, Math.floor((currM - 1) / 3));
-      const key = `${quarterNames[qIdx]} ${currY.toLocaleString("fa-IR", { useGrouping: false })}`;
-      quarterMap.set(key, (quarterMap.get(key) || 0) + 1);
-
-      const maxDaysInMonth = currM <= 6 ? 31 : currM <= 11 ? 30 : 29;
-      currD++;
-      if (currD > maxDaysInMonth) {
-        currD = 1;
-        currM++;
-        if (currM > 12) {
-          currM = 1;
-          currY++;
-        }
-      }
-    }
-  }
-
-  const quarters = Array.from(quarterMap.entries()).map(([title, days]) => ({ title, days }));
-  return { totalDays, quarters };
-};
+// Canonical leap-year Shamsi calendar & quarter splitter is imported from services/financialCalculationEngine.ts
 
 export default function AdjustmentTab({
   selectedProjectId,
+  currentProject: propCurrentProject,
+  estimates: propEstimates,
+  variations: propVariations,
   statements,
   minutes,
   metres,
@@ -165,18 +165,38 @@ export default function AdjustmentTab({
   unreadRecordIds,
   highlightedRecordId,
   onRecordClick,
+  canCreate: propCanCreate,
 }: AdjustmentTabProps) {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [itemToDelete, setItemToDelete] = useState<string | null>(null);
+  const [modalValidationError, setModalValidationError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [formData, setFormData] = useState<Partial<AdjustmentRecord>>({});
+
+  const isRecordLockedForEdit = (adj?: AdjustmentRecord | null): boolean => {
+    if (!adj) return false;
+    return Boolean(
+      adj.isFinalFrozen ||
+      isAdjustmentRecordApproved(adj) ||
+      !WorkflowService.canEdit(adj, currentUser)
+    );
+  };
+
+  const isEditingLocked = useMemo(() => {
+    if (!editingId) return false;
+    const existing = adjustments.find(a => a.id === editingId);
+    return isRecordLockedForEdit(existing);
+  }, [editingId, adjustments, currentUser]);
   const [customRootInput, setCustomRootInput] = useState('');
   const [expandedRoots, setExpandedRoots] = useState<Record<string, boolean>>({});
   const [bulkBaseIndex, setBulkBaseIndex] = useState<string>('');
   const [bulkPerfIndex, setBulkPerfIndex] = useState<string>('');
   const [bulkCapIndex, setBulkCapIndex] = useState<string>('');
+  const [bulkStarredBaseIndex, setBulkStarredBaseIndex] = useState<string>('');
+  const [smartIndexNotice, setSmartIndexNotice] = useState<string | null>(null);
   const [activeDisciplineFilter, setActiveDisciplineFilter] = useState<string>('ALL');
 
   // Main Page Filtering & Expandable Drawer States
@@ -190,6 +210,7 @@ export default function AdjustmentTab({
   const [isExcelModalOpen, setIsExcelModalOpen] = useState(false);
   const [excelPreviewRows, setExcelPreviewRows] = useState<ParsedIndexRow[]>([]);
   const [excelDetectedSheets, setExcelDetectedSheets] = useState<string[]>([]);
+  const [excelTargetPeriodId, setExcelTargetPeriodId] = useState<string>('ALL');
   const [excelError, setExcelError] = useState<string | null>(null);
   const [excelSuccessMsg, setExcelSuccessMsg] = useState<string | null>(null);
   const [isProcessingExcel, setIsProcessingExcel] = useState(false);
@@ -200,33 +221,60 @@ export default function AdjustmentTab({
   useEffect(() => {
     const bump = () => setCbsSyncVer(v => v + 1);
     window.addEventListener('storage', bump);
+    window.addEventListener('statements-updated', bump);
     window.addEventListener('cbs-statements-updated', bump);
     window.addEventListener('cbs-nodes-updated', bump);
     return () => {
       window.removeEventListener('storage', bump);
+      window.removeEventListener('statements-updated', bump);
       window.removeEventListener('cbs-statements-updated', bump);
       window.removeEventListener('cbs-nodes-updated', bump);
     };
   }, []);
 
-  // Combine statements prop with CBS statements from localStorage
+  // Combine statements prop with CBS statements from localStorage (deduplicated by id AND projectId+number)
   const allCombinedStatements = useMemo(() => {
-    const list = [...statements];
+    const normalizeStmtNumKey = (projId: any, num: any): string => {
+      const parsed = parseStmtNumber(num);
+      return `${String(projId || '').trim()}::${parsed > 0 ? String(parsed) : String(num || '').trim()}`;
+    };
+
+    const cbsList: any[] = [];
     try {
       const cbsRaw = localStorage.getItem('hamyar_cbs_statements');
       if (cbsRaw) {
-        const cbsList = JSON.parse(cbsRaw);
-        if (Array.isArray(cbsList)) {
-          cbsList.forEach((cs: any) => {
-            if (!list.some(s => s.id === cs.id)) {
-              list.push(cs);
-            }
+        const parsed = JSON.parse(cbsRaw);
+        if (Array.isArray(parsed)) {
+          parsed.forEach((cs: any) => {
+            if (cs && cs.id) cbsList.push(cs);
           });
         }
       }
     } catch (e) {
       console.error('Error loading hamyar_cbs_statements in AdjustmentTab', e);
     }
+
+    const cbsIds = new Set<string>(cbsList.map((cs) => String(cs.id)));
+    const cbsProjectNumKeys = new Set<string>(
+      cbsList
+        .filter((cs) => cs && !cs.isArchived && String(cs.status || '').toUpperCase() !== 'REJECTED')
+        .map((cs) => normalizeStmtNumKey(cs.projectId, cs.number))
+    );
+
+    const list: any[] = [];
+    statements.forEach((s: any) => {
+      if (!s) return;
+      if (s.id && cbsIds.has(String(s.id))) return;
+      if (
+        !s.isArchived &&
+        String(s.status || '').toUpperCase() !== 'REJECTED' &&
+        cbsProjectNumKeys.has(normalizeStmtNumKey(s.projectId, s.number))
+      ) {
+        return;
+      }
+      list.push(s);
+    });
+    cbsList.forEach((cs) => list.push(cs));
     return list;
   }, [statements, cbsSyncVer]);
 
@@ -244,22 +292,45 @@ export default function AdjustmentTab({
   const projectStatements = useMemo(() => {
     return (allCombinedStatements || [])
       .filter(s => {
-        if (!s || String(s.projectId) !== String(selectedProjectId) || (s as any).isArchived) return false;
+        if (!s || String(s.projectId) !== String(selectedProjectId) || !isStatementActiveInChain(s)) return false;
         return WorkflowService.isDocumentVisibleToUser(s, currentUser, {
           projectId: String(selectedProjectId || ''),
         });
       })
-      .sort((a, b) => parseStmtNumber(a.number) - parseStmtNumber(b.number));
+      .sort(compareStatementsSequence);
   }, [allCombinedStatements, selectedProjectId, currentUser]);
 
   const currentProject = useMemo(() => {
-    const pData = localStorage.getItem('hamyar_projects');
-    if (pData) {
-      const projects = JSON.parse(pData);
-      return projects.find((p: any) => p.id === selectedProjectId);
-    }
+    if (propCurrentProject) return propCurrentProject;
+    try {
+      const pData = localStorage.getItem('hamyar_projects');
+      if (pData) {
+        const projects = JSON.parse(pData);
+        return projects.find((p: any) => p.id === selectedProjectId);
+      }
+    } catch {}
     return null;
-  }, [selectedProjectId]);
+  }, [propCurrentProject, selectedProjectId]);
+
+  const effectiveEstimates = useMemo(() => {
+    if (Array.isArray(propEstimates)) return propEstimates;
+    try {
+      const raw = localStorage.getItem('hamyar_estimates');
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  }, [propEstimates, selectedProjectId]);
+
+  const effectiveVariations = useMemo(() => {
+    if (Array.isArray(propVariations)) return propVariations;
+    try {
+      const raw = localStorage.getItem('hamyar_variations');
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  }, [propVariations, selectedProjectId]);
 
   const isCbsContract = useMemo(() => {
     if (!currentProject) return false;
@@ -274,10 +345,20 @@ export default function AdjustmentTab({
     );
   }, [currentProject]);
 
+  const isContractAdjustmentDisabled = useMemo(
+    () => isProjectAdjustmentDisabled(currentProject),
+    [currentProject]
+  );
+
   const selectedStatement = useMemo(() => {
     if (!formData.statementId) return null;
     return allCombinedStatements.find(s => s.id === formData.statementId);
   }, [formData.statementId, allCombinedStatements]);
+
+  const modalDelayEval = useMemo(
+    () => evaluateStatementDelayStatus(currentProject, selectedStatement),
+    [currentProject, selectedStatement]
+  );
 
   const isCbsMode = useMemo(() => {
     if (!isCbsContract) {
@@ -317,29 +398,50 @@ export default function AdjustmentTab({
 
     // CASE 1: Standard WBS / Unit-Price Statement (with selectedMinuteIds & metres)
     if (stmt.selectedMinuteIds && stmt.selectedMinuteIds.length > 0) {
-      const currentNum = parseStmtNumber(stmt.number);
-      const projWbsStmts = allCombinedStatements.filter(s =>
-        s.projectId === stmt.projectId &&
-        !(s as any).isArchived &&
-        s.selectedMinuteIds &&
-        s.selectedMinuteIds.length > 0
+      const projWbsStmts = allCombinedStatements
+        .filter(s =>
+          s &&
+          s.projectId === stmt.projectId &&
+          isStatementActiveInChain(s) &&
+          s.selectedMinuteIds &&
+          s.selectedMinuteIds.length > 0
+        )
+        .sort(compareStatementsSequence);
+
+      const allowedMinuteIds = new Set<string>(
+        (minutes || [])
+          .filter(
+            (min: any) =>
+              min &&
+              String(min.projectId || '') === String(stmt.projectId || '') &&
+              isMinuteAllowedInStatementStatus(min, isCbsContract),
+          )
+          .map((min: any) => String(min.id)),
       );
+      const isMinuteEligible = (mid: string) =>
+        allowedMinuteIds.size === 0 || allowedMinuteIds.has(String(mid));
 
       const currentMinuteIds = new Set<string>();
       const prevMinuteIds = new Set<string>();
 
       projWbsStmts.forEach(s => {
-        const num = parseStmtNumber(s.number);
-        if (num <= currentNum) {
-          s.selectedMinuteIds?.forEach((id: string) => currentMinuteIds.add(id));
+        const cmp = compareStatementsSequence(s, stmt);
+        if (s.id === stmt.id || cmp <= 0) {
+          s.selectedMinuteIds?.forEach((id: string) => {
+            if (isMinuteEligible(id)) currentMinuteIds.add(id);
+          });
         }
-        if (num < currentNum) {
-          s.selectedMinuteIds?.forEach((id: string) => prevMinuteIds.add(id));
+        if (s.id !== stmt.id && cmp < 0) {
+          s.selectedMinuteIds?.forEach((id: string) => {
+            if (isMinuteEligible(id)) prevMinuteIds.add(id);
+          });
         }
       });
 
       if (currentMinuteIds.size === 0) {
-        stmt.selectedMinuteIds.forEach((id: string) => currentMinuteIds.add(id));
+        stmt.selectedMinuteIds.forEach((id: string) => {
+          if (isMinuteEligible(id)) currentMinuteIds.add(id);
+        });
       }
 
       let excludedInvoiceAmount = 0;
@@ -352,13 +454,42 @@ export default function AdjustmentTab({
       const starredCurrMap = new Map<string, number>();
       const starredPrevMap = new Map<string, number>();
 
+      const evalCtx = {
+        project: currentProject,
+        projectId: String(stmt.projectId || selectedProjectId || ''),
+        estimates: effectiveEstimates,
+        variations: effectiveVariations,
+      };
+
+      const computeRowAdjustmentAmount = (m: any): { amount: number; held: boolean } => {
+        const evaluated = evaluateMetreRowFinancials(m, evalCtx, {
+          quantityMode: 'ACTIVE',
+          overrideUnitPrice: getRowEffectivePrice(m),
+        });
+        if (evaluated.isHeldForUnapprovedNewPrice) {
+          return { amount: 0, held: true };
+        }
+        const multipliers = getMultipliers(
+          m.itemCode,
+          m.itemType || 'NORMAL',
+          m.independentCoefficient || 1,
+          {
+            isUnbudgetedBasePriceListItem: evaluated.isUnbudgetedBaseItem,
+            priceListId: m.priceListId,
+          },
+        );
+        return {
+          amount: m.partialTotal * evaluated.unitPrice * multipliers.total,
+          held: false,
+        };
+      };
+
       currentMinuteIds.forEach((minId: string) => {
-        const associatedMetres = metres.filter(m => m.minuteId === minId && !(m as any).isArchived);
+        const associatedMetres = metres.filter(m => m.minuteId === minId && !isDocumentArchived(m));
         associatedMetres.forEach(m => {
           const itemType = String(m.itemType || 'NORMAL').toUpperCase();
-          const price = getRowEffectivePrice(m);
-          const multipliers = getMultipliers(m.itemCode, m.itemType || 'NORMAL', m.independentCoefficient || 1);
-          const amount = m.partialTotal * price * multipliers.total;
+          const { amount, held } = computeRowAdjustmentAmount(m);
+          if (held) return;
 
           if (!prevMinuteIds.has(minId)) {
             if (itemType === 'INVOICE') excludedInvoiceAmount += amount;
@@ -388,10 +519,13 @@ export default function AdjustmentTab({
       });
 
       prevMinuteIds.forEach((minId: string) => {
-        const associatedMetres = metres.filter(m => m.minuteId === minId && !(m as any).isArchived);
+        const associatedMetres = metres.filter(m => m.minuteId === minId && !isDocumentArchived(m));
         associatedMetres.forEach(m => {
           const itemType = String(m.itemType || 'NORMAL').toUpperCase();
           if (excludeInvoice && itemType === 'INVOICE') return;
+
+          const { amount, held } = computeRowAdjustmentAmount(m);
+          if (held) return;
 
           const chapter = cleanChapterCode(m.itemCode);
           const disc = detectDiscipline(m.priceListId || (m as any).discipline, m.itemCode, m.description);
@@ -402,10 +536,6 @@ export default function AdjustmentTab({
           if (!chapterDisciplineMap.has(chapter)) {
             chapterDisciplineMap.set(chapter, disc.key);
           }
-
-          const price = getRowEffectivePrice(m);
-          const multipliers = getMultipliers(m.itemCode, m.itemType || 'NORMAL', m.independentCoefficient || 1);
-          const amount = m.partialTotal * price * multipliers.total;
 
           prevChapterMap.set(compKey, (prevChapterMap.get(compKey) || 0) + amount);
           prevChapterMap.set(chapter, (prevChapterMap.get(chapter) || 0) + amount);
@@ -427,7 +557,7 @@ export default function AdjustmentTab({
 
         const sCurr = starredCurrMap.get(key) || 0;
         const sPrev = starredPrevMap.get(key) || 0;
-        starredNetMap.set(key, Math.max(0, sCurr - sPrev));
+        starredNetMap.set(key, sCurr - sPrev);
       });
 
       const sortedCompositeKeys = Array.from(compositeSet).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
@@ -456,7 +586,55 @@ export default function AdjustmentTab({
     return emptyRes;
   };
 
-  const getChapterAmounts = (statementId: string, excludeInvoice = formData.excludeInvoiceItems !== false) => {
+  const getProjectCbsNodesList = (): any[] => {
+    try {
+      const rawNodes = localStorage.getItem('hamyar_cbs_nodes');
+      if (rawNodes) {
+        const allNodes = JSON.parse(rawNodes);
+        if (Array.isArray(allNodes)) {
+          return allNodes.filter(
+            (n: any) => n && !n.isArchived && String(n.projectId || '') === String(selectedProjectId || '')
+          );
+        }
+      }
+    } catch (e) {
+      console.error("Error reading hamyar_cbs_nodes", e);
+    }
+    return [];
+  };
+
+  const getCbsPeriodBreakdown = (
+    statementId: string,
+    recordOverride?: Partial<AdjustmentRecord>
+  ) => {
+    const stmt = allCombinedStatements.find(s => s.id === statementId);
+    const empty = {
+      chapterMap: new Map<string, number>(),
+      rawChapterMap: new Map<string, number>(),
+      foreignMap: new Map<string, number>(),
+      voMetaByCode: new Map<string, { isVoNewLeaf: boolean; variationId?: string; baseIndexPeriod?: string; baseIndexOverride?: number }>(),
+      totalPeriodWork: 0,
+      totalEligibleRialWork: 0,
+      totalExcludedForeignWork: 0,
+      leafCount: 0,
+    };
+    if (!stmt || !Array.isArray(stmt.values)) return empty;
+    const cfg = resolveCbsAdjustmentConfig(currentProject, recordOverride ?? formData);
+    return computeCbsStatementPeriodBreakdown({
+      projectId: String(stmt.projectId || selectedProjectId || ''),
+      statement: stmt,
+      cbsNodes: getProjectCbsNodesList(),
+      excludeForeignPortion: cfg.excludeForeignPortion,
+      foreignCurrencyPortionPercent: cfg.foreignCurrencyPortionPercent,
+      projectCurrency: currentProject?.currency || 'ریال',
+    });
+  };
+
+  const getChapterAmounts = (
+    statementId: string,
+    excludeInvoice = formData.excludeInvoiceItems !== false,
+    recordOverride?: Partial<AdjustmentRecord>
+  ) => {
     const stmt = allCombinedStatements.find(s => s.id === statementId);
     if (!stmt) return new Map<string, number>();
 
@@ -464,101 +642,12 @@ export default function AdjustmentTab({
       return getStatementChapterBreakdown(statementId, excludeInvoice).netMap;
     }
 
-    const chapterMap = new Map<string, number>();
-
-    // CASE 2: CBS Statement (with values & cbs nodes)
+    // CASE 2: CBS Statement — uses authoritative period progress directly (never curr-prev, never full-budget fallback)
     if (stmt.values && Array.isArray(stmt.values)) {
-      let projNodes: any[] = [];
-      try {
-        const rawNodes = localStorage.getItem('hamyar_cbs_nodes');
-        if (rawNodes) {
-          const allNodes = JSON.parse(rawNodes);
-          projNodes = allNodes.filter((n: any) => n.projectId === selectedProjectId);
-        }
-      } catch (e) {
-        console.error("Error reading hamyar_cbs_nodes", e);
-      }
-
-      if (projNodes.length === 0 && selectedProjectId === '2') {
-        projNodes = [
-          { id: '1', projectId: '2', code: '01', title: 'عملیات خاکی و تسطیح', parentId: null, budget: 1500000000 },
-          { id: '1.1', projectId: '2', code: '01.01', title: 'خاکبرداری زمین‌های نرم', parentId: '1', budget: 900000000 },
-          { id: '1.2', projectId: '2', code: '01.02', title: 'تسطیح و رگلاژ نهایی', parentId: '1', budget: 600000000 },
-          { id: '2', projectId: '2', code: '02', title: 'سازه و بتن‌ریزی', parentId: null, budget: 3500000000 },
-          { id: '2.1', projectId: '2', code: '02.01', title: 'آرماتوربندی و قالب‌بندی', parentId: '2', budget: 2000000000 },
-          { id: '2.2', projectId: '2', code: '02.02', title: 'بتن‌ریزی فونداسیون و سقف', parentId: '2', budget: 1500000000 },
-          { id: '3', projectId: '2', code: '03', title: 'تاسیسات مکانیکی و برقی', parentId: null, budget: 2000000000 },
-          { id: '3.1', projectId: '2', code: '03.01', title: 'لوله‌کشی و کانال‌کشی', parentId: '3', budget: 1200000000 },
-          { id: '3.2', projectId: '2', code: '03.02', title: 'کابل‌کشی و تابلو برق', parentId: '3', budget: 800000000 }
-        ];
-      }
-
-      const nodeMap = new Map<string, any>();
-      projNodes.forEach(n => nodeMap.set(n.id, n));
-
-      stmt.values.forEach((v: any) => {
-        const node = nodeMap.get(v.cbsId);
-        if (!node) return;
-
-        const hasChildValues = projNodes.some(child => child.parentId === node.id && stmt.values.some((sv: any) => sv.cbsId === child.id));
-        if (hasChildValues) {
-          return;
-        }
-
-        const currProgress = Number(v.currentProgressPercent) || 0;
-        const prevProgress = Number(v.previousProgressPercent) || 0;
-        const periodProgressPercent = Math.max(0, currProgress - prevProgress);
-
-        let nodeBudget = Number(node.budget) || 0;
-        if (nodeBudget === 0 && node.quantity && node.unitPrice) {
-          nodeBudget = node.quantity * node.unitPrice;
-        }
-
-        let periodAmount = 0;
-        if (periodProgressPercent > 0 && nodeBudget > 0) {
-          periodAmount = (periodProgressPercent / 100) * nodeBudget;
-        } else if (v.currentQuantity && v.currentQuantity > 0 && node.unitPrice) {
-          periodAmount = v.currentQuantity * node.unitPrice;
-        } else if (currProgress > 0 && nodeBudget > 0 && prevProgress === 0) {
-          periodAmount = (currProgress / 100) * nodeBudget;
-        }
-
-        if (periodAmount > 0) {
-          let currNode: any = node;
-          const visitedNodes = new Set<string>();
-          while (currNode && !visitedNodes.has(currNode.id)) {
-            visitedNodes.add(currNode.id);
-            let cCode = currNode.code ? String(currNode.code).trim() : '';
-            if (cCode.length === 1 && !isNaN(Number(cCode))) cCode = '0' + cCode;
-            if (cCode) {
-              chapterMap.set(cCode, (chapterMap.get(cCode) || 0) + periodAmount);
-            }
-            if (currNode.parentId && nodeMap.has(currNode.parentId)) {
-              currNode = nodeMap.get(currNode.parentId);
-            } else if (currNode.code && currNode.code.includes('.')) {
-              const pCode = currNode.code.split('.').slice(0, -1).join('.');
-              const pNode = projNodes.find((pn: any) => pn.code === pCode);
-              currNode = pNode || null;
-            } else {
-              currNode = null;
-            }
-          }
-        }
-      });
-
-      if (chapterMap.size === 0 && projNodes.length > 0) {
-        projNodes.forEach(n => {
-          let code = n.code ? String(n.code).trim() : '01';
-          if (code.length === 1 && !isNaN(Number(code))) code = '0' + code;
-          let b = Number(n.budget) || (n.quantity && n.unitPrice ? n.quantity * n.unitPrice : 100000000);
-          chapterMap.set(code, b);
-        });
-      }
-
-      return chapterMap;
+      return getCbsPeriodBreakdown(statementId, recordOverride).chapterMap;
     }
 
-    return chapterMap;
+    return new Map<string, number>();
   };
 
   interface CbsItemNode {
@@ -567,43 +656,31 @@ export default function AdjustmentTab({
     title: string;
     budget: number;
     parentId: string | null;
+    disciplineKey?: 'ENG' | 'PROC' | 'CONST' | 'OTHER';
+    isForeignCurrency?: boolean;
     children: CbsItemNode[];
   }
 
   const getProjectCbsTree = (): CbsItemNode[] => {
-    let projNodes: any[] = [];
-    try {
-      const rawNodes = localStorage.getItem('hamyar_cbs_nodes');
-      if (rawNodes) {
-        const allNodes = JSON.parse(rawNodes);
-        projNodes = allNodes.filter((n: any) => n.projectId === selectedProjectId);
-      }
-    } catch (e) {
-      console.error("Error reading hamyar_cbs_nodes", e);
-    }
-
-    if (projNodes.length === 0 && selectedProjectId === '2') {
-      projNodes = [
-        { id: '1', projectId: '2', code: '01', title: 'عملیات خاکی و تسطیح', parentId: null, budget: 1500000000 },
-        { id: '1.1', projectId: '2', code: '01.01', title: 'خاکبرداری زمین‌های نرم', parentId: '1', budget: 900000000 },
-        { id: '1.2', projectId: '2', code: '01.02', title: 'تسطیح و رگلاژ نهایی', parentId: '1', budget: 600000000 },
-        { id: '2', projectId: '2', code: '02', title: 'سازه و بتن‌ریزی', parentId: null, budget: 3500000000 },
-        { id: '2.1', projectId: '2', code: '02.01', title: 'آرماتوربندی و قالب‌بندی', parentId: '2', budget: 2000000000 },
-        { id: '2.2', projectId: '2', code: '02.02', title: 'بتن‌ریزی فونداسیون و سقف', parentId: '2', budget: 1500000000 },
-        { id: '3', projectId: '2', code: '03', title: 'تاسیسات مکانیکی و برقی', parentId: null, budget: 2000000000 },
-        { id: '3.1', projectId: '2', code: '03.01', title: 'لوله‌کشی و کانال‌کشی', parentId: '3', budget: 1200000000 },
-        { id: '3.2', projectId: '2', code: '03.02', title: 'کابل‌کشی و تابلو برق', parentId: '3', budget: 800000000 }
-      ];
-    }
-
+    const projNodes = getProjectCbsNodesList();
     const itemMap = new Map<string, CbsItemNode>();
     const codeMap = new Map<string, CbsItemNode>();
+    const normProjCurr = String(currentProject?.currency || 'ریال').trim().toUpperCase();
 
     projNodes.forEach(n => {
-      let code = n.code ? String(n.code).trim() : '01';
-      if (code.length === 1 && !isNaN(Number(code))) code = '0' + code;
-      let b = Number(n.budget) || 0;
+      const code = normalizeCbsCodeClean(n.code) || '01';
+      let b = Number(n.budget ?? n.totalPrice) || 0;
       if (b === 0 && n.quantity && n.unitPrice) b = n.quantity * n.unitPrice;
+      const nodeCurr = String(n.currency || '').trim().toUpperCase();
+      const isFx =
+        n.isForeignCurrency === true ||
+        Boolean(
+          nodeCurr &&
+            nodeCurr !== 'ریال' &&
+            nodeCurr !== 'IRR' &&
+            nodeCurr !== 'RIAL' &&
+            nodeCurr !== normProjCurr
+        );
 
       const node: CbsItemNode = {
         id: String(n.id),
@@ -611,6 +688,8 @@ export default function AdjustmentTab({
         title: n.title || `آیتم ${code}`,
         budget: b,
         parentId: n.parentId ? String(n.parentId) : null,
+        disciplineKey: classifyCbsNodeDiscipline(n),
+        isForeignCurrency: isFx,
         children: []
       };
       itemMap.set(node.id, node);
@@ -719,9 +798,10 @@ export default function AdjustmentTab({
     statementId: string,
     selectedCodes?: string[],
     disciplineKey?: string,
-    excludeInvoice = true
+    excludeInvoice = true,
+    recordOverride?: Partial<AdjustmentRecord>
   ): number => {
-    const chapterMap = getChapterAmounts(statementId, excludeInvoice);
+    const chapterMap = getChapterAmounts(statementId, excludeInvoice, recordOverride);
     if (!isCbsMode) {
       if (rootCode.includes('_')) {
         return chapterMap.get(rootCode) ?? chapterMap.get(parseCompositeChapterKey(rootCode).chapterCode) ?? 0;
@@ -733,42 +813,13 @@ export default function AdjustmentTab({
       return chapterMap.get(rootCode) || 0;
     }
 
-    const tree = getProjectCbsTree();
-    const paddedRoot = rootCode.length === 1 && !isNaN(Number(rootCode)) ? '0' + rootCode : rootCode;
-    const rootNode = tree.find(r => r.code === rootCode || r.code === paddedRoot);
-
-    if (!rootNode) {
-      return chapterMap.get(rootCode) || chapterMap.get(paddedRoot) || 0;
-    }
-
-    const childCodes = getAllChildCodes(rootNode);
-    if (childCodes.length === 0) {
-      return chapterMap.get(rootNode.code) || chapterMap.get(rootCode) || 0;
-    }
-
-    if (!selectedCodes || selectedCodes.length === 0) {
-      return chapterMap.get(rootNode.code) || 0;
-    }
-
-    const selectedSet = new Set(selectedCodes);
-    const selectedChildrenCount = childCodes.filter(c => selectedSet.has(c)).length;
-    const isRootFullySelected = (selectedSet.has(rootNode.code) && (childCodes.length === 0 || selectedChildrenCount === childCodes.length)) ||
-      (childCodes.length > 0 && selectedChildrenCount === childCodes.length);
-
-    if (isRootFullySelected) {
-      return chapterMap.get(rootNode.code) || 0;
-    }
-
-    const subSum = getTopSelectedSubNodesSum(rootNode, selectedSet, chapterMap);
-    if (subSum > 0 || selectedChildrenCount > 0) {
-      return subSum;
-    }
-
-    if (selectedSet.has(rootNode.code)) {
-      return chapterMap.get(rootNode.code) || 0;
-    }
-
-    return 0;
+    return resolveCbsRootEffectiveAmountFromBreakdown({
+      rootCode,
+      cbsNodes: getProjectCbsNodesList(),
+      projectId: String(selectedProjectId || ''),
+      amountMap: chapterMap,
+      selectedCodes,
+    });
   };
 
   const updateSelectedRootCodes = (newCodes: string[]) => {
@@ -957,35 +1008,178 @@ export default function AdjustmentTab({
     delayType?: 'ON_TIME' | 'AUTHORIZED_DELAY' | 'UNAUTHORIZED_DELAY',
     capIdx?: number,
     starredPortionAmount?: number,
-    starredBaseIndexOverride?: number
+    starredBaseIndexOverride?: number,
+    adjustableFactor = 1
   ) => {
-    if (!baseIdx || baseIdx <= 0) return 0;
-    const effectivePerfIdx =
-      delayType === 'UNAUTHORIZED_DELAY' && capIdx && capIdx > 0
-        ? Math.min(perfIdx, capIdx)
-        : perfIdx;
+    return computeAdjustmentChapterValue({
+      amount,
+      baseIdx,
+      perfIdx,
+      ratio,
+      coeff,
+      delayType,
+      capIdx,
+      starredPortionAmount,
+      starredBaseIndexOverride,
+      adjustableFactor,
+    }).val;
+  };
 
-    if (
-      starredPortionAmount &&
-      starredPortionAmount > 0 &&
-      starredBaseIndexOverride &&
-      starredBaseIndexOverride > 0 &&
-      amount > 0
-    ) {
-      const clampedStarred = Math.min(amount, starredPortionAmount);
-      const normalAmount = Math.max(0, amount - clampedStarred);
-      const normalAdj = normalAmount * (effectivePerfIdx / baseIdx - 1) * ratio * coeff;
-      const starredAdj = clampedStarred * (effectivePerfIdx / starredBaseIndexOverride - 1) * ratio * coeff;
-      return normalAdj + starredAdj;
-    }
+  /**
+   * Build an immutable financial snapshot of chapter & period adjustment lines.
+   * Locked permanently once Employer approves / freezes the adjustment record.
+   */
+  const buildAdjustmentFinancialSnapshot = (
+    record: Partial<AdjustmentRecord>,
+    isFrozenSnapshot = false
+  ): AdjustmentFinancialSnapshot | undefined => {
+    if (!record.statementId) return undefined;
+    const cbsCfg = isCbsMode ? resolveCbsAdjustmentConfig(currentProject, record) : null;
+    const adjustableFactor = cbsCfg ? cbsCfg.adjustableFactor : 1;
+    const coeff = record.coefficient ?? (cbsCfg ? cbsCfg.suggestedDefaultCoeff : 0.95);
+    const excludeInvoice = record.excludeInvoiceItems !== false;
+    const breakdown = !isCbsMode ? getStatementChapterBreakdown(record.statementId, excludeInvoice) : null;
+    const cbsBreakdown = isCbsMode ? getCbsPeriodBreakdown(record.statementId, record) : null;
+    const totalDays = record.totalDays || 1;
+    const selectedCodes = record.selectedRootCodes;
+    const chapterLines: AdjustmentSnapshotChapterLine[] = [];
 
-    return amount * (effectivePerfIdx / baseIdx - 1) * ratio * coeff;
+    let grossTotal = 0;
+    let totalWeightedWork = 0;
+    let weightedRawGrowthSum = 0;
+    let totalExcludedForeign = 0;
+
+    record.periods?.forEach(period => {
+      const ratio = period.days / totalDays;
+      period.indices.forEach(idx => {
+        if (selectedCodes && selectedCodes.length > 0 && !selectedCodes.includes(idx.chapterCode)) {
+          if (isCbsMode) {
+            const tree = getProjectCbsTree();
+            const rNode = tree.find(r => r.code === idx.chapterCode);
+            if (rNode) {
+              const childCodes = getAllChildCodes(rNode);
+              const hasSelectedChild = childCodes.some(c => selectedCodes.includes(c));
+              if (!hasSelectedChild) return;
+            } else {
+              return;
+            }
+          }
+        }
+        const { disciplineKey, chapterCode } = parseCompositeChapterKey(idx.chapterCode, idx.discipline);
+        const compKey = makeCompositeChapterKey(disciplineKey, chapterCode);
+        const amount = getRootEffectiveAmount(
+          idx.chapterCode,
+          record.statementId!,
+          selectedCodes,
+          disciplineKey,
+          excludeInvoice,
+          record
+        );
+        const excludedForeignLine =
+          isCbsMode && cbsBreakdown
+            ? resolveCbsRootEffectiveAmountFromBreakdown({
+                rootCode: idx.chapterCode,
+                cbsNodes: getProjectCbsNodesList(),
+                projectId: String(selectedProjectId || ''),
+                amountMap: cbsBreakdown.foreignMap,
+                selectedCodes,
+              })
+            : 0;
+        const currCum = breakdown?.currMap.get(compKey) ?? breakdown?.currMap.get(chapterCode) ?? amount;
+        const prevCum = breakdown?.prevMap.get(compKey) ?? breakdown?.prevMap.get(chapterCode) ?? 0;
+        const starredPortion = breakdown?.starredNetMap.get(compKey) ?? breakdown?.starredNetMap.get(chapterCode) ?? 0;
+        const effectiveStarredBase =
+          idx.starredBaseIndex && idx.starredBaseIndex > 0
+            ? idx.starredBaseIndex
+            : record.starredBaseIndexOverride;
+
+        const computed = computeAdjustmentChapterValue({
+          amount,
+          baseIdx: idx.baseIndex,
+          perfIdx: idx.performanceIndex,
+          ratio,
+          coeff,
+          delayType: record.delayType,
+          capIdx: idx.capIndex,
+          starredPortionAmount: starredPortion,
+          starredBaseIndexOverride: effectiveStarredBase,
+          adjustableFactor,
+        });
+        grossTotal += computed.val;
+        totalExcludedForeign += excludedForeignLine * ratio;
+
+        const periodShareWork = amount * ratio;
+        totalWeightedWork += periodShareWork;
+        if (idx.baseIndex > 0) {
+          weightedRawGrowthSum += periodShareWork * (computed.effectivePerfIdx / idx.baseIndex - 1);
+        }
+
+        chapterLines.push({
+          periodId: period.id,
+          chapterCode: idx.chapterCode,
+          disciplineKey,
+          prevCumulativeWork: Math.round(prevCum),
+          currCumulativeWork: Math.round(currCum),
+          periodWorkAmount: Math.round(amount),
+          ...(isCbsMode ? { excludedForeignAmount: Math.round(excludedForeignLine) } : {}),
+          starredPortionAmount: Math.round(starredPortion),
+          baseIndex: idx.baseIndex,
+          performanceIndex: idx.performanceIndex,
+          capIndex: idx.capIndex,
+          starredBaseIndex: effectiveStarredBase,
+          effectivePerfIndex: computed.effectivePerfIdx,
+          ...(isCbsMode ? { adjustableFactor } : {}),
+          adjustmentAmount: Math.round(computed.val),
+        });
+      });
+    });
+
+    const grossAdjustment = Math.round(grossTotal);
+    const deductedProvisional =
+      record.adjustmentType === 'FINAL' || record.adjustmentType === 'DIFFERENTIAL'
+        ? Math.round(Number(record.deductedProvisionalAmount) || 0)
+        : 0;
+    const netPayableAdjustment = grossAdjustment - deductedProvisional;
+    const weightedAverageK = totalWeightedWork !== 0 ? grossTotal / totalWeightedWork : 0;
+    const weightedIndexGrowthPercent =
+      totalWeightedWork !== 0 ? (weightedRawGrowthSum / totalWeightedWork) * 100 : 0;
+    const nowIso = new Date().toISOString();
+
+    return {
+      grossAdjustment,
+      deductedProvisional,
+      netPayableAdjustment,
+      totalBaseWorkAmount: Math.round(totalWeightedWork),
+      excludedInvoiceAmount: Math.round(breakdown?.excludedInvoiceAmount || 0),
+      ...(isCbsMode ? { excludedForeignTotalAmount: Math.round(totalExcludedForeign) } : {}),
+      starredTotalAmount: Math.round(breakdown?.starredAmount || 0),
+      weightedAverageK,
+      weightedIndexGrowthPercent,
+      adjustmentMode: cbsCfg ? cbsCfg.mode : 'UNIT_PRICE_INDEX',
+      ...(cbsCfg && cbsCfg.mode === 'CBS_FORMULA_EPC' ? { formulaFixedCoeff: cbsCfg.fixedCoeff } : {}),
+      chapterLines,
+      capturedAt: nowIso,
+      ...(isFrozenSnapshot ? { frozenAt: record.frozenAt || nowIso, frozenBy: record.frozenBy } : {}),
+      isFrozenSnapshot,
+    };
   };
 
   /**
    * Calculate gross adjustment, provisional deduction, and net payable adjustment for a record
    */
   const calculateRecordDetailedFinancials = (record: Partial<AdjustmentRecord>) => {
+    if (record.isFinalFrozen && record.financialSnapshot?.isFrozenSnapshot) {
+      const snap = record.financialSnapshot;
+      return {
+        grossAdjustment: snap.grossAdjustment,
+        deductedProvisional: snap.deductedProvisional,
+        netPayableAdjustment: snap.netPayableAdjustment,
+        totalBaseWorkAmount: snap.totalBaseWorkAmount,
+        weightedAverageK: snap.weightedAverageK,
+        weightedIndexGrowthPercent: snap.weightedIndexGrowthPercent,
+      };
+    }
+
     if (!record.statementId) {
       return {
         grossAdjustment: 0,
@@ -997,7 +1191,9 @@ export default function AdjustmentTab({
       };
     }
 
-    const coeff = record.coefficient || 0.95;
+    const cbsCfg = isCbsMode ? resolveCbsAdjustmentConfig(currentProject, record) : null;
+    const adjustableFactor = cbsCfg ? cbsCfg.adjustableFactor : 1;
+    const coeff = record.coefficient ?? (cbsCfg ? cbsCfg.suggestedDefaultCoeff : 0.95);
     const excludeInvoice = record.excludeInvoiceItems !== false;
     const breakdown = !isCbsMode ? getStatementChapterBreakdown(record.statementId, excludeInvoice) : null;
     let grossTotal = 0;
@@ -1028,12 +1224,17 @@ export default function AdjustmentTab({
           record.statementId!,
           selectedCodes,
           idx.discipline,
-          excludeInvoice
+          excludeInvoice,
+          record
         );
         const compKey = idx.chapterCode.includes('_')
           ? idx.chapterCode
           : makeCompositeChapterKey(idx.discipline || 'CIVIL', idx.chapterCode);
         const starredPortion = breakdown?.starredNetMap.get(compKey) ?? breakdown?.starredNetMap.get(idx.chapterCode) ?? 0;
+        const effectiveStarredBase =
+          idx.starredBaseIndex && idx.starredBaseIndex > 0
+            ? idx.starredBaseIndex
+            : record.starredBaseIndexOverride;
 
         const rowAdj = calculateChapterAdjustmentValue(
           amount,
@@ -1044,7 +1245,8 @@ export default function AdjustmentTab({
           record.delayType,
           idx.capIndex,
           starredPortion,
-          record.starredBaseIndexOverride
+          effectiveStarredBase,
+          adjustableFactor
         );
         grossTotal += rowAdj;
 
@@ -1066,8 +1268,8 @@ export default function AdjustmentTab({
         ? Math.round(Number(record.deductedProvisionalAmount) || 0)
         : 0;
     const netPayableAdjustment = grossAdjustment - deductedProvisional;
-    const weightedAverageK = totalWeightedWork > 0 ? grossTotal / totalWeightedWork : 0;
-    const weightedIndexGrowthPercent = totalWeightedWork > 0 ? (weightedRawGrowthSum / totalWeightedWork) * 100 : 0;
+    const weightedAverageK = totalWeightedWork !== 0 ? grossTotal / totalWeightedWork : 0;
+    const weightedIndexGrowthPercent = totalWeightedWork !== 0 ? (weightedRawGrowthSum / totalWeightedWork) * 100 : 0;
 
     return {
       grossAdjustment,
@@ -1091,18 +1293,17 @@ export default function AdjustmentTab({
     let pending = 0;
     let finalCount = 0;
     let provisionalCount = 0;
-    let totalWeightedWorkAll = 0;
     let totalGrossAdjustmentAll = 0;
-    let totalWeightedGrowthAll = 0;
+
+    // Deduplicate base work & weighted index growth per statementId (prefer FINAL/DIFFERENTIAL over PROVISIONAL)
+    const stmtPrimaryWorkMap = new Map<
+      string,
+      { baseWork: number; weightedGrowth: number; priority: number }
+    >();
 
     projectAdjustments.forEach(adj => {
       const details = calculateRecordDetailedFinancials(adj);
-      const status = WorkflowService.getStatus(adj);
-      const isApproved =
-        status === WorkflowStatus.APPROVED_INTERNAL ||
-        status === WorkflowStatus.APPROVED_BY_CONSULTANT ||
-        status === ("APPROVED" as any) ||
-        (adj as any)?.isFinalFrozen;
+      const isApproved = isAdjustmentRecordApproved(adj);
 
       if (isApproved) {
         approved += details.netPayableAdjustment;
@@ -1113,15 +1314,31 @@ export default function AdjustmentTab({
       if (adj.adjustmentType === 'PROVISIONAL') provisionalCount++;
       else finalCount++;
 
-      if (details.totalBaseWorkAmount > 0) {
-        totalWeightedWorkAll += details.totalBaseWorkAmount;
-        totalGrossAdjustmentAll += details.netPayableAdjustment;
-        totalWeightedGrowthAll += details.totalBaseWorkAmount * (details.weightedIndexGrowthPercent / 100);
+      totalGrossAdjustmentAll += details.netPayableAdjustment;
+
+      if (details.totalBaseWorkAmount !== 0) {
+        const stmtKey = String(adj.statementId || adj.id);
+        const priority = adj.adjustmentType === 'PROVISIONAL' ? 1 : 2;
+        const existing = stmtPrimaryWorkMap.get(stmtKey);
+        if (!existing || priority >= existing.priority) {
+          stmtPrimaryWorkMap.set(stmtKey, {
+            baseWork: details.totalBaseWorkAmount,
+            weightedGrowth: details.totalBaseWorkAmount * (details.weightedIndexGrowthPercent / 100),
+            priority,
+          });
+        }
       }
     });
 
-    const avgProjectK = totalWeightedWorkAll > 0 ? totalGrossAdjustmentAll / totalWeightedWorkAll : 0;
-    const avgProjectGrowthPercent = totalWeightedWorkAll > 0 ? (totalWeightedGrowthAll / totalWeightedWorkAll) * 100 : 0;
+    let totalWeightedWorkAll = 0;
+    let totalWeightedGrowthAll = 0;
+    stmtPrimaryWorkMap.forEach((entry) => {
+      totalWeightedWorkAll += entry.baseWork;
+      totalWeightedGrowthAll += entry.weightedGrowth;
+    });
+
+    const avgProjectK = totalWeightedWorkAll !== 0 ? totalGrossAdjustmentAll / totalWeightedWorkAll : 0;
+    const avgProjectGrowthPercent = totalWeightedWorkAll !== 0 ? (totalWeightedGrowthAll / totalWeightedWorkAll) * 100 : 0;
     const initialBudget = Number(currentProject?.initialBudget || currentProject?.baseBudget || 0);
     const ratioToContractPercent = initialBudget > 0 ? (approved / initialBudget) * 100 : 0;
 
@@ -1180,6 +1397,7 @@ export default function AdjustmentTab({
           approvedAdjustmentAmount: analytics.totalApprovedAdjustment,
         };
         localStorage.setItem('hamyar_projects', JSON.stringify(projects));
+        window.dispatchEvent(new Event('projects-updated'));
       }
     } catch (e) {}
   }, [selectedProjectId, analytics.totalApprovedAdjustment]);
@@ -1222,11 +1440,28 @@ export default function AdjustmentTab({
     return 'سه‌ماهه اول ۱۴۰۳';
   }, [currentProject]);
 
+  const canCreateAdjustment = useMemo(() => {
+    if (propCanCreate === false) return false;
+    if (!currentUser) return false;
+    const hasBasePermission = SystemAdminService.checkPermission(
+      currentUser.id,
+      ModuleId.TECHNICAL_OFFICE,
+      'create'
+    );
+    if (!hasBasePermission) return false;
+    if (currentUser.role === 'SYSTEM_ADMIN') return true;
+    const userOrg = SystemAdminService.getOrganization(currentUser.orgId);
+    if (userOrg?.type === OrganizationType.CONTRACTOR) return true;
+    return Boolean(currentProject?.allowConsultantEmployerCreation);
+  }, [propCanCreate, currentUser, currentProject]);
+
   const handleOpenModal = (
     record?: AdjustmentRecord,
     preselectStatementId?: string,
     presetType?: 'PROVISIONAL' | 'FINAL' | 'DIFFERENTIAL'
   ) => {
+    if (!record && (isContractAdjustmentDisabled || !canCreateAdjustment)) return;
+    setModalValidationError(null);
     if (record) {
       setEditingId(record.id);
       let rootCodes = record.selectedRootCodes;
@@ -1266,7 +1501,7 @@ export default function AdjustmentTab({
     } else {
       setEditingId(null);
       const initialForm: Partial<AdjustmentRecord> = {
-        id: Math.random().toString(36).substr(2, 9),
+        id: createSafeId(),
         projectId: selectedProjectId,
         date: new Date().toLocaleDateString('fa-IR'),
         number: (projectAdjustments.length + 1).toString().padStart(2, '0'),
@@ -1315,18 +1550,28 @@ export default function AdjustmentTab({
     const stmtIsCbs = isCbsContract || stmt?.type === 'CBS' || !!(stmt?.values && Array.isArray(stmt.values));
     const excludeInvoice = excludeInvoiceOverride !== undefined ? excludeInvoiceOverride : (formData.excludeInvoiceItems !== false);
 
-    // Check if there is an existing provisional adjustment for this statement
-    const existingProvisional = projectAdjustments.find(
-      a => a.statementId === stmtId && a.adjustmentType === 'PROVISIONAL' && a.id !== editingId
+    // Deduct ONLY employer-approved provisional adjustments for this statement (sum all approved provisionals)
+    const approvedProvisionals = projectAdjustments.filter(
+      a =>
+        a.statementId === stmtId &&
+        a.adjustmentType === 'PROVISIONAL' &&
+        a.id !== editingId &&
+        !isDocumentArchived(a) &&
+        isAdjustmentRecordApproved(a)
     );
-    const existingProvAmount = existingProvisional ? calculateRecordDetailedFinancials(existingProvisional).grossAdjustment : 0;
-    const effectiveAdjType = adjTypeOverride || formData.adjustmentType || (existingProvisional ? 'FINAL' : 'FINAL');
+    const existingProvisional = approvedProvisionals[0];
+    const existingProvAmount = approvedProvisionals.reduce(
+      (sum, prov) => sum + calculateRecordDetailedFinancials(prov).netPayableAdjustment,
+      0
+    );
+    const effectiveAdjType = adjTypeOverride || formData.adjustmentType || 'FINAL';
 
     const chapterMap = getChapterAmounts(stmtId, excludeInvoice);
     const inheritedBaseMap = getInheritedBaseIndexMap();
 
     const { totalDays: calcDays, quarters } = calculateShamsiPeriodAndQuarters(stmt?.startDate, stmt?.endDate);
     const isMultiQuarter = quarters.length > 1;
+    const delayEval = evaluateStatementDelayStatus(currentProject, stmt);
 
     if (stmtIsCbs) {
       let detectedCodes = Array.from(chapterMap.keys()).filter(k => !k.includes('_')).sort();
@@ -1341,6 +1586,8 @@ export default function AdjustmentTab({
       }
       const activeMainRootCodes = getActiveMainRootCodes(allSelectedCodes);
 
+      const cbsCfg = resolveCbsAdjustmentConfig(currentProject, formData);
+      const cbsBd = getCbsPeriodBreakdown(stmtId, formData);
       setFormData(prev => {
         const basePeriods = isMultiQuarter
           ? quarters.map((q, idx) => ({ id: `q_${idx + 1}`, title: q.title, days: q.days, indices: [] }))
@@ -1348,8 +1595,20 @@ export default function AdjustmentTab({
         const newPeriods = basePeriods.map(p => ({
           ...p,
           indices: activeMainRootCodes.map(code => {
-            const bIdx = inheritedBaseMap.get(code) || 100;
-            return { chapterCode: code, baseIndex: bIdx, performanceIndex: bIdx, capIndex: bIdx };
+            const voMeta = cbsBd.voMetaByCode.get(code);
+            const bIdx = voMeta?.baseIndexOverride ?? inheritedBaseMap.get(code) ?? 100;
+            return {
+              chapterCode: code,
+              baseIndex: bIdx,
+              performanceIndex: bIdx,
+              capIndex: bIdx,
+              ...(voMeta?.isVoNewLeaf
+                ? {
+                    isStarredCustomBase: true,
+                    ...(voMeta.baseIndexPeriod ? { customBasePeriodTitle: voMeta.baseIndexPeriod } : {}),
+                  }
+                : {}),
+            };
           })
         }));
         return {
@@ -1360,8 +1619,15 @@ export default function AdjustmentTab({
           selectedRootCodes: allSelectedCodes,
           periods: newPeriods,
           adjustmentType: effectiveAdjType,
+          ...(!editingId
+            ? {
+                delayType: delayEval.suggestedDelayType,
+                coefficient: cbsCfg.mode === 'CBS_FORMULA_EPC' ? 1 : delayEval.suggestedCoefficient,
+              }
+            : {}),
           linkedProvisionalAdjustmentId: existingProvisional?.id,
           deductedProvisionalAmount: (effectiveAdjType === 'FINAL' || effectiveAdjType === 'DIFFERENTIAL') ? existingProvAmount : 0,
+          recordedStatementNetAmount: Math.round(cbsBd.totalEligibleRialWork),
         };
       });
     } else {
@@ -1413,6 +1679,7 @@ export default function AdjustmentTab({
               baseIndex: initBase,
               performanceIndex: initPerf,
               capIndex: provIdx?.capIndex || initPerf,
+              starredBaseIndex: provIdx?.starredBaseIndex,
               discipline: disciplineKey,
               disciplineTitle: discInfo.title,
               chapterTitle: chTitle,
@@ -1427,6 +1694,12 @@ export default function AdjustmentTab({
           selectedRootCodes: activeCompositeKeys,
           periods: newPeriods,
           adjustmentType: effectiveAdjType,
+          ...(!editingId
+            ? {
+                delayType: delayEval.suggestedDelayType,
+                coefficient: delayEval.suggestedCoefficient,
+              }
+            : {}),
           linkedProvisionalAdjustmentId: existingProvisional?.id,
           deductedProvisionalAmount: (effectiveAdjType === 'FINAL' || effectiveAdjType === 'DIFFERENTIAL') ? existingProvAmount : 0,
           recordedStatementNetAmount: Math.round(breakdown.totalNetPeriod),
@@ -1439,7 +1712,73 @@ export default function AdjustmentTab({
    * Re-sync existing saved adjustment with updated statement metre rows while preserving entered indices
    */
   const handleSyncRecordWithStatement = (adj: AdjustmentRecord) => {
+    if (isRecordLockedForEdit(adj)) return;
+
     const excludeInvoice = adj.excludeInvoiceItems !== false;
+    const stmt = allCombinedStatements.find(s => s.id === adj.statementId);
+    const stmtIsCbs = Boolean(stmt && Array.isArray(stmt.values));
+
+    if (stmtIsCbs) {
+      const cbsBd = getCbsPeriodBreakdown(adj.statementId, adj);
+      const activeRoots = getActiveMainRootCodes(adj.selectedRootCodes || Array.from(cbsBd.chapterMap.keys()));
+      const updatedPeriods = (adj.periods || []).map(p => {
+        const existingMap = new Map<string, ChapterPeriodIndex>();
+        (p.indices || []).forEach(idx => existingMap.set(normalizeCbsCodeClean(idx.chapterCode), idx));
+        const syncedIndices = activeRoots.map(code => {
+          const norm = normalizeCbsCodeClean(code);
+          const oldIdx = existingMap.get(norm);
+          const voMeta = cbsBd.voMetaByCode.get(norm);
+          const baseIdx = oldIdx?.baseIndex ?? voMeta?.baseIndexOverride ?? 100;
+          return {
+            chapterCode: norm,
+            baseIndex: baseIdx,
+            performanceIndex: oldIdx?.performanceIndex ?? baseIdx,
+            capIndex: oldIdx?.capIndex ?? oldIdx?.performanceIndex ?? baseIdx,
+            starredBaseIndex: oldIdx?.starredBaseIndex,
+            ...(voMeta?.isVoNewLeaf
+              ? {
+                  isStarredCustomBase: true,
+                  ...(voMeta.baseIndexPeriod ? { customBasePeriodTitle: voMeta.baseIndexPeriod } : {}),
+                }
+              : {}),
+            chapterTitle: oldIdx?.chapterTitle || getChapterTitle(norm),
+          };
+        });
+        return { ...p, indices: syncedIndices };
+      });
+      const draftRecord: AdjustmentRecord = {
+        ...adj,
+        periods: updatedPeriods,
+        recordedStatementNetAmount: Math.round(cbsBd.totalEligibleRialWork),
+      };
+      const recomputed = calculateRecordDetailedFinancials(draftRecord);
+      const snapshot = buildAdjustmentFinancialSnapshot(draftRecord, false);
+      const authorOrg = currentUser ? SystemAdminService.getOrganization(currentUser.orgId) : undefined;
+      const syncEvent = {
+        id: createSafeId(),
+        timestamp: Date.now(),
+        action: 'EDIT' as WorkflowAction,
+        fromStatus: adj.status || WorkflowStatus.DRAFT,
+        toStatus: adj.status || WorkflowStatus.DRAFT,
+        actorUserId: currentUser?.id || '',
+        actorName: currentUser ? formatUserDisplayFormal(currentUser, authorOrg) : 'کاربر',
+        comment: `همگام‌سازی خودکار با صورت‌وضعیت CBS (کارکرد مشمول جدید: ${Math.round(cbsBd.totalEligibleRialWork).toLocaleString('fa-IR')} ریال | خالص تعدیل: ${recomputed.netPayableAdjustment.toLocaleString('fa-IR')} ریال)`,
+      };
+      const updatedRecord: AdjustmentRecord = {
+        ...draftRecord,
+        netPayableAmount: recomputed.netPayableAdjustment,
+        financialSnapshot: snapshot,
+        workflowHistory: [...(adj.workflowHistory || []), syncEvent],
+      };
+      const nextAdj = adjustments.map(a => a.id === adj.id ? updatedRecord : a);
+      setAdjustments(nextAdj);
+      try {
+        localStorage.setItem('hamyar_adjustments', JSON.stringify(nextAdj));
+        window.dispatchEvent(new Event('adjustments-updated'));
+      } catch {}
+      return;
+    }
+
     const breakdown = getStatementChapterBreakdown(adj.statementId, excludeInvoice);
     const activeCompositeKeys = breakdown.compositeKeys.length > 0 ? breakdown.compositeKeys : (adj.selectedRootCodes || []);
 
@@ -1461,6 +1800,7 @@ export default function AdjustmentTab({
           baseIndex: oldIdx?.baseIndex ?? 100,
           performanceIndex: oldIdx?.performanceIndex ?? 100,
           capIndex: oldIdx?.capIndex ?? oldIdx?.performanceIndex ?? 100,
+          starredBaseIndex: oldIdx?.starredBaseIndex,
           discipline: disciplineKey,
           disciplineTitle: discInfo.title,
           chapterTitle: oldIdx?.chapterTitle || getChapterTitle(chapterCode, disciplineKey),
@@ -1470,17 +1810,52 @@ export default function AdjustmentTab({
       return { ...p, indices: syncedIndices };
     });
 
-    const updatedRecord: AdjustmentRecord = {
+    const draftRecord: AdjustmentRecord = {
       ...adj,
       selectedRootCodes: activeCompositeKeys,
       periods: updatedPeriods,
       recordedStatementNetAmount: Math.round(breakdown.totalNetPeriod),
     };
+    const recomputed = calculateRecordDetailedFinancials(draftRecord);
+    const snapshot = buildAdjustmentFinancialSnapshot(draftRecord, false);
+    const authorOrg = currentUser ? SystemAdminService.getOrganization(currentUser.orgId) : undefined;
+    const syncEvent = {
+      id: createSafeId(),
+      timestamp: Date.now(),
+      action: 'EDIT' as WorkflowAction,
+      fromStatus: adj.status || WorkflowStatus.DRAFT,
+      toStatus: adj.status || WorkflowStatus.DRAFT,
+      actorUserId: currentUser?.id || '',
+      actorName: currentUser ? formatUserDisplayFormal(currentUser, authorOrg) : 'کاربر',
+      comment: `همگام‌سازی خودکار با صورت‌وضعیت مرجع (خالص کارکرد جدید: ${Math.round(breakdown.totalNetPeriod).toLocaleString('fa-IR')} ریال | خالص تعدیل: ${recomputed.netPayableAdjustment.toLocaleString('fa-IR')} ریال)`,
+    };
 
-    setAdjustments(adjustments.map(a => a.id === adj.id ? updatedRecord : a));
+    const updatedRecord: AdjustmentRecord = {
+      ...draftRecord,
+      netPayableAmount: recomputed.netPayableAdjustment,
+      financialSnapshot: snapshot,
+      workflowHistory: [...(adj.workflowHistory || []), syncEvent],
+    };
+
+    const nextAdj = adjustments.map(a => a.id === adj.id ? updatedRecord : a);
+    setAdjustments(nextAdj);
+    try {
+      localStorage.setItem('hamyar_adjustments', JSON.stringify(nextAdj));
+      window.dispatchEvent(new Event('adjustments-updated'));
+    } catch {}
   };
 
-  const applyBulkIndex = (targetField: 'baseIndex' | 'performanceIndex' | 'capIndex', rawValue: string) => {
+  const showSmartNotice = (msg: string) => {
+    setSmartIndexNotice(msg);
+    setTimeout(() => {
+      setSmartIndexNotice((curr) => (curr === msg ? null : curr));
+    }, 3600);
+  };
+
+  const applyBulkIndex = (
+    targetField: 'baseIndex' | 'performanceIndex' | 'capIndex' | 'starredBaseIndex',
+    rawValue: string
+  ) => {
     const num = parseFloat(toEngDigits(rawValue));
     if (isNaN(num) || num <= 0) return;
     setFormData(prev => ({
@@ -1500,6 +1875,112 @@ export default function AdjustmentTab({
     }));
   };
 
+  const handleCopyIndicesFromPreviousAdjustment = () => {
+    const candidates = projectAdjustments
+      .filter(a => a.id !== editingId && !isDocumentArchived(a) && Array.isArray(a.periods) && a.periods.length > 0)
+      .sort((a, b) => {
+        const stA = allCombinedStatements.find(s => s.id === a.statementId);
+        const stB = allCombinedStatements.find(s => s.id === b.statementId);
+        const numA = stA ? parseStmtNumber(stA.number) : parseStmtNumber(a.number);
+        const numB = stB ? parseStmtNumber(stB.number) : parseStmtNumber(b.number);
+        if (numB !== numA) return numB - numA;
+        return String(b.date || '').localeCompare(String(a.date || ''));
+      });
+
+    if (candidates.length === 0) {
+      showSmartNotice('سند تعدیل قبلی معتبری برای کپی شاخص‌ها در این پروژه یافت نشد.');
+      return;
+    }
+
+    const currentStmt = allCombinedStatements.find(s => s.id === formData.statementId);
+    const currentStmtNum = currentStmt ? parseStmtNumber(currentStmt.number) : 999999;
+    const priorBeforeCurrent = candidates.find(a => {
+      const st = allCombinedStatements.find(s => s.id === a.statementId);
+      const stNum = st ? parseStmtNumber(st.number) : parseStmtNumber(a.number);
+      return stNum <= currentStmtNum;
+    });
+    const sourceAdj = priorBeforeCurrent || candidates[0];
+    const sourcePeriod = sourceAdj.periods[sourceAdj.periods.length - 1];
+    const sourceMapByComposite = new Map<string, ChapterPeriodIndex>();
+    const sourceMapByChapter = new Map<string, ChapterPeriodIndex>();
+
+    (sourcePeriod?.indices || []).forEach(idx => {
+      const { disciplineKey, chapterCode } = parseCompositeChapterKey(idx.chapterCode, idx.discipline);
+      sourceMapByComposite.set(makeCompositeChapterKey(disciplineKey, chapterCode), idx);
+      if (!sourceMapByChapter.has(chapterCode)) {
+        sourceMapByChapter.set(chapterCode, idx);
+      }
+    });
+
+    let updatedCount = 0;
+    setFormData(prev => ({
+      ...prev,
+      starredBaseIndexOverride: prev.starredBaseIndexOverride ?? sourceAdj.starredBaseIndexOverride,
+      periods: (prev.periods || []).map(p => ({
+        ...p,
+        indices: (p.indices || []).map(idx => {
+          const { disciplineKey, chapterCode } = parseCompositeChapterKey(idx.chapterCode, idx.discipline);
+          if (activeDisciplineFilter !== 'ALL' && disciplineKey !== activeDisciplineFilter) {
+            return idx;
+          }
+          const matched =
+            sourceMapByComposite.get(makeCompositeChapterKey(disciplineKey, chapterCode)) ||
+            sourceMapByChapter.get(chapterCode);
+          if (!matched) return idx;
+          updatedCount += 1;
+          return {
+            ...idx,
+            baseIndex: matched.baseIndex > 0 ? matched.baseIndex : idx.baseIndex,
+            performanceIndex: matched.performanceIndex > 0 ? matched.performanceIndex : idx.performanceIndex,
+            capIndex: matched.capIndex && matched.capIndex > 0 ? matched.capIndex : idx.capIndex,
+            starredBaseIndex: matched.starredBaseIndex ?? idx.starredBaseIndex,
+          };
+        }),
+      })),
+    }));
+
+    showSmartNotice(
+      updatedCount > 0
+        ? `شاخص‌های ${updatedCount.toLocaleString('fa-IR')} ردیف از تعدیل شماره ${sourceAdj.number || 'قبلی'} کپی شد.`
+        : 'فصل مشترکی با تعدیل قبلی برای کپی شاخص‌ها یافت نشد.'
+    );
+  };
+
+  const handleSyncBaseIndicesAcrossPeriods = () => {
+    const periods = formData.periods || [];
+    if (periods.length < 2) return;
+    const firstIndices = periods[0]?.indices || [];
+    const baseMap = new Map<string, { baseIndex: number; starredBaseIndex?: number }>();
+    firstIndices.forEach(idx => {
+      const { disciplineKey, chapterCode } = parseCompositeChapterKey(idx.chapterCode, idx.discipline);
+      baseMap.set(makeCompositeChapterKey(disciplineKey, chapterCode), {
+        baseIndex: idx.baseIndex,
+        starredBaseIndex: idx.starredBaseIndex,
+      });
+    });
+
+    setFormData(prev => ({
+      ...prev,
+      periods: (prev.periods || []).map((p, pIdx) => {
+        if (pIdx === 0) return p;
+        return {
+          ...p,
+          indices: (p.indices || []).map(idx => {
+            const { disciplineKey, chapterCode } = parseCompositeChapterKey(idx.chapterCode, idx.discipline);
+            const ref = baseMap.get(makeCompositeChapterKey(disciplineKey, chapterCode));
+            if (!ref) return idx;
+            return {
+              ...idx,
+              baseIndex: ref.baseIndex,
+              starredBaseIndex: ref.starredBaseIndex,
+            };
+          }),
+        };
+      }),
+    }));
+    showSmartNotice('شاخص‌های مبنا (I₀ و I₀*) سه‌ماهه اول به تمام سه‌ماهه‌های دیگر همسان‌سازی شد.');
+  };
+
   const addPeriod = () => {
     let activeCodes: string[] = [];
     if (isCbsMode) {
@@ -1516,7 +1997,7 @@ export default function AdjustmentTab({
 
     const firstPeriodIndices = formData.periods?.[0]?.indices || [];
     const newPeriod: AdjustmentPeriod = {
-      id: Math.random().toString(36).substr(2, 9),
+      id: createSafeId(),
       title: `سه‌ماهه / دوره جدید`,
       days: 0,
       indices: activeCodes.map(code => {
@@ -1528,6 +2009,7 @@ export default function AdjustmentTab({
           baseIndex: existing?.baseIndex || 100,
           performanceIndex: existing?.performanceIndex || 100,
           capIndex: existing?.capIndex || existing?.performanceIndex || 100,
+          starredBaseIndex: existing?.starredBaseIndex,
           discipline: disciplineKey,
           disciplineTitle: discInfo.title,
           chapterTitle: existing?.chapterTitle || getChapterTitle(chapterCode, disciplineKey),
@@ -1547,34 +2029,49 @@ export default function AdjustmentTab({
     const stmtNum = stmt?.number || '01';
     const projTitle = currentProject?.title || 'پروژه جاری';
 
-    const period = formData.periods?.[0];
-    if (!period || !period.indices || period.indices.length === 0) {
+    const periods = formData.periods || [];
+    if (periods.length === 0 || !periods.some(p => (p.indices || []).length > 0)) {
       return;
     }
 
     const discGroups = new Map<string, {
       disciplineKey: string;
       disciplineTitle: string;
-      items: { chapterCode: string; chapterTitle: string; currentWorkAmount: number; baseIndex?: number; perfIndex?: number }[];
+      items: {
+        chapterCode: string;
+        chapterTitle: string;
+        currentWorkAmount: number;
+        baseIndex?: number;
+        perfIndex?: number;
+        capIndex?: number;
+        starredBaseIndex?: number;
+        periodTitle?: string;
+      }[];
     }>();
 
-    period.indices.forEach((idx) => {
-      const { disciplineKey, chapterCode } = parseCompositeChapterKey(idx.chapterCode, idx.discipline);
-      const discTitle = idx.disciplineTitle || (KNOWN_DISCIPLINES.find(d => d.key === disciplineKey)?.title || 'عمومی');
-      if (!discGroups.has(disciplineKey)) {
-        discGroups.set(disciplineKey, {
-          disciplineKey,
-          disciplineTitle: discTitle,
-          items: [],
+    const includePeriodTitle = periods.length > 1;
+    periods.forEach((period) => {
+      (period.indices || []).forEach((idx) => {
+        const { disciplineKey, chapterCode } = parseCompositeChapterKey(idx.chapterCode, idx.discipline);
+        const discTitle = idx.disciplineTitle || (KNOWN_DISCIPLINES.find(d => d.key === disciplineKey)?.title || 'عمومی');
+        if (!discGroups.has(disciplineKey)) {
+          discGroups.set(disciplineKey, {
+            disciplineKey,
+            disciplineTitle: discTitle,
+            items: [],
+          });
+        }
+        const amount = getRootEffectiveAmount(idx.chapterCode, formData.statementId!, formData.selectedRootCodes, disciplineKey);
+        discGroups.get(disciplineKey)!.items.push({
+          chapterCode,
+          chapterTitle: idx.chapterTitle || getChapterTitle(chapterCode, disciplineKey),
+          currentWorkAmount: amount,
+          baseIndex: idx.baseIndex,
+          perfIndex: idx.performanceIndex,
+          capIndex: idx.capIndex,
+          starredBaseIndex: idx.starredBaseIndex,
+          periodTitle: includePeriodTitle ? period.title : undefined,
         });
-      }
-      const amount = getRootEffectiveAmount(idx.chapterCode, formData.statementId!, formData.selectedRootCodes, disciplineKey);
-      discGroups.get(disciplineKey)!.items.push({
-        chapterCode,
-        chapterTitle: idx.chapterTitle || getChapterTitle(chapterCode, disciplineKey),
-        currentWorkAmount: amount,
-        baseIndex: idx.baseIndex,
-        perfIndex: idx.performanceIndex,
       });
     });
 
@@ -1610,20 +2107,43 @@ export default function AdjustmentTab({
   const handleApplyExcelIndices = () => {
     if (excelPreviewRows.length === 0) return;
 
+    const normPeriod = (s?: string) => toEngDigits(String(s || '')).replace(/\s+/g, ' ').trim();
+    const hasExplicitPeriodCol = excelPreviewRows.some(r => Boolean(r.periodTitle && r.periodTitle.trim()));
+
     setFormData(prev => {
       const newPeriods = (prev.periods || []).map(p => {
+        if (!hasExplicitPeriodCol && excelTargetPeriodId !== 'ALL' && p.id !== excelTargetPeriodId) {
+          return p;
+        }
+        const candidateRows = hasExplicitPeriodCol
+          ? (() => {
+              const periodMatched = excelPreviewRows.filter(
+                r => r.periodTitle && normPeriod(r.periodTitle) === normPeriod(p.title)
+              );
+              if (periodMatched.length > 0) return periodMatched;
+              return excelPreviewRows.filter(r => !r.periodTitle);
+            })()
+          : excelPreviewRows;
+
+        if (candidateRows.length === 0) return p;
+
         const newIndices = p.indices.map(idx => {
           const { disciplineKey, chapterCode } = parseCompositeChapterKey(idx.chapterCode, idx.discipline);
-          const matched = excelPreviewRows.find(
+          const matched = candidateRows.find(
             r => cleanChapterCode(r.chapterCode) === chapterCode && (!r.disciplineKey || r.disciplineKey === disciplineKey)
-          ) || excelPreviewRows.find(r => cleanChapterCode(r.chapterCode) === chapterCode);
+          ) || candidateRows.find(r => cleanChapterCode(r.chapterCode) === chapterCode);
 
           if (matched) {
             return {
               ...idx,
               baseIndex: matched.baseIndex !== undefined ? matched.baseIndex : idx.baseIndex,
               performanceIndex: matched.performanceIndex !== undefined ? matched.performanceIndex : idx.performanceIndex,
-              capIndex: matched.performanceIndex !== undefined ? (idx.capIndex || matched.performanceIndex) : idx.capIndex,
+              capIndex:
+                matched.capIndex !== undefined
+                  ? matched.capIndex
+                  : (matched.performanceIndex !== undefined ? (idx.capIndex || matched.performanceIndex) : idx.capIndex),
+              starredBaseIndex:
+                matched.starredBaseIndex !== undefined ? matched.starredBaseIndex : idx.starredBaseIndex,
             };
           }
           return idx;
@@ -1682,21 +2202,133 @@ export default function AdjustmentTab({
   };
 
   const handleSave = () => {
-    if (!formData.statementId) return;
+    setModalValidationError(null);
+    if (!editingId && isContractAdjustmentDisabled) {
+      setModalValidationError('این قرارداد طبق شرایط پیمان «فاقد تعدیل» ثبت شده است و امکان صدور صورت‌وضعیت تعدیل جدید وجود ندارد.');
+      return;
+    }
+    if (!editingId && !canCreateAdjustment) {
+      setModalValidationError('شما مجوز ثبت صورت‌وضعیت تعدیل جدید را ندارید. صدور سند جدید فقط برای کاربران مجاز سازمان پیمانکار امکان‌پذیر است.');
+      return;
+    }
+    if (!formData.statementId) {
+      setModalValidationError('لطفاً صورت‌وضعیت کارکرد مرجع را انتخاب کنید.');
+      return;
+    }
+
+    const oldRecord = editingId ? adjustments.find(a => a.id === editingId) : undefined;
+    if (oldRecord && isRecordLockedForEdit(oldRecord)) {
+      setModalValidationError('این صورت‌وضعیت تعدیل نهایی/قفل شده است یا شما مجوز ویرایش آن را ندارید.');
+      return;
+    }
+
+    const totalDaysVal = Number(formData.totalDays || 0);
+    if (!Number.isFinite(totalDaysVal) || totalDaysVal <= 0) {
+      setModalValidationError('تعداد کل روزهای دوره کارکرد باید بزرگ‌تر از صفر باشد.');
+      return;
+    }
+
+    const periodsList = formData.periods || [];
+    if (periodsList.length === 0) {
+      setModalValidationError('حداقل یک دوره شاخص باید در جدول محاسبات تعریف شده باشد.');
+      return;
+    }
+
+    if (formData.isMultiPeriod) {
+      const sumPeriodDays = periodsList.reduce((acc, p) => acc + (Number(p.days) || 0), 0);
+      if (sumPeriodDays !== totalDaysVal) {
+        setModalValidationError(
+          `مجموع روزهای سه‌ماهه‌ها (${sumPeriodDays.toLocaleString('fa-IR')} روز) با کل روزهای دوره کارکرد (${totalDaysVal.toLocaleString('fa-IR')} روز) برابر نیست. لطفاً تسهیم روزها را اصلاح کنید.`
+        );
+        return;
+      }
+    }
+
+    for (const p of periodsList) {
+      for (const idx of (p.indices || [])) {
+        if (!Number.isFinite(Number(idx.baseIndex)) || Number(idx.baseIndex) <= 0) {
+          setModalValidationError(
+            `شاخص مبنا (I₀) برای فصل ${idx.chapterCode} در دوره «${p.title}» نامعتبر است و باید بزرگ‌تر از صفر باشد.`
+          );
+          return;
+        }
+        if (!Number.isFinite(Number(idx.performanceIndex)) || Number(idx.performanceIndex) <= 0) {
+          setModalValidationError(
+            `شاخص دوره کارکرد (I) برای فصل ${idx.chapterCode} در دوره «${p.title}» نامعتبر است و باید بزرگ‌تر از صفر باشد.`
+          );
+          return;
+        }
+        if (
+          formData.delayType === 'UNAUTHORIZED_DELAY' &&
+          (idx.capIndex === undefined || !Number.isFinite(Number(idx.capIndex)) || Number(idx.capIndex) <= 0)
+        ) {
+          setModalValidationError(
+            `در وضعیت تاخیر غیرمجاز (بند ۱-۸)، ثبت شاخص سقف مجاز (I_cap) بزرگ‌تر از صفر برای فصل ${idx.chapterCode} در دوره «${p.title}» الزامی است.`
+          );
+          return;
+        }
+        if (
+          idx.starredBaseIndex !== undefined &&
+          idx.starredBaseIndex !== null &&
+          String(idx.starredBaseIndex) !== '' &&
+          (!Number.isFinite(Number(idx.starredBaseIndex)) || Number(idx.starredBaseIndex) <= 0)
+        ) {
+          setModalValidationError(
+            `شاخص مبنای اختصاصی ستاره‌دار (I₀*) برای فصل ${idx.chapterCode} در دوره «${p.title}» نامعتبر است و باید بزرگ‌تر از صفر باشد.`
+          );
+          return;
+        }
+      }
+    }
+
+    const effectiveAdjType = formData.adjustmentType || 'FINAL';
+    if (effectiveAdjType === 'FINAL') {
+      const duplicateFinal = projectAdjustments.find(
+        a =>
+          a.statementId === formData.statementId &&
+          (a.adjustmentType || 'FINAL') === 'FINAL' &&
+          a.id !== editingId &&
+          !isDocumentArchived(a)
+      );
+      if (duplicateFinal) {
+        setModalValidationError(
+          `برای این صورت‌وضعیت کارکرد پیش‌تر تعدیل قطعی شماره ${duplicateFinal.number} ثبت شده است. در صورت نیاز به صدور اصلاحیه، نوع تعدیل را روی «مابه‌التفاوت» قرار دهید یا سند قبلی را ویرایش کنید.`
+        );
+        return;
+      }
+    }
+
     const breakdown = !isCbsMode ? getStatementChapterBreakdown(formData.statementId, formData.excludeInvoiceItems !== false) : null;
+    const cbsBreakdown = isCbsMode ? getCbsPeriodBreakdown(formData.statementId, formData) : null;
+    const computedDetails = calculateRecordDetailedFinancials(formData);
+    if (isCbsMode && cbsBreakdown && cbsBreakdown.totalEligibleRialWork <= 0) {
+      setModalValidationError(
+        cbsBreakdown.totalPeriodWork > 0 && cbsBreakdown.totalExcludedForeignWork > 0
+          ? 'تمام کارکرد این دوره در بخش ارزی قرار گرفته و کارکرد ریالی مشمول تعدیل برابر صفر است.'
+          : 'برای صورت‌وضعیت CBS انتخاب‌شده هیچ کارکرد دوره‌ای مثبتی ثبت نشده است؛ امکان صدور تعدیل روی صورت‌وضعیت با کارکرد صفر وجود ندارد.'
+      );
+      return;
+    }
+    const snapshot = buildAdjustmentFinancialSnapshot(formData, Boolean(formData.isFinalFrozen));
     const record: AdjustmentRecord = {
       ...(formData as AdjustmentRecord),
-      recordedStatementNetAmount: breakdown ? Math.round(breakdown.totalNetPeriod) : formData.recordedStatementNetAmount,
+      recordedStatementNetAmount: breakdown
+        ? Math.round(breakdown.totalNetPeriod)
+        : cbsBreakdown
+          ? Math.round(cbsBreakdown.totalEligibleRialWork)
+          : formData.recordedStatementNetAmount,
+      netPayableAmount: computedDetails.netPayableAdjustment,
+      financialSnapshot: snapshot,
     };
 
+    let nextAdj: AdjustmentRecord[];
     if (editingId) {
-      const oldRecord = adjustments.find(a => a.id === editingId);
       if (oldRecord) {
         const changes = getDifferenceMessage(oldRecord, record);
         if (changes) {
           const authorOrg = SystemAdminService.getOrganization(currentUser.orgId);
           const editEvent = {
-            id: Math.random().toString(36).substr(2, 9),
+            id: createSafeId(),
             timestamp: Date.now(),
             action: 'EDIT' as WorkflowAction,
             fromStatus: oldRecord.status || WorkflowStatus.DRAFT,
@@ -1713,31 +2345,68 @@ export default function AdjustmentTab({
           ];
         }
       }
-      setAdjustments(adjustments.map(a => a.id === editingId ? record : a));
+      nextAdj = adjustments.map(a => a.id === editingId ? record : a);
     } else {
-      setAdjustments([record, ...adjustments]);
+      nextAdj = [record, ...adjustments];
     }
+
+    setAdjustments(nextAdj);
+    try {
+      localStorage.setItem('hamyar_adjustments', JSON.stringify(nextAdj));
+      window.dispatchEvent(new Event('adjustments-updated'));
+    } catch {}
+    setModalValidationError(null);
     setIsModalOpen(false);
   };
 
   const handleDelete = () => {
-    if (itemToDelete) {
-      const targetAdj = adjustments.find(a => a.id === itemToDelete);
-      const nextAdj = adjustments.filter(a => a.id !== itemToDelete);
-      setAdjustments(nextAdj);
-      try {
-        localStorage.setItem('hamyar_adjustments', JSON.stringify(nextAdj));
-      } catch {}
-      DocumentCascadeService.afterDocumentDeleted({
-        projectId: targetAdj?.projectId || selectedProjectId || undefined,
-        recordId: String(itemToDelete),
-        relatedIds: targetAdj?.number ? [String(targetAdj.number)] : [],
-        affectedKeys: ['hamyar_adjustments'],
-        eventsToDispatch: ['adjustments-updated'],
-      });
-      setIsDeleteModalOpen(false);
-      setItemToDelete(null);
+    setDeleteError(null);
+    if (!itemToDelete) return;
+    const targetAdj = adjustments.find(a => a.id === itemToDelete);
+    if (!targetAdj) return;
+
+    const hasDeletePerm =
+      currentUser?.role === 'SYSTEM_ADMIN' ||
+      WorkflowService.canDelete(targetAdj, currentUser);
+    if (!hasDeletePerm) {
+      setDeleteError('شما مجوز حذف این صورت‌وضعیت تعدیل را ندارید.');
+      return;
     }
+
+    if (targetAdj.isFinalFrozen || isAdjustmentRecordApproved(targetAdj)) {
+      setDeleteError('امکان حذف صورت‌وضعیت تعدیل تایید نهایی / قفل‌شده وجود ندارد.');
+      return;
+    }
+
+    const payments = Array.isArray((targetAdj as any).paymentRecords) ? (targetAdj as any).paymentRecords : [];
+    if (payments.length > 0) {
+      setDeleteError('این صورت‌وضعیت تعدیل دارای سابقه پرداخت مالی ثبت‌شده است و امکان حذف آن وجود ندارد.');
+      return;
+    }
+
+    const referencingAdj = adjustments.find(
+      a => a.id !== targetAdj.id && !isDocumentArchived(a) && a.linkedProvisionalAdjustmentId === targetAdj.id
+    );
+    if (referencingAdj) {
+      setDeleteError(`این تعدیل علی‌الحساب به عنوان مرجع کسر در صورت‌وضعیت تعدیل شماره ${referencingAdj.number} استفاده شده است؛ ابتدا ارجاع آن را برطرف کنید.`);
+      return;
+    }
+
+    const nextAdj = adjustments.filter(a => a.id !== itemToDelete);
+    setAdjustments(nextAdj);
+    try {
+      localStorage.setItem('hamyar_adjustments', JSON.stringify(nextAdj));
+    } catch {}
+    DocumentCascadeService.afterDocumentDeleted({
+      projectId: targetAdj?.projectId || selectedProjectId || undefined,
+      recordId: String(itemToDelete),
+      relatedIds: targetAdj?.number ? [String(targetAdj.number)] : [],
+      affectedKeys: ['hamyar_adjustments'],
+      eventsToDispatch: ['adjustments-updated'],
+    });
+    setIsDeleteModalOpen(false);
+    setItemToDelete(null);
+    setDeleteError(null);
   };
 
   const toggleMultiPeriod = () => {
@@ -1748,7 +2417,7 @@ export default function AdjustmentTab({
       if (isNowMulti && newPeriods.length < 2) {
         const firstIndices = newPeriods[0]?.indices || [];
         newPeriods.push({
-          id: Math.random().toString(36).substr(2, 9),
+          id: createSafeId(),
           title: 'سه‌ماهه / دوره دوم',
           days: 0,
           indices: firstIndices.map(idx => ({ ...idx }))
@@ -1775,8 +2444,8 @@ export default function AdjustmentTab({
 
       if (statusFilter !== 'ALL') {
         const st = WorkflowService.getStatus(adj);
-        const isApp = st === WorkflowStatus.APPROVED_INTERNAL || st === WorkflowStatus.APPROVED_BY_CONSULTANT || (adj as any)?.isFinalFrozen;
-        const isDraft = st === WorkflowStatus.DRAFT;
+        const isApp = isAdjustmentRecordApproved(adj);
+        const isDraft = st === WorkflowStatus.DRAFT || st === WorkflowStatus.REJECTED;
         if (statusFilter === 'APPROVED' && !isApp) return false;
         if (statusFilter === 'DRAFT' && !isDraft) return false;
         if (statusFilter === 'PENDING' && (isApp || isDraft)) return false;
@@ -1816,6 +2485,44 @@ export default function AdjustmentTab({
     const newCumulativeAdj = priorCumulativeAdj + fin.netPayableAdjustment;
     const initialBudget = Number(currentProject?.initialBudget || currentProject?.baseBudget || 0);
 
+    const expectedApprovedProvisionalSum = projectAdjustments
+      .filter(
+        a =>
+          a.id !== editingId &&
+          !isDocumentArchived(a) &&
+          a.statementId === formData.statementId &&
+          a.adjustmentType === 'PROVISIONAL' &&
+          isAdjustmentRecordApproved(a)
+      )
+      .reduce((acc, a) => acc + calculateRecordDetailedFinancials(a).netPayableAdjustment, 0);
+
+    const cbsNodesForStatutory = isCbsMode ? getProjectCbsNodesList() : undefined;
+    const cbsStatutoryLines = isCbsMode && formData.statementId && cbsNodesForStatutory
+      ? (() => {
+          const parentIds = new Set(cbsNodesForStatutory.map((n: any) => String(n?.parentId || '')).filter(Boolean));
+          const leafCodes = new Set(
+            cbsNodesForStatutory
+              .filter((n: any) => n && !parentIds.has(String(n.id || '')))
+              .map((n: any) => normalizeCbsCodeClean(n.code))
+              .filter(Boolean)
+          );
+          const cbsBdForStat = getCbsPeriodBreakdown(formData.statementId!, formData);
+          const lines: Array<{ chapterCode: string; periodWorkAmount: number }> = [];
+          cbsBdForStat.chapterMap.forEach((periodWorkAmount, chapterCode) => {
+            if (leafCodes.size === 0 || leafCodes.has(normalizeCbsCodeClean(chapterCode))) {
+              lines.push({ chapterCode, periodWorkAmount });
+            }
+          });
+          return lines;
+        })()
+      : undefined;
+
+    const statutoryEstimate = computeAdjustmentStatutoryEstimate(
+      fin.netPayableAdjustment,
+      currentProject,
+      isCbsMode ? { chapterLines: cbsStatutoryLines, cbsNodes: cbsNodesForStatutory } : undefined
+    );
+
     return {
       bd,
       fin,
@@ -1823,6 +2530,8 @@ export default function AdjustmentTab({
       newCumulativeAdj,
       initialBudget,
       cumulativeRatioToContract: initialBudget > 0 ? (newCumulativeAdj / initialBudget) * 100 : 0,
+      expectedApprovedProvisionalSum: Math.round(expectedApprovedProvisionalSum),
+      statutoryEstimate,
     };
   }, [formData, isCbsMode, allCombinedStatements, projectAdjustments, editingId, currentProject, metres]);
 
@@ -1836,16 +2545,24 @@ export default function AdjustmentTab({
           </div>
           <div>
             <div className="flex items-center gap-2.5 flex-wrap">
-              <h3 className="text-xl font-black text-stone-900">تعدیل آحاد بها (بخشنامه ۱۷۳۰۷۳/۱۰۱ سازمان برنامه و بودجه)</h3>
+              <h3 className="text-xl font-black text-stone-900">
+                {isCbsMode
+                  ? 'تعدیل قراردادهای ساختار شکست هزینه / EPC (نشریه ۵۴۹۰)'
+                  : 'تعدیل آحاد بها (بخشنامه ۱۷۳۰۷۳/۱۰۱ سازمان برنامه و بودجه)'}
+              </h3>
               <span className="text-[11px] font-black bg-[#faf8f4] text-amber-800 px-3 py-1 rounded-xl border border-[#e5ded0]">
                 دوره شاخص مبنای پیمان (I₀): {contractBaseIndexPeriod}
               </span>
               <span className="text-[11px] font-black bg-emerald-50 text-emerald-800 px-3 py-1 rounded-xl border border-emerald-200">
-                فرمول ضریب تعدیل: K = ضریب × ((I / I₀) - ۱)
+                {isCbsMode
+                  ? 'فرمول تعدیل: ΔP = W × (۱ − a) × ((I / I₀) − ۱) × coeff'
+                  : 'فرمول ضریب تعدیل: K = ضریب × ((I / I₀) - ۱)'}
               </span>
             </div>
             <p className="text-xs text-stone-500 font-bold mt-1.5">
-              محاسبه زنجیره‌ای کارکرد فصول به تفکیک رشته‌های فهرست‌بها، تسهیم سه‌ماهه‌های کارکرد، اعمال سقف شاخص تاخیر غیرمجاز و صدور تعدیل علی‌الحساب و قطعی
+              {isCbsMode
+                ? 'محاسبه تعدیل ریالی مبتنی بر پیشرفت دوره‌ای ساختار شکست هزینه (E/P/C)، کسر بخش ارزی، ضریب ثابت غیرمشمول و پیگیری بسته‌های جدید VO'
+                : 'محاسبه زنجیره‌ای کارکرد فصول به تفکیک رشته‌های فهرست‌بها، تسهیم سه‌ماهه‌های کارکرد، اعمال سقف شاخص تاخیر غیرمجاز و صدور تعدیل علی‌الحساب و قطعی'}
             </p>
           </div>
         </div>
@@ -1857,14 +2574,25 @@ export default function AdjustmentTab({
           >
             <Printer size={17} /> چاپ رسمی کل
           </button>
-          <button
-            onClick={() => handleOpenModal()}
-            className="flex items-center gap-2 bg-amber-600 text-white px-6 py-3 rounded-2xl text-xs font-black hover:bg-stone-900 transition-all shadow-md shadow-amber-500/20 active:scale-95"
-          >
-            <Plus size={18} /> ثبت صورت‌وضعیت تعدیل جدید
-          </button>
+          {!isContractAdjustmentDisabled && canCreateAdjustment && (
+            <button
+              onClick={() => handleOpenModal()}
+              className="flex items-center gap-2 bg-amber-600 text-white px-6 py-3 rounded-2xl text-xs font-black hover:bg-stone-900 transition-all shadow-md shadow-amber-500/20 active:scale-95"
+            >
+              <Plus size={18} /> ثبت صورت‌وضعیت تعدیل جدید
+            </button>
+          )}
         </div>
       </div>
+
+      {isContractAdjustmentDisabled && (
+        <div className="bg-amber-50 border border-amber-300 text-amber-950 p-4 rounded-2xl flex items-center gap-3 text-xs font-black shadow-2xs">
+          <ShieldAlert size={20} className="text-amber-700 shrink-0" />
+          <span>
+            این قرارداد طبق شرایط پیمان «فاقد تعدیل» ثبت شده است؛ امکان ثبت صورت‌وضعیت تعدیل جدید غیرفعال بوده و سوابق قبلی صرفاً قابل مشاهده هستند.
+          </span>
+        </div>
+      )}
 
       {/* 4-CARD ANALYTICAL DASHBOARD */}
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
@@ -2027,6 +2755,7 @@ export default function AdjustmentTab({
 
               const isOutOfSync =
                 primaryAdj &&
+                !(primaryAdj.isFinalFrozen && primaryAdj.financialSnapshot?.isFrozenSnapshot) &&
                 !isCbsContract &&
                 primaryAdj.recordedStatementNetAmount !== undefined &&
                 Math.abs(primaryAdj.recordedStatementNetAmount - stmtNetWork) > 10;
@@ -2066,7 +2795,7 @@ export default function AdjustmentTab({
                         دوره کارکرد: {stmt.startDate || '---'} الی {stmt.endDate || '---'}
                       </div>
                     </div>
-                    {isOutOfSync && primaryAdj && (
+                    {isOutOfSync && primaryAdj && !isRecordLockedForEdit(primaryAdj) && (
                       <button
                         type="button"
                         onClick={() => handleSyncRecordWithStatement(primaryAdj)}
@@ -2088,16 +2817,18 @@ export default function AdjustmentTab({
 
                     <div className="flex items-center gap-1.5">
                       {!primaryAdj ? (
-                        <button
-                          type="button"
-                          onClick={() => handleOpenModal(undefined, stmt.id, 'FINAL')}
-                          className="px-3 py-1.5 bg-amber-600 hover:bg-stone-900 text-white rounded-xl text-[11px] font-black transition-all flex items-center gap-1 shadow-xs"
-                        >
-                          <Plus size={13} /> صدور تعدیل
-                        </button>
+                        !isContractAdjustmentDisabled && canCreateAdjustment && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenModal(undefined, stmt.id, 'FINAL')}
+                            className="px-3 py-1.5 bg-amber-600 hover:bg-stone-900 text-white rounded-xl text-[11px] font-black transition-all flex items-center gap-1 shadow-xs"
+                          >
+                            <Plus size={13} /> صدور تعدیل
+                          </button>
+                        )
                       ) : (
                         <>
-                          {provAdj && !finalAdj && (
+                          {provAdj && !finalAdj && !isContractAdjustmentDisabled && canCreateAdjustment && (
                             <button
                               type="button"
                               onClick={() => handleOpenModal(undefined, stmt.id, 'FINAL')}
@@ -2112,7 +2843,7 @@ export default function AdjustmentTab({
                             onClick={() => handleOpenModal(primaryAdj)}
                             className="px-2.5 py-1.5 bg-white hover:bg-stone-100 text-stone-700 border border-[#e5ded0] rounded-xl text-[10px] font-black transition-all"
                           >
-                            مشاهده / ویرایش
+                            {isRecordLockedForEdit(primaryAdj) ? 'مشاهده' : 'مشاهده / ویرایش'}
                           </button>
                         </>
                       )}
@@ -2191,7 +2922,9 @@ export default function AdjustmentTab({
             <Calculator size={52} className="mx-auto mb-4 opacity-25" />
             <p className="font-black text-base text-stone-600">هیچ صورت‌وضعیت تعدیلی با این مشخصات یافت نشد</p>
             <p className="text-xs font-bold text-stone-400 mt-1">
-              می‌توانید از نوار زنجیره صورت‌وضعیت‌ها در بالا یا دکمه «ثبت صورت‌وضعیت تعدیل جدید» اقدام نمایید.
+              {canCreateAdjustment && !isContractAdjustmentDisabled
+                ? 'می‌توانید از نوار زنجیره صورت‌وضعیت‌ها در بالا یا دکمه «ثبت صورت‌وضعیت تعدیل جدید» اقدام نمایید.'
+                : 'هنوز صورت‌وضعیت تعدیلی برای این پروژه در گردش کار ثبت نشده است.'}
             </p>
           </div>
         ) : (
@@ -2203,7 +2936,9 @@ export default function AdjustmentTab({
             const adjType = adj.adjustmentType || 'FINAL';
             const breakdown = !isCbsMode && adj.statementId ? getStatementChapterBreakdown(adj.statementId, adj.excludeInvoiceItems !== false) : null;
             const liveNetWork = breakdown ? Math.round(breakdown.totalNetPeriod) : details.totalBaseWorkAmount;
+            const hasFrozenSnapshot = Boolean(adj.isFinalFrozen && adj.financialSnapshot?.isFrozenSnapshot);
             const isOutOfSync =
+              !hasFrozenSnapshot &&
               !isCbsContract &&
               adj.recordedStatementNetAmount !== undefined &&
               Math.abs(adj.recordedStatementNetAmount - liveNetWork) > 10;
@@ -2258,7 +2993,12 @@ export default function AdjustmentTab({
                           showOnlyWhenLockedOrAssigned
                           compact
                         />
-                        {isOutOfSync && (
+                        {hasFrozenSnapshot && (
+                          <span className="text-[10px] font-black bg-emerald-50 text-emerald-800 px-2.5 py-0.5 rounded-lg border border-emerald-300 flex items-center gap-1">
+                            <ShieldCheck size={11} /> اسنپ‌شات قفل‌شده
+                          </span>
+                        )}
+                        {isOutOfSync && !isRecordLockedForEdit(adj) && (
                           <button
                             type="button"
                             onClick={() => handleSyncRecordWithStatement(adj)}
@@ -2371,7 +3111,7 @@ export default function AdjustmentTab({
                     >
                       <ScrollText size={17} />
                     </button>
-                    {WorkflowService.canEdit(adj, currentUser) && (
+                    {!isRecordLockedForEdit(adj) && (
                       <button
                         onClick={() => handleOpenModal(adj)}
                         className="p-2.5 text-stone-500 hover:text-emerald-700 hover:bg-emerald-50 rounded-xl transition-all"
@@ -2380,9 +3120,9 @@ export default function AdjustmentTab({
                         <Edit3 size={18} />
                       </button>
                     )}
-                    {(currentUser?.role === 'SYSTEM_ADMIN' || WorkflowService.canDelete(adj, currentUser)) && (
+                    {!adj.isFinalFrozen && !isAdjustmentRecordApproved(adj) && (currentUser?.role === 'SYSTEM_ADMIN' || WorkflowService.canDelete(adj, currentUser)) && (
                       <button
-                        onClick={() => { setItemToDelete(adj.id); setIsDeleteModalOpen(true); }}
+                        onClick={() => { setDeleteError(null); setItemToDelete(adj.id); setIsDeleteModalOpen(true); }}
                         className="p-2.5 text-stone-500 hover:text-red-600 hover:bg-red-50 rounded-xl transition-all"
                         title="حذف تعدیل"
                       >
@@ -2433,26 +3173,51 @@ export default function AdjustmentTab({
                                 {period.indices.map((idx, iIdx) => {
                                   const { disciplineKey, chapterCode } = parseCompositeChapterKey(idx.chapterCode, idx.discipline);
                                   const discInfo = KNOWN_DISCIPLINES.find(d => d.key === disciplineKey) || KNOWN_DISCIPLINES[0];
-                                  const amount = getRootEffectiveAmount(idx.chapterCode, adj.statementId, adj.selectedRootCodes, disciplineKey, adj.excludeInvoiceItems !== false);
                                   const compKey = makeCompositeChapterKey(disciplineKey, chapterCode);
-                                  const currCum = breakdown?.currMap.get(compKey) ?? breakdown?.currMap.get(chapterCode) ?? amount;
-                                  const prevCum = breakdown?.prevMap.get(compKey) ?? breakdown?.prevMap.get(chapterCode) ?? 0;
-                                  const effPerf = adj.delayType === 'UNAUTHORIZED_DELAY' && idx.capIndex && idx.capIndex > 0
-                                    ? Math.min(idx.performanceIndex, idx.capIndex)
-                                    : idx.performanceIndex;
-                                  const kFactor = idx.baseIndex > 0 ? (effPerf / idx.baseIndex - 1) * (adj.coefficient || 0.95) : 0;
-                                  const starredPortion = breakdown?.starredNetMap.get(compKey) ?? breakdown?.starredNetMap.get(chapterCode) ?? 0;
-                                  const val = calculateChapterAdjustmentValue(
-                                    amount,
-                                    idx.baseIndex,
-                                    idx.performanceIndex,
-                                    ratio,
-                                    adj.coefficient || 0.95,
-                                    adj.delayType,
-                                    idx.capIndex,
-                                    starredPortion,
-                                    adj.starredBaseIndexOverride
-                                  );
+                                  const snapLine = hasFrozenSnapshot
+                                    ? adj.financialSnapshot?.chapterLines?.find(
+                                        l => l.periodId === period.id && (l.chapterCode === idx.chapterCode || l.chapterCode === compKey)
+                                      )
+                                    : undefined;
+
+                                  const amount = snapLine
+                                    ? snapLine.periodWorkAmount
+                                    : getRootEffectiveAmount(idx.chapterCode, adj.statementId, adj.selectedRootCodes, disciplineKey, adj.excludeInvoiceItems !== false);
+                                  const currCum = snapLine
+                                    ? snapLine.currCumulativeWork
+                                    : (breakdown?.currMap.get(compKey) ?? breakdown?.currMap.get(chapterCode) ?? amount);
+                                  const prevCum = snapLine
+                                    ? snapLine.prevCumulativeWork
+                                    : (breakdown?.prevMap.get(compKey) ?? breakdown?.prevMap.get(chapterCode) ?? 0);
+                                  const starredPortion = snapLine
+                                    ? snapLine.starredPortionAmount
+                                    : (breakdown?.starredNetMap.get(compKey) ?? breakdown?.starredNetMap.get(chapterCode) ?? 0);
+                                  const effectiveStarredBase =
+                                    snapLine?.starredBaseIndex ??
+                                    (idx.starredBaseIndex && idx.starredBaseIndex > 0 ? idx.starredBaseIndex : adj.starredBaseIndexOverride);
+                                  const effPerf = snapLine
+                                    ? snapLine.effectivePerfIndex
+                                    : (adj.delayType === 'UNAUTHORIZED_DELAY' && idx.capIndex && idx.capIndex > 0
+                                      ? Math.min(idx.performanceIndex, idx.capIndex)
+                                      : idx.performanceIndex);
+                                  const adjCbsCfg = isCbsMode ? resolveCbsAdjustmentConfig(currentProject, adj) : null;
+                                  const adjFactor = snapLine?.adjustableFactor ?? (adjCbsCfg ? adjCbsCfg.adjustableFactor : 1);
+                                  const effCoeff = adj.coefficient ?? (adjCbsCfg ? adjCbsCfg.suggestedDefaultCoeff : 0.95);
+                                  const kFactor = idx.baseIndex > 0 ? (effPerf / idx.baseIndex - 1) * effCoeff * adjFactor : 0;
+                                  const val = snapLine
+                                    ? snapLine.adjustmentAmount
+                                    : calculateChapterAdjustmentValue(
+                                        amount,
+                                        idx.baseIndex,
+                                        idx.performanceIndex,
+                                        ratio,
+                                        effCoeff,
+                                        adj.delayType,
+                                        idx.capIndex,
+                                        starredPortion,
+                                        effectiveStarredBase,
+                                        adjFactor
+                                      );
 
                                   return (
                                     <tr key={`${period.id}_${idx.chapterCode}`} className="hover:bg-amber-50/30">
@@ -2468,7 +3233,12 @@ export default function AdjustmentTab({
                                       <td className="py-2.5 px-3 text-center font-mono text-stone-500">{Math.round(prevCum).toLocaleString('fa-IR')}</td>
                                       <td className="py-2.5 px-3 text-center font-mono text-stone-700">{Math.round(currCum).toLocaleString('fa-IR')}</td>
                                       <td className="py-2.5 px-3 text-center font-mono font-black text-stone-900">{Math.round(amount).toLocaleString('fa-IR')}</td>
-                                      <td className="py-2.5 px-3 text-center font-mono text-stone-700">{idx.baseIndex}</td>
+                                      <td className="py-2.5 px-3 text-center font-mono text-stone-700">
+                                        <div>{idx.baseIndex}</div>
+                                        {effectiveStarredBase && effectiveStarredBase > 0 && Math.abs(starredPortion) > 0 && (
+                                          <div className="text-[9px] text-amber-700 font-black">I₀*: {effectiveStarredBase}</div>
+                                        )}
+                                      </td>
                                       <td className="py-2.5 px-3 text-center font-mono text-amber-800 font-black">{idx.performanceIndex}</td>
                                       {adj.delayType === 'UNAUTHORIZED_DELAY' && (
                                         <td className="py-2.5 px-3 text-center font-mono text-rose-700 font-black">
@@ -2515,7 +3285,9 @@ export default function AdjustmentTab({
                 <div>
                   <div className="flex items-center gap-2.5 flex-wrap">
                     <h3 className="text-lg font-black text-stone-900">
-                      {editingId ? 'ویرایش صورت‌وضعیت تعدیل آحاد بها' : 'ثبت و محاسبه صورت‌وضعیت تعدیل جدید (بخشنامه ۱۷۳۰۷۳/۱۰۱)'}
+                      {editingId
+                        ? (isEditingLocked ? 'مشاهده صورت‌وضعیت تعدیل (قفل‌شده / فقط‌خواندنی)' : 'ویرایش صورت‌وضعیت تعدیل آحاد بها')
+                        : 'ثبت و محاسبه صورت‌وضعیت تعدیل جدید (بخشنامه ۱۷۳۰۷۳/۱۰۱)'}
                     </h3>
                     <span className="text-[11px] font-black bg-amber-50 text-amber-800 px-2.5 py-0.5 rounded-lg border border-amber-200">
                       مبنای پیمان (I₀): {formData.baseIndexPeriod || contractBaseIndexPeriod}
@@ -2536,6 +3308,21 @@ export default function AdjustmentTab({
 
             {/* MODAL SCROLLABLE BODY */}
             <div className="flex-1 overflow-y-auto p-6 sm:p-8 space-y-6 custom-scrollbar bg-[#faf8f4]/60">
+              {isEditingLocked && (
+                <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 text-amber-900 flex items-center gap-3 text-xs font-black">
+                  <ShieldAlert size={18} className="text-amber-700 shrink-0" />
+                  <span>
+                    این صورت‌وضعیت تعدیل به تایید نهایی / قفل قانونی رسیده یا در کارتابل سازمان دیگر است؛ فرم در حالت فقط‌خواندنی (Read-Only) باز شده و امکان ذخیره تغییرات وجود ندارد.
+                  </span>
+                </div>
+              )}
+              {modalValidationError && (
+                <div className="p-4 rounded-2xl bg-rose-50 border border-rose-300 text-rose-800 flex items-center gap-3 text-xs font-black">
+                  <AlertTriangle size={18} className="text-rose-600 shrink-0" />
+                  <span>{modalValidationError}</span>
+                </div>
+              )}
+              <fieldset disabled={isEditingLocked} className="space-y-6">
               {/* SECTION 1: REFERENCE STATEMENT, ADJUSTMENT NUMBER, TYPE & DATE */}
               <div className="bg-white p-5 rounded-3xl border border-[#e5ded0] shadow-2xs grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
                 <div className="space-y-1.5 md:col-span-5">
@@ -2551,18 +3338,18 @@ export default function AdjustmentTab({
                       {projectStatements.length === 0 ? 'هیچ صورت‌وضعیتی در این پروژه ثبت نشده است' : 'انتخاب صورت‌وضعیت کارکرد...'}
                     </option>
                     {projectStatements.map(s => {
-                      const isFinal = s.isFinalFrozen || s.status === 'APPROVED_BY_CONSULTANT' || s.status === 'APPROVED_INTERNAL' || s.status === 'APPROVED';
+                      const isFinal = isStatementEmployerApproved(s);
                       return (
                         <option key={s.id} value={s.id}>
-                          صورت‌وضعیت شماره {s.number} {(s.values || s.type === 'CBS') ? '(CBS)' : '(فهرست‌بهایی)'} — از {s.startDate || '---'} تا {s.endDate || '---'} {isFinal ? '✓ (مصوب)' : '⏳ (در گردش)'}
+                          صورت‌وضعیت شماره {s.number} {(s.values || s.type === 'CBS') ? '(CBS)' : '(فهرست‌بهایی)'} — از {s.startDate || '---'} تا {s.endDate || '---'} {isFinal ? '✓ (تایید نهایی کارفرما)' : '⏳ (در گردش)'}
                         </option>
                       );
                     })}
                   </select>
-                  {selectedStatement && !selectedStatement.isFinalFrozen && (
+                  {selectedStatement && !isStatementEmployerApproved(selectedStatement) && (
                     <p className="text-[10px] text-amber-700 font-bold flex items-center gap-1 pt-0.5">
                       <AlertTriangle size={12} />
-                      این صورت‌وضعیت کارکرد در حال حاضر پیش‌نویس/در گردش است؛ مقادیر کارکرد به‌صورت زنده همگام می‌شوند.
+                      این صورت‌وضعیت کارکرد هنوز به تایید نهایی کارفرما نرسیده است؛ مقادیر کارکرد به‌صورت زنده همگام می‌شوند.
                     </p>
                   )}
                 </div>
@@ -2575,10 +3362,19 @@ export default function AdjustmentTab({
                     value={formData.adjustmentType || 'FINAL'}
                     onChange={e => {
                       const newType = e.target.value as 'PROVISIONAL' | 'FINAL' | 'DIFFERENTIAL';
-                      const existingProv = projectAdjustments.find(
-                        a => a.statementId === formData.statementId && a.adjustmentType === 'PROVISIONAL' && a.id !== editingId
+                      const approvedProvs = projectAdjustments.filter(
+                        a =>
+                          a.statementId === formData.statementId &&
+                          a.adjustmentType === 'PROVISIONAL' &&
+                          a.id !== editingId &&
+                          !isDocumentArchived(a) &&
+                          isAdjustmentRecordApproved(a)
                       );
-                      const provVal = existingProv ? calculateRecordDetailedFinancials(existingProv).grossAdjustment : 0;
+                      const existingProv = approvedProvs[0];
+                      const provVal = approvedProvs.reduce(
+                        (sum, p) => sum + calculateRecordDetailedFinancials(p).netPayableAdjustment,
+                        0
+                      );
                       setFormData(prev => ({
                         ...prev,
                         adjustmentType: newType,
@@ -2620,7 +3416,9 @@ export default function AdjustmentTab({
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-stone-100 pb-3">
                   <h4 className="text-xs font-black text-stone-900 flex items-center gap-2">
                     <ShieldCheck size={17} className="text-amber-600" />
-                    ضوابط قانونی بخشنامه ۱۷۳۰۷۳/۱۰۱ (وضعیت مجاز زمانی، ضریب ۰.۹۵، اقلام فاکتوری و ستاره‌دار)
+                    {isCbsMode
+                      ? 'ضوابط تعدیل قرارداد EPC/CBS (وضعیت مجاز زمانی، ضریب فرمول، سقف تاخیر و کسر علی‌الحساب)'
+                      : 'ضوابط قانونی بخشنامه ۱۷۳۰۷۳/۱۰۱ (وضعیت مجاز زمانی، ضریب ۰.۹۵، اقلام فاکتوری و ستاره‌دار)'}
                   </h4>
                   <div className="flex items-center gap-2">
                     <span className="text-[11px] font-bold text-stone-500">دوره شاخص مبنا (I₀):</span>
@@ -2652,6 +3450,21 @@ export default function AdjustmentTab({
                       <option value="AUTHORIZED_DELAY">در مدت تاخیر مجاز (ضریب ۰.۹۷۵ / ۰.۹۵)</option>
                       <option value="UNAUTHORIZED_DELAY">در مدت تاخیر غیرمجاز (اعمال شاخص سقف مجاز)</option>
                     </select>
+                    {modalDelayEval.summaryText && (
+                      <div
+                        className={`text-[10px] font-bold px-2.5 py-1.5 rounded-xl border leading-relaxed ${
+                          modalDelayEval.status === 'UNAUTHORIZED_DELAY' ||
+                          (modalDelayEval.status !== 'UNKNOWN' &&
+                            (formData.delayType || 'ON_TIME') !== modalDelayEval.suggestedDelayType)
+                            ? 'bg-rose-50 text-rose-800 border-rose-200'
+                            : modalDelayEval.status === 'AUTHORIZED_DELAY'
+                            ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                            : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                        }`}
+                      >
+                        {modalDelayEval.summaryText}
+                      </div>
+                    )}
                   </div>
 
                   {/* Coefficient (0.95 / 0.975 / 1.00) */}
@@ -2712,29 +3525,31 @@ export default function AdjustmentTab({
                     </div>
                   </div>
 
-                  {/* Invoice Items Exclusion */}
-                  <div className="space-y-1.5">
-                    <label className="text-[11px] font-black text-stone-500 block">
-                      حکم ردیف‌های فاکتوری (نرخ روز)
-                    </label>
-                    <label className="flex items-center gap-2.5 p-3 bg-[#faf8f4] border border-[#e5ded0] rounded-2xl cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        checked={formData.excludeInvoiceItems !== false}
-                        onChange={e => {
-                          const checked = e.target.checked;
-                          setFormData(prev => ({ ...prev, excludeInvoiceItems: checked }));
-                          if (formData.statementId) {
-                            handleStatementChange(formData.statementId, checked);
-                          }
-                        }}
-                        className="w-4 h-4 accent-amber-600 rounded cursor-pointer"
-                      />
-                      <span className="text-[11px] font-black text-stone-700">
-                        کسر خودکار اقلام فاکتوری از تعدیل
-                      </span>
-                    </label>
-                  </div>
+                  {/* Invoice Items Exclusion (Unit-Price only) */}
+                  {!isCbsMode && (
+                    <div className="space-y-1.5">
+                      <label className="text-[11px] font-black text-stone-500 block">
+                        حکم ردیف‌های فاکتوری (نرخ روز)
+                      </label>
+                      <label className="flex items-center gap-2.5 p-3 bg-[#faf8f4] border border-[#e5ded0] rounded-2xl cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={formData.excludeInvoiceItems !== false}
+                          onChange={e => {
+                            const checked = e.target.checked;
+                            setFormData(prev => ({ ...prev, excludeInvoiceItems: checked }));
+                            if (formData.statementId) {
+                              handleStatementChange(formData.statementId, checked);
+                            }
+                          }}
+                          className="w-4 h-4 accent-amber-600 rounded cursor-pointer"
+                        />
+                        <span className="text-[11px] font-black text-stone-700">
+                          کسر خودکار اقلام فاکتوری از تعدیل
+                        </span>
+                      </label>
+                    </div>
+                  )}
                 </div>
 
                 {/* Conditional Row: Provisional Deduction & Starred Items Custom Base Index */}
@@ -2742,24 +3557,56 @@ export default function AdjustmentTab({
                   (modalLiveFinancials?.bd && (modalLiveFinancials.bd.excludedInvoiceAmount > 0 || modalLiveFinancials.bd.starredAmount > 0))) && (
                   <div className="pt-3 border-t border-stone-100 grid grid-cols-1 md:grid-cols-2 gap-4 items-center">
                     {(formData.adjustmentType === 'FINAL' || formData.adjustmentType === 'DIFFERENTIAL') && (
-                      <div className="flex items-center justify-between gap-3 bg-amber-50/60 p-3 rounded-2xl border border-amber-200/80">
-                        <div>
-                          <span className="text-[11px] font-black text-amber-900 block">
-                            کسر مبلغ تعدیل علی‌الحساب (موقت) قبلی همین صورت‌وضعیت:
-                          </span>
-                          <span className="text-[10px] font-bold text-amber-700">
-                            مبلغ علی‌الحساب قبلی از جمع تعدیل قطعی این دوره کسر می‌گردد
-                          </span>
+                      <div className="space-y-2 bg-amber-50/60 p-3 rounded-2xl border border-amber-200/80">
+                        <div className="flex items-center justify-between gap-3">
+                          <div>
+                            <span className="text-[11px] font-black text-amber-900 block">
+                              کسر مبلغ تعدیل علی‌الحساب (موقت) قبلی همین صورت‌وضعیت:
+                            </span>
+                            <span className="text-[10px] font-bold text-amber-700">
+                              مبلغ علی‌الحساب قبلی از جمع تعدیل قطعی این دوره کسر می‌گردد
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="number"
+                              value={formData.deductedProvisionalAmount ?? 0}
+                              onChange={e => setFormData({ ...formData, deductedProvisionalAmount: Number(e.target.value) })}
+                              className="w-36 p-2 bg-white border border-amber-300 rounded-xl font-black font-mono text-xs text-center text-amber-900 outline-none focus:border-amber-600"
+                            />
+                            <span className="text-[10px] font-bold text-amber-800">ریال</span>
+                          </div>
                         </div>
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            type="number"
-                            value={formData.deductedProvisionalAmount ?? 0}
-                            onChange={e => setFormData({ ...formData, deductedProvisionalAmount: Number(e.target.value) })}
-                            className="w-36 p-2 bg-white border border-amber-300 rounded-xl font-black font-mono text-xs text-center text-amber-900 outline-none focus:border-amber-600"
-                          />
-                          <span className="text-[10px] font-bold text-amber-800">ریال</span>
-                        </div>
+                        {modalLiveFinancials &&
+                          Math.abs(
+                            (Number(formData.deductedProvisionalAmount) || 0) -
+                              modalLiveFinancials.expectedApprovedProvisionalSum
+                          ) > 10 &&
+                          (modalLiveFinancials.expectedApprovedProvisionalSum > 0 ||
+                            (Number(formData.deductedProvisionalAmount) || 0) > 0) && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-amber-200/70 text-[10px] font-black">
+                              <span className="text-rose-700 flex items-center gap-1.5">
+                                <AlertTriangle size={13} className="shrink-0" />
+                                مغایرت با جمع علی‌الحساب مصوب همین صورت‌وضعیت (
+                                <span className="font-mono">
+                                  {modalLiveFinancials.expectedApprovedProvisionalSum.toLocaleString('fa-IR')}
+                                </span>{' '}
+                                ریال)
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setFormData(prev => ({
+                                    ...prev,
+                                    deductedProvisionalAmount: modalLiveFinancials.expectedApprovedProvisionalSum,
+                                  }))
+                                }
+                                className="px-2.5 py-1 bg-amber-600 text-white rounded-lg hover:bg-stone-900 transition-all"
+                              >
+                                همگام‌سازی با علی‌الحساب مصوب
+                              </button>
+                            </div>
+                          )}
                       </div>
                     )}
 
@@ -2796,34 +3643,32 @@ export default function AdjustmentTab({
                 )}
               </div>
 
-              {/* CBS Manual Roots Selection - ONLY for CBS / WBS contracts */}
+              {/* CBS Regime, EPC Formula, FX Exclusion & Hierarchical Tree Selection - ONLY for CBS / WBS contracts */}
               {isCbsMode && formData.statementId && (
-                <div className="bg-white p-5 rounded-3xl border border-[#e5ded0] shadow-2xs space-y-4">
-                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-stone-100 pb-3">
-                    <div>
-                      <h4 className="font-black text-stone-800 text-xs flex items-center gap-2">
-                        <Sliders size={16} className="text-amber-600" />
-                        انتخاب ریشه‌های اصلی و زیرمجموعه‌های ساختار شکست (CBS) مشمول تعدیل
-                      </h4>
-                    </div>
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <button
-                        type="button"
-                        onClick={selectAllRootCodes}
-                        className="px-3 py-1.5 bg-emerald-50 text-emerald-700 text-[11px] font-black rounded-xl hover:bg-emerald-100 transition-all border border-emerald-200"
-                      >
-                        انتخاب همه ریشه‌ها
-                      </button>
-                      <button
-                        type="button"
-                        onClick={deselectAllRootCodes}
-                        className="px-3 py-1.5 bg-stone-100 text-stone-600 text-[11px] font-black rounded-xl hover:bg-stone-200 transition-all border border-stone-200"
-                      >
-                        لغو همه
-                      </button>
-                    </div>
-                  </div>
-                </div>
+                <CbsAdjustmentPanel
+                  cbsCfg={resolveCbsAdjustmentConfig(currentProject, formData)}
+                  cbsBd={getCbsPeriodBreakdown(formData.statementId!, formData)}
+                  tree={getProjectCbsTree()}
+                  selectedRootCodes={formData.selectedRootCodes || []}
+                  expandedRoots={expandedRoots}
+                  getAllChildCodes={getAllChildCodes as any}
+                  onToggleExpandRoot={toggleExpandRoot}
+                  onToggleRootTreeNode={toggleRootTreeNode as any}
+                  onToggleSubTreeNode={toggleSubTreeNode as any}
+                  onSelectAllRootCodes={selectAllRootCodes}
+                  onDeselectAllRootCodes={deselectAllRootCodes}
+                  onSelectAllSubNodesOfRoot={selectAllSubNodesOfRoot as any}
+                  onDeselectAllSubNodesOfRoot={deselectAllSubNodesOfRoot as any}
+                  onUpdateFormulaParam={patch =>
+                    setFormData(prev => ({
+                      ...prev,
+                      cbsFormulaParams: {
+                        ...(prev.cbsFormulaParams || {}),
+                        ...patch,
+                      },
+                    }))
+                  }
+                />
               )}
 
               {/* SECTION 3: CHAPTER INDICES WORKSHEET TABLE WITH DYNAMIC COLUMN SIZING ("در یک نگاه") */}
@@ -2888,6 +3733,29 @@ export default function AdjustmentTab({
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
+                        onClick={handleCopyIndicesFromPreviousAdjustment}
+                        disabled={!projectAdjustments.some(a => a.id !== editingId && !isDocumentArchived(a) && (a.periods?.length || 0) > 0)}
+                        className="flex items-center gap-1.5 bg-amber-50 text-amber-900 hover:bg-amber-600 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed border border-amber-200 px-3 py-1.5 rounded-xl text-[11px] font-black transition-all"
+                        title="کپی شاخص‌های مبنا، دوره، سقف و ستاره‌دار از آخرین تعدیل ثبت‌شده پروژه"
+                      >
+                        <Copy size={13} />
+                        <span>کپی از تعدیل قبلی</span>
+                      </button>
+
+                      {formData.isMultiPeriod && (formData.periods?.length || 0) > 1 && (
+                        <button
+                          type="button"
+                          onClick={handleSyncBaseIndicesAcrossPeriods}
+                          className="flex items-center gap-1.5 bg-sky-50 text-sky-900 hover:bg-sky-600 hover:text-white border border-sky-200 px-3 py-1.5 rounded-xl text-[11px] font-black transition-all"
+                          title="کپی شاخص مبنای سه‌ماهه اول (I₀ و I₀*) به تمام سه‌ماهه‌های دیگر"
+                        >
+                          <RefreshCw size={13} />
+                          <span>همسان‌سازی I₀ بین سه‌ماهه‌ها</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
                         onClick={handleExportExcelTemplate}
                         className="flex items-center gap-1.5 bg-emerald-50 text-emerald-800 hover:bg-emerald-600 hover:text-white border border-emerald-200 px-3 py-1.5 rounded-xl text-[11px] font-black transition-all"
                       >
@@ -2900,6 +3768,7 @@ export default function AdjustmentTab({
                           setExcelError(null);
                           setExcelPreviewRows([]);
                           setExcelSuccessMsg(null);
+                          setExcelTargetPeriodId('ALL');
                           setIsExcelModalOpen(true);
                         }}
                         className="flex items-center gap-1.5 bg-indigo-50 text-indigo-800 hover:bg-indigo-600 hover:text-white border border-indigo-200 px-3 py-1.5 rounded-xl text-[11px] font-black transition-all"
@@ -2943,6 +3812,26 @@ export default function AdjustmentTab({
                         ثبت I
                       </button>
 
+                      {Math.abs(modalLiveFinancials?.bd?.starredAmount || 0) > 0 && (
+                        <>
+                          <input
+                            type="number"
+                            step="0.1"
+                            placeholder="مبنا ستاره‌دار I₀*"
+                            value={bulkStarredBaseIndex}
+                            onChange={e => setBulkStarredBaseIndex(e.target.value)}
+                            className="w-24 px-2 py-1.5 bg-amber-50/70 border border-amber-300 rounded-xl text-[11px] font-black font-mono text-center outline-none focus:border-amber-600"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => applyBulkIndex('starredBaseIndex', bulkStarredBaseIndex)}
+                            className="px-2.5 py-1.5 bg-amber-700 text-white rounded-xl text-[10px] font-black hover:bg-stone-900 transition-all"
+                          >
+                            ثبت I₀*
+                          </button>
+                        </>
+                      )}
+
                       {formData.delayType === 'UNAUTHORIZED_DELAY' && (
                         <>
                           <input
@@ -2975,6 +3864,22 @@ export default function AdjustmentTab({
                     </div>
                   </div>
 
+                  {smartIndexNotice && (
+                    <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 px-4 py-2.5 rounded-2xl text-xs font-black flex items-center justify-between">
+                      <span className="flex items-center gap-2">
+                        <CheckCircle2 size={15} className="text-emerald-600 shrink-0" />
+                        {smartIndexNotice}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSmartIndexNotice(null)}
+                        className="text-emerald-700 hover:text-emerald-950 p-0.5"
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                  )}
+
                   {/* Multi-Period Days Validation Banner */}
                   {formData.isMultiPeriod && (() => {
                     const sumDays = (formData.periods || []).reduce((acc, p) => acc + (Number(p.days) || 0), 0);
@@ -3006,7 +3911,9 @@ export default function AdjustmentTab({
                         ? getStatementChapterBreakdown(formData.statementId, formData.excludeInvoiceItems !== false)
                         : null;
                       const ratio = period.days / (formData.totalDays || 1);
-                      const coeff = formData.coefficient || 0.95;
+                      const modalCbsCfg = isCbsMode ? resolveCbsAdjustmentConfig(currentProject, formData) : null;
+                      const modalAdjustableFactor = modalCbsCfg ? modalCbsCfg.adjustableFactor : 1;
+                      const coeff = formData.coefficient ?? (modalCbsCfg ? modalCbsCfg.suggestedDefaultCoeff : 0.95);
 
                       const visibleIndices = period.indices.filter(idx => {
                         if (activeDisciplineFilter === 'ALL') return true;
@@ -3026,10 +3933,14 @@ export default function AdjustmentTab({
                       visibleIndices.forEach(idx => {
                         const { disciplineKey, chapterCode } = parseCompositeChapterKey(idx.chapterCode, idx.discipline);
                         const compKey = makeCompositeChapterKey(disciplineKey, chapterCode);
-                        const amount = getRootEffectiveAmount(idx.chapterCode, formData.statementId!, formData.selectedRootCodes, disciplineKey, formData.excludeInvoiceItems !== false);
+                        const amount = getRootEffectiveAmount(idx.chapterCode, formData.statementId!, formData.selectedRootCodes, disciplineKey, formData.excludeInvoiceItems !== false, formData);
                         const currCum = breakdown?.currMap.get(compKey) ?? breakdown?.currMap.get(chapterCode) ?? amount;
                         const prevCum = breakdown?.prevMap.get(compKey) ?? breakdown?.prevMap.get(chapterCode) ?? 0;
                         const starredPortion = breakdown?.starredNetMap.get(compKey) ?? breakdown?.starredNetMap.get(chapterCode) ?? 0;
+                        const effectiveStarredBase =
+                          idx.starredBaseIndex && idx.starredBaseIndex > 0
+                            ? idx.starredBaseIndex
+                            : formData.starredBaseIndexOverride;
                         const adjVal = calculateChapterAdjustmentValue(
                           amount,
                           idx.baseIndex,
@@ -3039,7 +3950,8 @@ export default function AdjustmentTab({
                           formData.delayType,
                           idx.capIndex,
                           starredPortion,
-                          formData.starredBaseIndexOverride
+                          effectiveStarredBase,
+                          modalAdjustableFactor
                         );
                         sumPrevCum += prevCum;
                         sumCurrCum += currCum;
@@ -3182,7 +4094,8 @@ export default function AdjustmentTab({
                                     formData.statementId!,
                                     formData.selectedRootCodes,
                                     disciplineKey,
-                                    formData.excludeInvoiceItems !== false
+                                    formData.excludeInvoiceItems !== false,
+                                    formData
                                   );
                                   const currCumAmount = breakdown?.currMap.get(compKey) ?? breakdown?.currMap.get(chapterCode) ?? amount;
                                   const prevCumAmount = breakdown?.prevMap.get(compKey) ?? breakdown?.prevMap.get(chapterCode) ?? 0;
@@ -3198,7 +4111,11 @@ export default function AdjustmentTab({
                                     idx.capIndex > 0 &&
                                     idx.performanceIndex > idx.capIndex;
 
-                                  const adjFactor = idx.baseIndex > 0 ? (effectivePerfIdx / idx.baseIndex - 1) * coeff : 0;
+                                  const effectiveStarredBase =
+                                    idx.starredBaseIndex && idx.starredBaseIndex > 0
+                                      ? idx.starredBaseIndex
+                                      : formData.starredBaseIndexOverride;
+                                  const adjFactor = idx.baseIndex > 0 ? (effectivePerfIdx / idx.baseIndex - 1) * coeff * modalAdjustableFactor : 0;
                                   const adjVal = calculateChapterAdjustmentValue(
                                     amount,
                                     idx.baseIndex,
@@ -3208,7 +4125,8 @@ export default function AdjustmentTab({
                                     formData.delayType,
                                     idx.capIndex,
                                     starredPortion,
-                                    formData.starredBaseIndexOverride
+                                    effectiveStarredBase,
+                                    modalAdjustableFactor
                                   );
 
                                   return (
@@ -3240,9 +4158,30 @@ export default function AdjustmentTab({
                                             {idx.chapterTitle || getChapterTitle(chapterCode, disciplineKey)}
                                           </span>
                                         </div>
-                                        {starredPortion > 0 && (
-                                          <div className="text-[9px] text-amber-700 font-bold mt-0.5">
-                                            شامل {Math.round(starredPortion).toLocaleString('fa-IR')} ریال ردیف ستاره‌دار
+                                        {Math.abs(starredPortion) > 0 && (
+                                          <div className="flex flex-wrap items-center gap-2 mt-1">
+                                            <span className="text-[9px] text-amber-700 font-bold">
+                                              شامل {Math.round(starredPortion).toLocaleString('fa-IR')} ریال ردیف ستاره‌دار
+                                            </span>
+                                            <label className="inline-flex items-center gap-1 text-[9px] font-black text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-1.5 py-0.5">
+                                              <span>I₀*:</span>
+                                              <input
+                                                type="number"
+                                                step="0.1"
+                                                placeholder={formData.starredBaseIndexOverride ? String(formData.starredBaseIndexOverride) : 'مبنا'}
+                                                value={idx.starredBaseIndex ?? ''}
+                                                onChange={e =>
+                                                  updateIndexField(
+                                                    period.id,
+                                                    idx.chapterCode,
+                                                    'starredBaseIndex',
+                                                    e.target.value ? Number(e.target.value) : undefined
+                                                  )
+                                                }
+                                                className="w-16 bg-white border border-amber-300 rounded px-1 py-0.5 text-center font-mono text-[10px] font-black text-amber-950 outline-none focus:border-amber-600 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                                                title="شاخص مبنای اختصاصی اقلام ستاره‌دار همین فصل (I₀*)"
+                                              />
+                                            </label>
                                           </div>
                                         )}
                                       </td>
@@ -3594,37 +4533,110 @@ export default function AdjustmentTab({
                       </div>
                     </div>
                   </div>
+
+                  {/* Statutory Deductions & Net Cash Payable Estimate Strip (Article 37 & Circular 173073/101) */}
+                  {modalLiveFinancials.statutoryEstimate && modalLiveFinancials.fin.netPayableAdjustment !== 0 && (
+                    <div className="bg-white p-4 rounded-2xl border border-[#e5ded0] space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-100 pb-2">
+                        <div className="text-[11px] font-black text-stone-800 flex items-center gap-2">
+                          <Scale size={14} className="text-amber-600" />
+                          <span>برآورد کسور قانونی و خالص نقدی پرداختنی تعدیل (ماده ۳۷ شرایط عمومی پیمان)</span>
+                        </div>
+                        <span className="text-[10px] font-black bg-emerald-50 text-emerald-800 px-2.5 py-0.5 rounded-lg border border-emerald-200">
+                          استهلاک پیش‌پرداخت: ۰ ریال (طبق بخشنامه ۱۷۳۰۷۳/۱۰۱ از تعدیل کسر نمی‌شود)
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-[11px]">
+                        <div className="bg-[#faf8f4] p-2.5 rounded-xl border border-[#e5ded0]">
+                          <span className="text-[10px] font-bold text-stone-500 block">
+                            سپرده حسن انجام کار ({modalLiveFinancials.statutoryEstimate.goodPerformancePct.toLocaleString('fa-IR')}٪)
+                          </span>
+                          <span className="font-mono font-black text-rose-700 mt-0.5 block">
+                            {modalLiveFinancials.statutoryEstimate.goodPerformanceDeduction > 0 ? '-' : ''}
+                            {modalLiveFinancials.statutoryEstimate.goodPerformanceDeduction.toLocaleString('fa-IR')} ریال
+                          </span>
+                        </div>
+                        <div className="bg-[#faf8f4] p-2.5 rounded-xl border border-[#e5ded0]">
+                          <span className="text-[10px] font-bold text-stone-500 block">
+                            بیمه تأمین اجتماعی ({modalLiveFinancials.statutoryEstimate.insurancePct.toLocaleString('fa-IR')}٪)
+                          </span>
+                          <span className="font-mono font-black text-rose-700 mt-0.5 block">
+                            {modalLiveFinancials.statutoryEstimate.insuranceDeduction > 0 ? '-' : ''}
+                            {modalLiveFinancials.statutoryEstimate.insuranceDeduction.toLocaleString('fa-IR')} ریال
+                          </span>
+                        </div>
+                        <div className="bg-[#faf8f4] p-2.5 rounded-xl border border-[#e5ded0]">
+                          <span className="text-[10px] font-bold text-stone-500 block">
+                            مالیات علی‌الحساب ({modalLiveFinancials.statutoryEstimate.taxPct.toLocaleString('fa-IR')}٪)
+                          </span>
+                          <span className="font-mono font-black text-stone-700 mt-0.5 block">
+                            {modalLiveFinancials.statutoryEstimate.taxDeduction > 0 ? '-' : ''}
+                            {modalLiveFinancials.statutoryEstimate.taxDeduction.toLocaleString('fa-IR')} ریال
+                          </span>
+                        </div>
+                        <div className="bg-[#faf8f4] p-2.5 rounded-xl border border-[#e5ded0]">
+                          <span className="text-[10px] font-bold text-stone-500 block">
+                            ارزش افزوده ({modalLiveFinancials.statutoryEstimate.vatPct.toLocaleString('fa-IR')}٪)
+                          </span>
+                          <span className="font-mono font-black text-sky-800 mt-0.5 block">
+                            {modalLiveFinancials.statutoryEstimate.vatAmount > 0 ? '+' : ''}
+                            {modalLiveFinancials.statutoryEstimate.vatAmount.toLocaleString('fa-IR')} ریال
+                          </span>
+                        </div>
+                        <div className="bg-emerald-50 p-2.5 rounded-xl border border-emerald-200">
+                          <span className="text-[10px] font-black text-emerald-800 block">
+                            خالص نقدی برآوردی قابل پرداخت
+                          </span>
+                          <span className="font-mono font-black text-emerald-950 text-xs mt-0.5 block">
+                            {modalLiveFinancials.statutoryEstimate.estimatedNetCashPayable.toLocaleString('fa-IR')} ریال
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
+              </fieldset>
             </div>
 
             {/* LIGHT ENGINEERING MODAL FOOTER */}
             <div className="px-8 py-4 bg-[#faf8f4] border-t border-[#e5ded0] flex flex-col sm:flex-row items-center justify-between gap-4">
               <div className="text-xs font-bold text-stone-500 flex items-center gap-2">
-                <Info size={16} className="text-amber-600 shrink-0" />
-                <span>
-                  پس از ذخیره، مبلغ تعدیل مصوب به‌طور خودکار در برگ روکش مالی پیمان و داشبورد مدیریت قراردادها لحاظ می‌شود.
-                </span>
+                {modalValidationError ? (
+                  <>
+                    <AlertTriangle size={16} className="text-rose-600 shrink-0" />
+                    <span className="text-rose-700 font-black">{modalValidationError}</span>
+                  </>
+                ) : (
+                  <>
+                    <Info size={16} className="text-amber-600 shrink-0" />
+                    <span>
+                      پس از تایید نهایی کارفرما، مبلغ تعدیل مصوب به‌طور خودکار در برگ روکش مالی پیمان و داشبورد مدیریت قراردادها لحاظ می‌شود.
+                    </span>
+                  </>
+                )}
               </div>
               <div className="flex items-center gap-3 w-full sm:w-auto justify-end">
                 <button
                   onClick={() => setIsModalOpen(false)}
                   className="px-6 py-3 text-xs text-stone-600 font-black rounded-2xl border border-[#e5ded0] bg-white hover:bg-stone-100 transition-all"
                 >
-                  انصراف
+                  {isEditingLocked ? 'بستن' : 'انصراف'}
                 </button>
-                <button
-                  onClick={handleSave}
-                  disabled={!formData.statementId}
-                  className={`px-8 py-3 rounded-2xl text-xs font-black shadow-md transition-all flex items-center gap-2 ${
-                    formData.statementId
-                      ? 'bg-amber-600 text-white hover:bg-stone-900 shadow-amber-600/20 active:scale-95'
-                      : 'bg-stone-200 text-stone-400 cursor-not-allowed'
-                  }`}
-                >
-                  <Save size={18} />
-                  <span>{editingId ? 'بروزرسانی و ذخیره صورت‌وضعیت تعدیل' : 'ثبت و ذخیره صورت‌وضعیت تعدیل'}</span>
-                </button>
+                {!isEditingLocked && (
+                  <button
+                    onClick={handleSave}
+                    disabled={!formData.statementId}
+                    className={`px-8 py-3 rounded-2xl text-xs font-black shadow-md transition-all flex items-center gap-2 ${
+                      formData.statementId
+                        ? 'bg-amber-600 text-white hover:bg-stone-900 shadow-amber-600/20 active:scale-95'
+                        : 'bg-stone-200 text-stone-400 cursor-not-allowed'
+                    }`}
+                  >
+                    <Save size={18} />
+                    <span>{editingId ? 'بروزرسانی و ذخیره صورت‌وضعیت تعدیل' : 'ثبت و ذخیره صورت‌وضعیت تعدیل'}</span>
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -3640,8 +4652,13 @@ export default function AdjustmentTab({
             </div>
             <h3 className="text-lg font-black text-stone-800">حذف محاسبات تعدیل</h3>
             <p className="text-sm text-stone-500 mt-2">آیا از حذف این سابقه محاسباتی اطمینان دارید؟ این عملیات غیرقابل بازگشت است.</p>
+            {deleteError && (
+              <div className="mt-4 p-3 rounded-2xl bg-rose-50 border border-rose-200 text-xs font-black text-rose-700 text-right">
+                {deleteError}
+              </div>
+            )}
             <div className="flex gap-4 mt-8">
-              <button onClick={() => setIsDeleteModalOpen(false)} className="flex-1 py-4 rounded-2xl bg-stone-100 text-stone-700 font-black hover:bg-stone-200 transition-all">انصراف</button>
+              <button onClick={() => { setIsDeleteModalOpen(false); setDeleteError(null); }} className="flex-1 py-4 rounded-2xl bg-stone-100 text-stone-700 font-black hover:bg-stone-200 transition-all">انصراف</button>
               <button onClick={handleDelete} className="flex-1 py-4 rounded-2xl bg-red-600 text-white font-black hover:bg-red-700 shadow-xl shadow-red-500/20 active:scale-95 transition-all">تایید و حذف</button>
             </div>
           </div>
@@ -3684,9 +4701,32 @@ export default function AdjustmentTab({
                 ۲. اگر فایل اکسل دارای شیت‌های مجزا مانند «ابنیه»، «تاسیسات مکانیکی» و «تاسیسات برقی» باشد، نرم‌افزار به‌صورت خودکار شاخص هر رشته را به همان رشته اختصاص می‌دهد.
               </p>
               <p>
-                ۳. ستون‌های ضروری: <strong>کد فصل</strong> | <strong>شاخص مبنا (I₀)</strong> | <strong>شاخص دوره (I)</strong>
+                ۳. ستون‌های ضروری: <strong>کد فصل</strong> | <strong>شاخص مبنا (I₀)</strong> | <strong>شاخص دوره (I)</strong> — ستون‌های اختیاری پشتیبانی‌شده: <strong>عنوان دوره / سه‌ماهه</strong>، <strong>شاخص سقف (I_cap)</strong> و <strong>شاخص مبنای ستاره‌دار (I₀*)</strong>
               </p>
             </div>
+
+            {formData.isMultiPeriod && (formData.periods?.length || 0) > 1 && (
+              <div className="bg-indigo-50/50 p-3.5 rounded-2xl border border-indigo-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <div>
+                  <span className="font-black text-indigo-950 block">دوره / سه‌ماهه مقصد اعمال شاخص‌ها:</span>
+                  <span className="text-[10px] font-bold text-indigo-700">
+                    در صورت وجود ستون «عنوان دوره / سه‌ماهه» در اکسل، هر ردیف خودکار به سه‌ماهه هم‌نام اعمال می‌شود.
+                  </span>
+                </div>
+                <select
+                  value={excelTargetPeriodId}
+                  onChange={e => setExcelTargetPeriodId(e.target.value)}
+                  className="bg-white border border-indigo-300 rounded-xl px-3 py-2 text-xs font-black text-stone-800 outline-none focus:border-indigo-600"
+                >
+                  <option value="ALL">اعمال به همه سه‌ماهه‌ها ({(formData.periods || []).length.toLocaleString('fa-IR')} دوره)</option>
+                  {(formData.periods || []).map((p, idx) => (
+                    <option key={p.id} value={p.id}>
+                      سه‌ماهه {(idx + 1).toLocaleString('fa-IR')}: {p.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             <div
               onClick={() => excelFileInputRef.current?.click()}
@@ -3724,51 +4764,68 @@ export default function AdjustmentTab({
               </div>
             )}
 
-            {excelPreviewRows.length > 0 && (
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-black text-stone-700 flex items-center gap-1.5">
-                    <Check size={16} className="text-emerald-600" />
-                    پیش‌نمایش {excelPreviewRows.length.toLocaleString('fa-IR')} ردیف شاخص شناسایی‌شده:
-                  </span>
-                  {excelDetectedSheets.length > 0 && (
-                    <span className="text-[10px] font-bold text-stone-500 bg-stone-100 px-2 py-0.5 rounded-lg">
-                      شیت‌های شناسایی‌شده: {excelDetectedSheets.join('، ')}
+            {excelPreviewRows.length > 0 && (() => {
+              const hasPeriodPreview = excelPreviewRows.some(r => Boolean(r.periodTitle));
+              const hasCapPreview = excelPreviewRows.some(r => r.capIndex !== undefined);
+              const hasStarredPreview = excelPreviewRows.some(r => r.starredBaseIndex !== undefined);
+              return (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-black text-stone-700 flex items-center gap-1.5">
+                      <Check size={16} className="text-emerald-600" />
+                      پیش‌نمایش {excelPreviewRows.length.toLocaleString('fa-IR')} ردیف شاخص شناسایی‌شده:
                     </span>
-                  )}
-                </div>
+                    {excelDetectedSheets.length > 0 && (
+                      <span className="text-[10px] font-bold text-stone-500 bg-stone-100 px-2 py-0.5 rounded-lg">
+                        شیت‌های شناسایی‌شده: {excelDetectedSheets.join('، ')}
+                      </span>
+                    )}
+                  </div>
 
-                <div className="border border-stone-200 rounded-2xl overflow-hidden max-h-56 overflow-y-auto">
-                  <table className="w-full text-right text-xs">
-                    <thead className="bg-stone-50 text-stone-600 font-black border-b border-stone-200 sticky top-0">
-                      <tr>
-                        <th className="p-2.5">رشته / دفترچه</th>
-                        <th className="p-2.5 text-center">کد فصل</th>
-                        <th className="p-2.5 text-center">شاخص مبنا (I₀)</th>
-                        <th className="p-2.5 text-center">شاخص دوره (I)</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-stone-100 font-bold">
-                      {excelPreviewRows.map((r, i) => {
-                        const disc = KNOWN_DISCIPLINES.find(d => d.key === (r.disciplineKey || 'CIVIL')) || KNOWN_DISCIPLINES[0];
-                        return (
-                          <tr key={i} className="hover:bg-amber-50/40">
-                            <td className="p-2.5">
-                              <span className={`text-[10px] px-2 py-0.5 rounded-md border font-black ${disc.badgeColor}`}>
-                                {disc.title}
-                              </span>
-                            </td>
-                            <td className="p-2.5 text-center font-mono font-black text-stone-800">{r.chapterCode}</td>
-                            <td className="p-2.5 text-center font-mono text-stone-700">{r.baseIndex ?? '---'}</td>
-                            <td className="p-2.5 text-center font-mono text-amber-700 font-black">{r.performanceIndex ?? '---'}</td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
+                  <div className="border border-stone-200 rounded-2xl overflow-hidden max-h-56 overflow-y-auto">
+                    <table className="w-full text-right text-xs">
+                      <thead className="bg-stone-50 text-stone-600 font-black border-b border-stone-200 sticky top-0">
+                        <tr>
+                          <th className="p-2.5">رشته / دفترچه</th>
+                          {hasPeriodPreview && <th className="p-2.5">دوره / سه‌ماهه</th>}
+                          <th className="p-2.5 text-center">کد فصل</th>
+                          <th className="p-2.5 text-center">شاخص مبنا (I₀)</th>
+                          <th className="p-2.5 text-center">شاخص دوره (I)</th>
+                          {hasCapPreview && <th className="p-2.5 text-center">سقف (I_cap)</th>}
+                          {hasStarredPreview && <th className="p-2.5 text-center">ستاره‌دار (I₀*)</th>}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-stone-100 font-bold">
+                        {excelPreviewRows.map((r, i) => {
+                          const disc = KNOWN_DISCIPLINES.find(d => d.key === (r.disciplineKey || 'CIVIL')) || KNOWN_DISCIPLINES[0];
+                          return (
+                            <tr key={i} className="hover:bg-amber-50/40">
+                              <td className="p-2.5">
+                                <span className={`text-[10px] px-2 py-0.5 rounded-md border font-black ${disc.badgeColor}`}>
+                                  {disc.title}
+                                </span>
+                              </td>
+                              {hasPeriodPreview && (
+                                <td className="p-2.5 text-[11px] font-black text-indigo-800">{r.periodTitle || 'همه دوره‌ها'}</td>
+                              )}
+                              <td className="p-2.5 text-center font-mono font-black text-stone-800">{r.chapterCode}</td>
+                              <td className="p-2.5 text-center font-mono text-stone-700">{r.baseIndex ?? '---'}</td>
+                              <td className="p-2.5 text-center font-mono text-amber-700 font-black">{r.performanceIndex ?? '---'}</td>
+                              {hasCapPreview && (
+                                <td className="p-2.5 text-center font-mono text-rose-700">{r.capIndex ?? '---'}</td>
+                              )}
+                              {hasStarredPreview && (
+                                <td className="p-2.5 text-center font-mono text-amber-900">{r.starredBaseIndex ?? '---'}</td>
+                              )}
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             <div className="flex items-center justify-between pt-4 border-t border-stone-100">
               <button

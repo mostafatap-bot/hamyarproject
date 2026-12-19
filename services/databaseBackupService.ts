@@ -116,6 +116,13 @@ export const EXCLUDED_SESSION_KEYS = new Set([
 ]);
 
 const JWT_STORAGE_KEY = 'hamyar_jwt_token';
+let inMemoryAuthToken: string | null = null;
+
+// Immediately purge any legacy persisted JWT from browser web storage
+try {
+  if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(JWT_STORAGE_KEY);
+  if (typeof localStorage !== 'undefined') localStorage.removeItem(JWT_STORAGE_KEY);
+} catch {}
 
 const canonicalizeJson = (value: any): any => {
   if (value === null || typeof value !== 'object') return value;
@@ -309,9 +316,8 @@ export const DatabaseBackupService = {
       'hamyar_purge_non_hr_data_v1',
       'system_admin_seed_initialized_v7'
     ]);
-    const keys: string[] = [];
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
+    const keySet = new Set<string>();
+    const addIfBusinessKey = (key: string | null | undefined) => {
       if (
         key &&
         !EXCLUDED_SESSION_KEYS.has(key) &&
@@ -325,10 +331,16 @@ export const DatabaseBackupService = {
           extraKnownKeys.has(key)
         )
       ) {
-        keys.push(key);
+        keySet.add(key);
       }
+    };
+    for (let i = 0; i < localStorage.length; i++) {
+      addIfBusinessKey(localStorage.key(i));
     }
-    return keys;
+    for (const overflowKey of GlobalCacheService.getOverflowKeys()) {
+      addIfBusinessKey(overflowKey);
+    }
+    return Array.from(keySet);
   },
 
   // Calculate stats on current database storage
@@ -818,6 +830,10 @@ export const DatabaseBackupService = {
         'hamyar_cbs_contracts',
         'hamyar_variations',
         'hamyar_adjustments',
+        'hamyar_finance_bonds',
+        'hamyar_finance_tax_records',
+        'hamyar_finance_journals',
+        'hamyar_finance_expenses',
         'hamyar_mrs',
         'hamyar_mivs',
         'hamyar_permits',
@@ -1015,22 +1031,16 @@ export const DatabaseBackupService = {
     window.dispatchEvent(new CustomEvent('hamyar_server_config_updated', { detail: config }));
   },
 
-  // --- Auth Token & Headers Helpers ---
+  // --- Auth Token & Headers Helpers (In-Memory Bearer + HttpOnly Cookie) ---
   getAuthToken: (): string | null => {
-    try {
-      return sessionStorage.getItem(JWT_STORAGE_KEY);
-    } catch {
-      return null;
-    }
+    return inMemoryAuthToken;
   },
 
   setAuthToken: (token: string | null) => {
+    inMemoryAuthToken = token ? String(token).trim() : null;
     try {
-      if (token) {
-        sessionStorage.setItem(JWT_STORAGE_KEY, token);
-      } else {
-        sessionStorage.removeItem(JWT_STORAGE_KEY);
-      }
+      if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(JWT_STORAGE_KEY);
+      if (typeof localStorage !== 'undefined') localStorage.removeItem(JWT_STORAGE_KEY);
     } catch {}
   },
 
@@ -1178,8 +1188,8 @@ export const DatabaseBackupService = {
   verifyServerSession: async (): Promise<{ valid: boolean; user?: any; reason?: string }> => {
     const cleanUrl = DatabaseBackupService.getCleanServerUrl();
     const token = DatabaseBackupService.getAuthToken();
-    if (!cleanUrl || !token) return { valid: false, reason: 'AUTH_REQUIRED' };
-    if (token.startsWith('bootstrap_admin_')) {
+    if (!cleanUrl) return { valid: false, reason: 'AUTH_REQUIRED' };
+    if (token && token.startsWith('bootstrap_admin_')) {
       return {
         valid: true,
         user: {
@@ -1208,15 +1218,19 @@ export const DatabaseBackupService = {
       }
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.success) {
+        if (typeof data.token === 'string' && data.token.trim()) {
+          DatabaseBackupService.setAuthToken(data.token.trim());
+        }
         return { valid: true, user: data.user };
       }
       if (res.status === 401) {
+        DatabaseBackupService.setAuthToken(null);
         return { valid: false, reason: data?.reason || 'INVALID_TOKEN' };
       }
-      return { valid: true };
+      return { valid: Boolean(token) };
     } catch {
-      // Offline/transient error: don't force logout purely on network glitch
-      return { valid: true };
+      // Offline/transient error: preserve session only if in-memory token was already verified
+      return { valid: Boolean(token) };
     }
   },
 
@@ -1239,6 +1253,31 @@ export const DatabaseBackupService = {
       return { success: false, error: data?.error || 'خطا در تغییر رمز عبور.' };
     } catch {
       return { success: false, error: 'عدم ارتباط با سرور.' };
+    }
+  },
+
+  verifyAdminPasswordOnServer: async (
+    password: string,
+    actionContext?: string
+  ): Promise<{ success: boolean; verifiedAt?: number; error?: string }> => {
+    const cleanUrl = DatabaseBackupService.getCleanServerUrl();
+    if (!password) {
+      return { success: false, error: 'لطفاً رمز ورود مدیر کل سیستم را وارد کنید.' };
+    }
+    try {
+      const res = await fetch(`${cleanUrl}/api/auth/verify-admin-password`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: DatabaseBackupService.getAuthHeaders(),
+        body: JSON.stringify({ password, actionContext: actionContext || '' })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        return { success: true, verifiedAt: data.verifiedAt || Date.now() };
+      }
+      return { success: false, error: data?.error || 'رمز ورود مدیر کل سیستم نادرست است.' };
+    } catch {
+      return { success: false, error: 'عدم برقراری ارتباط با سرور احراز هویت. لطفاً اتصال سرور را بررسی کنید.' };
     }
   },
 
@@ -2612,7 +2651,7 @@ if (!defined('DB_CONFIG_LOADED')) {
     if (keySet.has('hamyar_minutes')) {
       window.dispatchEvent(new Event('minutes-updated'));
     }
-    if (keySet.has('hamyar_permits')) {
+    if (keySet.has('hamyar_permits') || keySet.has('hamyar_permit_consultant_checklists')) {
       window.dispatchEvent(new Event('permits-updated'));
     }
     if (keySet.has('hamyar_mrs')) {
@@ -2636,6 +2675,14 @@ if (!defined('DB_CONFIG_LOADED')) {
     if (keySet.has('hamyar_statements') || keySet.has('hamyar_cbs_statements')) {
       window.dispatchEvent(new Event('statements-updated'));
       window.dispatchEvent(new Event('cbs-statements-updated'));
+    }
+    if (
+      keySet.has('hamyar_finance_bonds') ||
+      keySet.has('hamyar_finance_tax_records') ||
+      keySet.has('hamyar_finance_journals') ||
+      keySet.has('hamyar_finance_expenses')
+    ) {
+      window.dispatchEvent(new Event('finance-records-updated'));
     }
     if (keySet.has('hamyar_cbs_contracts')) {
       window.dispatchEvent(new Event('cbs-contracts-updated'));
@@ -2726,6 +2773,9 @@ if (!defined('DB_CONFIG_LOADED')) {
     if (keySet.has('hamyar_projects') || keySet.has('hamyar_selected_project_id')) {
       window.dispatchEvent(new Event('projects-updated'));
       window.dispatchEvent(new Event('project-changed'));
+    }
+    if (keySet.has('hamyar_contract_change_requests') || keySet.has('hamyar_contract_change_audits')) {
+      window.dispatchEvent(new Event('contract-governance-updated'));
     }
 
     // Always notify DCC Archive whenever any tracked project/document key updates remotely

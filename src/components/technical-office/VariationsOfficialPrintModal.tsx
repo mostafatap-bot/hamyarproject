@@ -97,6 +97,11 @@ const getReportTabs = (
           label: 'خلاصه مالی تغییر مقادیر به تفکیک فصول و دفترچه‌ها',
           shortLabel: 'خلاصه فصول و دفترچه‌ها',
         },
+        {
+          kind: 'CLAUSE_C_NEW_PRICES',
+          label: 'جدول کنترل اقلام قیمت جدید، ستاره‌دار و فاکتوری (بند ج ماده ۲۹)',
+          shortLabel: 'اقلام جدید (بند ج ۱۰٪)',
+        },
       ];
 
 const STATUS_LABELS: Record<string, string> = {
@@ -207,6 +212,9 @@ const VariationsOfficialPrintModal: React.FC<VariationsOfficialPrintModalProps> 
   const [includeCbsWeights, setIncludeCbsWeights] = useState<boolean>(true);
   const [includeDigitalSignatures, setIncludeDigitalSignatures] =
     useState<boolean>(true);
+  const [clauseCScope, setClauseCScope] = useState<'ALL_PROJECT' | 'SINGLE_VO'>(
+    'ALL_PROJECT',
+  );
 
   const [zoom, setZoom] = useState<number>(82);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -251,6 +259,7 @@ const VariationsOfficialPrintModal: React.FC<VariationsOfficialPrintModalProps> 
       includeChapterSummaryInWorksheet,
       includeCbsWeights,
       includeDigitalSignatures,
+      clauseCScope,
       activeFiltersSummary:
         allScopeMode === 'ACTIVE_FILTERS' ? activeFiltersSummary : undefined,
     }),
@@ -266,6 +275,7 @@ const VariationsOfficialPrintModal: React.FC<VariationsOfficialPrintModalProps> 
       includeChapterSummaryInWorksheet,
       includeCbsWeights,
       includeDigitalSignatures,
+      clauseCScope,
       activeFiltersSummary,
     ],
   );
@@ -311,15 +321,20 @@ const VariationsOfficialPrintModal: React.FC<VariationsOfficialPrintModalProps> 
 
   const isSummaryEmpty =
     activeKind === 'SUMMARY_ALL' && workspace.allBreakdowns.length === 0;
+  const isClauseCEmpty =
+    activeKind === 'CLAUSE_C_NEW_PRICES' && workspace.clauseCRows.length === 0;
   const isNoProjectVars =
-    activeKind !== 'SUMMARY_ALL' && projectVariations.length === 0;
+    activeKind !== 'SUMMARY_ALL' &&
+    activeKind !== 'CLAUSE_C_NEW_PRICES' &&
+    projectVariations.length === 0;
   const isSingleRowsEmpty =
     activeKind !== 'SUMMARY_ALL' &&
+    activeKind !== 'CLAUSE_C_NEW_PRICES' &&
     projectVariations.length > 0 &&
     ((activeKind === 'THREE_PARTY_AUDIT' && workspace.auditRows.length === 0) ||
       (activeKind !== 'THREE_PARTY_AUDIT' &&
         workspace.filteredItems.length === 0));
-  const isEmpty = isSummaryEmpty || isNoProjectVars || isSingleRowsEmpty;
+  const isEmpty = isSummaryEmpty || isClauseCEmpty || isNoProjectVars || isSingleRowsEmpty;
 
   const currentTabInfo =
     reportTabs.find((t) => t.kind === activeKind) || reportTabs[0];
@@ -330,11 +345,15 @@ const VariationsOfficialPrintModal: React.FC<VariationsOfficialPrintModalProps> 
       ? `${project?.title || 'پروژه'} · ${workspace.allBreakdowns.length.toLocaleString('fa-IR')} ${isBreakdownContract ? 'ابلاغیه تغییر مقادیر' : 'دستورکار'} · خالص تجمعی: ${Math.round(
           workspace.cumulativeNetDiff,
         ).toLocaleString('fa-IR')} ${currency} (${workspace.cumulativeNetPct.toLocaleString('fa-IR', { maximumFractionDigits: 2 })}٪)`
-      : `${isBreakdownContract ? 'تغییر مقادیر' : 'دستورکار'} شماره ${workspace.targetVariation?.number || '---'} · مبلغ اولیه: ${Math.round(
-          workspace.targetBreakdown?.totalOrigWithCoeff || 0,
-        ).toLocaleString('fa-IR')} · خالص تغییر: ${Math.round(
-          workspace.targetBreakdown?.netDiffWithCoeff || 0,
-        ).toLocaleString('fa-IR')} ${currency}`;
+      : activeKind === 'CLAUSE_C_NEW_PRICES'
+        ? `${project?.title || 'پروژه'} · ${workspace.clauseCRows.length.toLocaleString('fa-IR')} ردیف قیمت جدید (بند ج ماده ۲۹) · مجموع: ${Math.round(
+            workspace.clauseCRows.reduce((s, r) => s + (r.diffWithCoeff > 0 ? r.diffWithCoeff : r.effWithCoeff), 0),
+          ).toLocaleString('fa-IR')} ${currency}`
+        : `${isBreakdownContract ? 'تغییر مقادیر' : 'دستورکار'} شماره ${workspace.targetVariation?.number || '---'} · مبلغ اولیه: ${Math.round(
+            workspace.targetBreakdown?.totalOrigWithCoeff || 0,
+          ).toLocaleString('fa-IR')} · خالص تغییر: ${Math.round(
+            workspace.targetBreakdown?.netDiffWithCoeff || 0,
+          ).toLocaleString('fa-IR')} ${currency}`;
 
   const handlePrint = () => {
     triggerOfficialReportPrint(reportParts);
@@ -463,7 +482,9 @@ const VariationsOfficialPrintModal: React.FC<VariationsOfficialPrintModalProps> 
             </div>
 
             {/* Target Variation Order selector for single-document modes */}
-            {activeKind !== 'SUMMARY_ALL' && projectVariations.length > 0 && (
+            {((activeKind !== 'SUMMARY_ALL' && activeKind !== 'CLAUSE_C_NEW_PRICES') ||
+              (activeKind === 'CLAUSE_C_NEW_PRICES' && clauseCScope === 'SINGLE_VO')) &&
+              projectVariations.length > 0 && (
               <div className="space-y-1.5">
                 <label className="text-[11px] font-bold text-stone-600 dark:text-slate-300 block">
                   دستورکار / ابلاغیه انتخاب‌شده
@@ -480,6 +501,62 @@ const VariationsOfficialPrintModal: React.FC<VariationsOfficialPrintModalProps> 
                     </option>
                   ))}
                 </select>
+              </div>
+            )}
+
+            {/* CLAUSE_C_NEW_PRICES Controls */}
+            {activeKind === 'CLAUSE_C_NEW_PRICES' && (
+              <div className="space-y-3">
+                <div className="space-y-1.5">
+                  <label className="text-[11px] font-bold text-stone-600 dark:text-slate-300 block">
+                    دامنه جدول اقلام جدید (بند ج ماده ۲۹)
+                  </label>
+                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-stone-200/70 dark:bg-slate-800 rounded-xl">
+                    <button
+                      type="button"
+                      onClick={() => setClauseCScope('ALL_PROJECT')}
+                      className={`py-1.5 px-2 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                        clauseCScope === 'ALL_PROJECT'
+                          ? 'bg-white dark:bg-slate-900 text-stone-900 dark:text-white shadow-xs'
+                          : 'text-stone-600 dark:text-slate-400 hover:text-stone-900'
+                      }`}
+                    >
+                      تجمعی کل پروژه
+                    </button>
+                    <button
+                      type="button"
+                      disabled={projectVariations.length === 0}
+                      onClick={() => setClauseCScope('SINGLE_VO')}
+                      className={`py-1.5 px-2 rounded-lg text-[11px] font-bold transition-all disabled:opacity-40 cursor-pointer ${
+                        clauseCScope === 'SINGLE_VO'
+                          ? 'bg-white dark:bg-slate-900 text-stone-900 dark:text-white shadow-xs'
+                          : 'text-stone-600 dark:text-slate-400 hover:text-stone-900'
+                      }`}
+                    >
+                      فقط دستورکار انتخابی
+                    </button>
+                  </div>
+                </div>
+                {clauseCScope === 'ALL_PROJECT' && (
+                  <div className="space-y-1.5">
+                    <label className="text-[11px] font-bold text-stone-600 dark:text-slate-300 block">
+                      فیلتر وضعیت گردش کار
+                    </label>
+                    <select
+                      value={allWorkflowFilter}
+                      onChange={(e) =>
+                        setAllWorkflowFilter(e.target.value as VariationWorkflowFilter)
+                      }
+                      className="w-full px-3 py-2 rounded-xl border border-stone-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold text-stone-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-amber-400"
+                    >
+                      <option value="ALL">تمامی دستورکارها (شامل پیش‌نویس)</option>
+                      <option value="IN_REVIEW_AND_APPROVED">
+                        تایید نهایی + در جریان بررسی
+                      </option>
+                      <option value="APPROVED_ONLY">فقط دستورکارهای مصوب / قطعی</option>
+                    </select>
+                  </div>
+                )}
               </div>
             )}
 
@@ -718,7 +795,8 @@ const VariationsOfficialPrintModal: React.FC<VariationsOfficialPrintModalProps> 
             {/* Digital Signatures */}
             {(() => {
               const isSenderSigLocked = areDocsLockedForSender(
-                activeKind === 'SUMMARY_ALL'
+                activeKind === 'SUMMARY_ALL' ||
+                (activeKind === 'CLAUSE_C_NEW_PRICES' && clauseCScope === 'ALL_PROJECT')
                   ? workspace.allBreakdowns.map((b) => b.variation)
                   : workspace.targetVariation
                     ? [workspace.targetVariation]
@@ -761,19 +839,26 @@ const VariationsOfficialPrintModal: React.FC<VariationsOfficialPrintModalProps> 
                 <h3 className="text-sm font-extrabold text-stone-900 dark:text-white">
                   {isNoProjectVars
                     ? 'هیچ دستورکار تغییر مقادیری در این پروژه ثبت نشده است'
-                    : 'داده‌ای مطابق فیلترهای انتخاب‌شده یافت نشد'}
+                    : isClauseCEmpty
+                      ? 'هیچ ردیف ستاره‌دار یا قیمت جدید مشمول بند ج ماده ۲۹ یافت نشد'
+                      : 'داده‌ای مطابق فیلترهای انتخاب‌شده یافت نشد'}
                 </h3>
                 <p className="text-xs text-stone-500 dark:text-slate-400 leading-relaxed">
                   {isNoProjectVars
                     ? 'ابتدا حداقل یک دستورکار تغییر مقادیر در پروژه ثبت نمایید تا گزارش‌های رسمی تولید شوند.'
-                    : 'برای نمایش و چاپ گزارش، فیلتر وضعیت یا ردیف‌های انتخاب‌شده را بازنشانی کنید.'}
+                    : isClauseCEmpty
+                      ? 'در محدوده انتخاب‌شده ردیف ستاره‌دار، فاکتوری یا قیمت جدید ثبت نشده است. می‌توانید دامنه را به «تجمعی کل پروژه» تغییر دهید.'
+                      : 'برای نمایش و چاپ گزارش، فیلتر وضعیت یا ردیف‌های انتخاب‌شده را بازنشانی کنید.'}
                 </p>
-                {(isSummaryEmpty || isSingleRowsEmpty) && (
+                {(isSummaryEmpty || isSingleRowsEmpty || isClauseCEmpty) && (
                   <button
                     type="button"
                     onClick={() => {
                       if (activeKind === 'SUMMARY_ALL') {
                         setAllScopeMode('ALL_PROJECT');
+                        setAllWorkflowFilter('ALL');
+                      } else if (activeKind === 'CLAUSE_C_NEW_PRICES') {
+                        setClauseCScope('ALL_PROJECT');
                         setAllWorkflowFilter('ALL');
                       } else {
                         setItemsEffectFilter('ALL');

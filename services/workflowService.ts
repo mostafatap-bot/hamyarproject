@@ -255,6 +255,7 @@ export const WorkflowService = {
     if (!item) return false;
     if (Boolean(item.isFinalFrozen)) return true;
 
+    const profile = WorkflowService.resolveDocumentProfile(item);
     const rawCandidates = [
       item.workflowStatus,
       item.status,
@@ -262,6 +263,10 @@ export const WorkflowService = {
     ]
       .filter(Boolean)
       .map((s) => String(s).trim().toUpperCase());
+
+    if (profile.isTechWorkPermit && rawCandidates.includes('APPROVED_BY_CONSULTANT')) {
+      return true;
+    }
 
     const FINAL_STATUSES = new Set([
       'APPROVED_BY_EMPLOYER',
@@ -631,6 +636,7 @@ export const WorkflowService = {
 
     const isEstimate = !!(item && 'unitPrice' in item && 'quantity' in item);
     const isLetter = !!(item && ('letterNumber' in item || 'scope' in item));
+    const isAdjustmentItem = !!(item && 'periods' in item);
     const isWorkPermitItem = !!(
       item &&
       ('contractorDcc' in item || (item as any).module === 'PERMITS' || (item as any).module === 'permits')
@@ -638,6 +644,7 @@ export const WorkflowService = {
     const requiresAssignee =
       (action === 'SUBMIT' && !isEstimate) ||
       action === 'REASSIGN' ||
+      (action === 'APPROVE' && isAdjustmentItem && !allowTwoModeApprove) ||
       (action === 'RETURN_TO_CONTRACTOR' && isWorkPermitItem) ||
       ((action === 'SEND_TO_CONSULTANT' ||
         action === 'SEND_TO_EMPLOYER' ||
@@ -649,6 +656,10 @@ export const WorkflowService = {
     if (action === 'APPROVE' && allowTwoModeApprove) {
       // For PM / Workshop Manager, default is Mode A (Final Internal Approval without assignee)
       defaultAssigneeId = '';
+    } else if (action === 'APPROVE' && isAdjustmentItem && roleFlags.isExpert && eligibleUsers.length > 0) {
+      // For Consultant / Employer Experts approving an Adjustment upward, default to their Unit Supervisor (or top manager)
+      const unitSupervisor = eligibleUsers.find((u) => WorkflowService.getUserRoleFlags(u).isUnitSupervisor);
+      defaultAssigneeId = unitSupervisor ? unitSupervisor.id : eligibleUsers[0].id;
     } else if (action === 'REJECT') {
       // Default to the previous sender in the same organization or the document creator
       const history: any[] = Array.isArray((item as any)?.workflowHistory)
@@ -744,11 +755,21 @@ export const WorkflowService = {
       WorkflowService.isWorkPermitLockedForSender(item, user)
     );
 
+    const isTechWorkPermitDoc = WorkflowService.resolveDocumentProfile(item).isTechWorkPermit;
+    const isPermitConsultantFinal =
+      isTechWorkPermitDoc &&
+      (isFinalFrozen ||
+        status === WorkflowStatus.APPROVED_BY_CONSULTANT ||
+        status === WorkflowStatus.APPROVED_BY_EMPLOYER);
+
     let custodyBadgeText = '';
     let lockReasonText: string | undefined = undefined;
     let badgeTone: WorkflowCustodyInfo['badgeTone'] = 'slate';
 
-    if (isFinalFrozen) {
+    if (isPermitConsultantFinal) {
+      custodyBadgeText = 'تایید نهایی مشاور (پایان گردش سند)';
+      badgeTone = 'emerald';
+    } else if (isFinalFrozen) {
       custodyBadgeText = 'تایید نهایی کارفرما (مختومه / قطعی)';
       badgeTone = 'emerald';
     } else if (isAssignedToMe && isInUserOrg) {
@@ -804,8 +825,8 @@ export const WorkflowService = {
       isInUserOrg,
       isAssignedToMe,
       isLockedForSender,
-      isFinalFrozen,
-      canAct,
+      isFinalFrozen: isFinalFrozen || isPermitConsultantFinal,
+      canAct: isPermitConsultantFinal ? false : canAct,
       custodyBadgeText,
       lockReasonText,
       badgeTone,
@@ -1152,15 +1173,52 @@ export const WorkflowService = {
     if (!statusOrItem) return 'پیش‌نویس';
     let status: WorkflowStatus;
     let isFinalFrozen = false;
+    let isTechWorkPermit = false;
+    let isAdjustmentDoc = false;
+    let hasHistory = false;
     
     if (typeof statusOrItem === 'string') {
       status = statusOrItem as WorkflowStatus;
     } else {
       status = WorkflowService.getStatus(statusOrItem);
       isFinalFrozen = !!(statusOrItem as any)?.isFinalFrozen;
+      const docProf = WorkflowService.resolveDocumentProfile(statusOrItem);
+      isTechWorkPermit = docProf.isTechWorkPermit;
+      isAdjustmentDoc = docProf.isAdjustment;
+      hasHistory = Array.isArray((statusOrItem as any)?.workflowHistory) && (statusOrItem as any).workflowHistory.length > 0;
     }
 
-    if (isFinalFrozen || status === ('APPROVED_BY_EMPLOYER' as any) || status === ('APPROVED' as any)) return 'تایید نهایی / قطعی (Frozen)';
+    if (
+      isTechWorkPermit &&
+      (isFinalFrozen ||
+        status === WorkflowStatus.APPROVED_BY_CONSULTANT ||
+        status === ('APPROVED_BY_EMPLOYER' as any))
+    ) {
+      return 'تایید نهایی مشاور (صادر شده)';
+    }
+
+    const isVariationDoc =
+      typeof statusOrItem !== 'string' &&
+      Boolean(WorkflowService.resolveDocumentProfile(statusOrItem).isVariation);
+    const isMinuteOrStmtOrVoDoc =
+      typeof statusOrItem !== 'string' &&
+      Boolean(
+        WorkflowService.resolveDocumentProfile(statusOrItem).isTechMinute ||
+          WorkflowService.resolveDocumentProfile(statusOrItem).isStatement ||
+          isVariationDoc,
+      );
+
+    if (
+      (isAdjustmentDoc || isMinuteOrStmtOrVoDoc) &&
+      !isFinalFrozen &&
+      (hasHistory || isVariationDoc) &&
+      status === WorkflowStatus.APPROVED_BY_EMPLOYER
+    ) {
+      return 'تایید اولیه کارفرما (در انتظار تصویب نهایی)';
+    }
+
+    if (String(status).toUpperCase() === 'FROZEN') return 'تایید نهایی / منجمد (Frozen)';
+    if (isFinalFrozen || status === ('APPROVED_BY_EMPLOYER' as any) || status === ('APPROVED_FINAL' as any) || status === ('APPROVED' as any)) return 'تایید نهایی / قطعی (Frozen)';
     if (status === WorkflowStatus.REJECTED) return 'عودت داده شده (نیاز به بازنگری)';
 
     switch (status) {
@@ -1190,14 +1248,23 @@ export const WorkflowService = {
     if (!statusOrItem) return 'slate';
     let status: WorkflowStatus;
     let isFinalFrozen = false;
+    let isPendingFinalAdj = false;
 
     if (typeof statusOrItem === 'string') {
       status = statusOrItem as WorkflowStatus;
     } else {
       status = WorkflowService.getStatus(statusOrItem);
       isFinalFrozen = !!(statusOrItem as any)?.isFinalFrozen;
+      const docProf = WorkflowService.resolveDocumentProfile(statusOrItem);
+      const hasHistory = Array.isArray((statusOrItem as any)?.workflowHistory) && (statusOrItem as any).workflowHistory.length > 0;
+      isPendingFinalAdj =
+        (docProf.isAdjustment || docProf.isVariation) &&
+        !isFinalFrozen &&
+        hasHistory &&
+        status === WorkflowStatus.APPROVED_BY_EMPLOYER;
     }
 
+    if (isPendingFinalAdj) return 'purple';
     if (isFinalFrozen || status === ('APPROVED_BY_EMPLOYER' as any) || status === ('APPROVED' as any)) return 'emerald';
     if (status === WorkflowStatus.REJECTED) return 'red';
 
@@ -1335,7 +1402,14 @@ export const WorkflowService = {
     if (user.isActive === false) return [];
 
     // Phase 4D: Final Freeze Check
+    // Note: Final-approved Technical Minutes, Statements & Adjustments must NEVER be raw-unfrozen
+    // (to protect cumulative chain integrity, immutable financialSnapshot, payment records, and provisional deductions).
+    // Corrections must go through the Legal Rectification / Official Revision (Rev.N) or Differential Adjustment workflow.
     if (item?.isFinalFrozen) {
+      const frozenProfile = WorkflowService.resolveDocumentProfile(item);
+      if (frozenProfile.isTechMinute || frozenProfile.isStatement || frozenProfile.isAdjustment) {
+        return [];
+      }
       const isEmployerPMOrWM = (userOrgType === OrganizationType.EMPLOYER || isSystemAdmin) && 
                                 (isSystemAdmin || isOrgManager || isPM || 
                                  t.includes("سرپرست کارگاه") || l.includes("سرپرست کارگاه"));
@@ -1397,6 +1471,8 @@ export const WorkflowService = {
       isMeetingMinute: isMinute,
       isTechMinute,
       isStatement,
+      isVariation,
+      isAdjustment,
       isQC,
       isLetter,
       isDrawing,
@@ -1420,19 +1496,42 @@ export const WorkflowService = {
       }
     }
 
-    const canView = SystemAdminService.checkPermission(user.id, moduleId, 'view');
+    const isMrsQcSpecialist =
+      'entryDate' in item &&
+      !('periods' in item) &&
+      !('permitNumber' in item) &&
+      (userOrgType === OrganizationType.CONSULTANT ||
+        userOrgType === OrganizationType.EMPLOYER ||
+        SystemAdminService.getOrganization(user.orgId)?.type === OrganizationType.CONSULTANT ||
+        SystemAdminService.getOrganization(user.orgId)?.type === OrganizationType.EMPLOYER) &&
+      (SystemAdminService.checkPermission(user.id, ModuleId.QUALITY_CONTROL, 'edit') ||
+        SystemAdminService.checkPermission(user.id, ModuleId.QUALITY_CONTROL, 'approve'));
+
+    const canView =
+      SystemAdminService.checkPermission(user.id, moduleId, 'view') || isMrsQcSpecialist;
     if (!canView) return [];
 
     const canCreate = SystemAdminService.checkPermission(user.id, moduleId, 'create');
-    const canEdit = SystemAdminService.checkPermission(user.id, moduleId, 'edit');
-    const canSend = SystemAdminService.checkPermission(user.id, moduleId, 'send');
-    let canApprove = SystemAdminService.checkPermission(user.id, moduleId, 'approve');
-    let canReject = SystemAdminService.checkPermission(user.id, moduleId, 'reject');
+    const canEdit =
+      SystemAdminService.checkPermission(user.id, moduleId, 'edit') ||
+      (isMrsQcSpecialist &&
+        SystemAdminService.checkPermission(user.id, ModuleId.QUALITY_CONTROL, 'edit'));
+    const canSend =
+      SystemAdminService.checkPermission(user.id, moduleId, 'send') || isMrsQcSpecialist;
+    let canApprove =
+      SystemAdminService.checkPermission(user.id, moduleId, 'approve') ||
+      (isMrsQcSpecialist &&
+        SystemAdminService.checkPermission(user.id, ModuleId.QUALITY_CONTROL, 'approve'));
+    let canReject =
+      SystemAdminService.checkPermission(user.id, moduleId, 'reject') ||
+      (isMrsQcSpecialist &&
+        SystemAdminService.checkPermission(user.id, ModuleId.QUALITY_CONTROL, 'reject'));
     let canFinalApprove = SystemAdminService.checkPermission(user.id, moduleId, 'finalApprove');
 
     const explicitPerm = (user.permissions || []).find((p: any) => p.moduleId === moduleId);
     const isReadOnlyInModule =
       !isSystemAdmin &&
+      !isMrsQcSpecialist &&
       canView &&
       !canCreate &&
       !canEdit &&
@@ -1505,6 +1604,12 @@ export const WorkflowService = {
 
     switch (status) {
       case WorkflowStatus.DRAFT:
+        // For Adjustments, an unassigned DRAFT owned by a creator belongs exclusively to that creator (or System Admin)
+        // until submitted or explicitly reassigned — preventing non-creator supervisors/managers from prematurely approving or hijacking it.
+        if (isAdjustment && !cleanAssigneeId && item.createdById && !isCreator && !isSystemAdmin) {
+          break;
+        }
+
         // In DRAFT, if unassigned: Creator, org authority, or user with create/send/edit in current org can submit/reassign
         if (
           isCreator ||
@@ -1593,7 +1698,7 @@ export const WorkflowService = {
             }
           } else {
             // Standard logic for non-letter items (e.g., minutes/decisions/HSE/Execution/Planning/Drawings etc.)
-            if (isSystemAdmin || ((isOrgManager || isProjectManager || isAuthority || isWorkshopManager) && (resolvedOrgType === OrganizationType.CONTRACTOR || userOrgType === OrganizationType.CONTRACTOR || (item as any).scope === 'EXTERNAL' || isExecution || isPlanning || isHse || isDrawing))) {
+            if (isSystemAdmin || (isPMOrWorkshopManager && (resolvedOrgType === OrganizationType.CONTRACTOR || userOrgType === OrganizationType.CONTRACTOR || (item as any).scope === 'EXTERNAL' || isExecution || isPlanning || isHse || isDrawing))) {
               actions.push('SEND_TO_CONSULTANT');
               if (resolvedOrgType !== OrganizationType.CONTRACTOR && userOrgType !== OrganizationType.CONTRACTOR) {
                 actions.push('SEND_TO_EMPLOYER');
@@ -1617,9 +1722,11 @@ export const WorkflowService = {
                actions.push('REJECT');
              }
 
-             // 3. Approve (PM / Workshop Manager approval unlocks SEND_TO_EMPLOYER & RETURN_TO_CONTRACTOR)
+             // 3. Approve (PM / Workshop Manager approval unlocks SEND_TO_EMPLOYER & RETURN_TO_CONTRACTOR;
+             //    Assigned Consultant Experts on Adjustments may also perform internal upward APPROVE to their supervisor/manager)
              const isConsultantAuthority = isSystemAdmin || isProjectManager || isWorkshopManager || isOrgManager || isAuthority;
-             if (canApprove || isConsultantAuthority) {
+             const isAssignedAdjConsultantExpert = isAdjustment && isAssignee && (canEdit || canSend);
+             if (canApprove || isConsultantAuthority || isAssignedAdjConsultantExpert) {
                actions.push('APPROVE');
              }
            }
@@ -1627,13 +1734,13 @@ export const WorkflowService = {
         break;
         
       case WorkflowStatus.APPROVED_BY_CONSULTANT:
-        // Consultant Manager / Project Manager / Supervisor can Send to Employer, Return to Contractor or Reject internally AFTER Consultant approval
-        if (isSystemAdmin || ((isOrgManager || isProjectManager || isAuthority || isWorkshopManager) && (resolvedOrgType === OrganizationType.CONSULTANT || userOrgType === OrganizationType.CONSULTANT))) {
+        // Only Consultant Manager / Project Manager / Site Manager can Send to Employer, Return to Contractor or Reject after Consultant approval
+        if (isSystemAdmin || (isPMOrWorkshopManager && (resolvedOrgType === OrganizationType.CONSULTANT || userOrgType === OrganizationType.CONSULTANT))) {
           if (isLetter) {
             actions.push('SEND_TO_CONTRACTOR');
           }
           actions.push('SEND_TO_EMPLOYER');
-          const isConsultantPMOrWorkshopManager = isProjectManager || isWorkshopManager || isOrgManager || isAuthority;
+          const isConsultantPMOrWorkshopManager = isSystemAdmin || isProjectManager || isWorkshopManager || isOrgManager;
           if (isConsultantPMOrWorkshopManager && !isLetter) {
             actions.push('RETURN_TO_CONTRACTOR');
           }
@@ -1654,9 +1761,11 @@ export const WorkflowService = {
                     actions.push('REJECT');
                   }
 
-                  // 3. Approve (Internal/Employer PM or WM review approval -> unlocks RETURN_TO_CONSULTANT & FINAL_APPROVE)
+                  // 3. Approve (Internal/Employer PM or WM review approval -> unlocks RETURN_TO_CONSULTANT & FINAL_APPROVE;
+                  //    Assigned Employer Experts on Adjustments may also perform internal upward APPROVE to their supervisor/manager)
                   const isEmployerAuthority = isSystemAdmin || isProjectManager || isWorkshopManager || isOrgManager || isAuthority;
-                  if (canApprove || isEmployerAuthority) {
+                  const isAssignedAdjEmployerExpert = isAdjustment && isAssignee && (canEdit || canSend);
+                  if (canApprove || isEmployerAuthority || isAssignedAdjEmployerExpert) {
                        actions.push('APPROVE');
                   }
              }
@@ -1664,11 +1773,24 @@ export const WorkflowService = {
         break;
 
       case WorkflowStatus.APPROVED_BY_EMPLOYER:
-        if (isAssignee || isSystemAdmin || isOrgManager || isAuthority || (isEstimate && !item.assigneeId) || isMinute || isStatement || isQC || isHse || isExecution || isPlanning || isDrawing) {
+        if (isAdjustment) {
+          // Once Employer Site Manager / PM approves an Adjustment (Stage 15 -> APPROVED_BY_EMPLOYER),
+          // ONLY Employer PM / Workshop Manager / Org Manager (or System Admin) may finalize (FINAL_APPROVE),
+          // return to consultant, reassign, or reject — blocking Unit Supervisors (eHead) from interfering.
+          const isEmployerPMOrWMForAdj = isSystemAdmin || isProjectManager || isWorkshopManager || isOrgManager;
+          if (isEmployerPMOrWMForAdj && (isSystemAdmin || resolvedOrgType === OrganizationType.EMPLOYER || userOrgType === OrganizationType.EMPLOYER)) {
+            if (canEdit || canSend) actions.push('REASSIGN');
+            actions.push('RETURN_TO_CONSULTANT');
+            if (canReject) actions.push('REJECT');
+            if (canFinalApprove || isPMOrWorkshopManager) actions.push('FINAL_APPROVE');
+          }
+          break;
+        }
+        if (isAssignee || isSystemAdmin || isOrgManager || isAuthority || (isEstimate && !item.assigneeId) || isMinute || isStatement || isVariation || isQC || isHse || isExecution || isPlanning || isDrawing) {
              if (isSystemAdmin || resolvedOrgType === OrganizationType.EMPLOYER || userOrgType === OrganizationType.EMPLOYER) {
                   if (canEdit || canSend) actions.push('REASSIGN');
 
-                  const isEmployerPMOrWorkshopManager = isSystemAdmin || isProjectManager || isWorkshopManager || isOrgManager || isAuthority;
+                  const isEmployerPMOrWorkshopManager = isSystemAdmin || isProjectManager || isWorkshopManager || isOrgManager;
                   if (isEmployerPMOrWorkshopManager) {
                     actions.push('RETURN_TO_CONSULTANT');
                   }
@@ -1676,7 +1798,7 @@ export const WorkflowService = {
                     actions.push('REJECT');
                   }
 
-                  if (canFinalApprove || isEmployerPMOrWorkshopManager) {
+                  if (isEmployerPMOrWorkshopManager && (canFinalApprove || isPMOrWorkshopManager)) {
                        actions.push('FINAL_APPROVE');
                   }
              }
@@ -1781,16 +1903,22 @@ export const WorkflowService = {
           isSystemAdmin ||
           resolvedOrgType === OrganizationType.CONSULTANT ||
           userOrgType === OrganizationType.CONSULTANT;
-        // Remove generic REASSIGN / SUBMIT / internal REJECT from table since Consultant discipline engineers are assigned inside Section 3 of the form
-        // and returning a Work Permit from Consultant must use RETURN_TO_CONTRACTOR so it leaves the Consultant's cartable.
-        finalActions = finalActions.filter((a) => a !== 'REASSIGN' && a !== 'SUBMIT' && a !== 'REJECT');
+        // Remove generic REASSIGN / SUBMIT / internal REJECT / APPROVE / FINAL_APPROVE from WorkflowActionToolbar
+        // because Consultant discipline engineers are assigned inside Section 3 of the form,
+        // the dedicated "تایید نهایی مشاور و صدور مجوز" button is rendered directly when 6/6 disciplines are approved,
+        // and returning a Work Permit from Consultant uses RETURN_TO_CONTRACTOR.
+        finalActions = finalActions.filter(
+          (a) =>
+            a !== 'REASSIGN' &&
+            a !== 'SUBMIT' &&
+            a !== 'REJECT' &&
+            a !== 'APPROVE' &&
+            a !== 'FINAL_APPROVE',
+        );
         if (isConsultantSideActor && (isPMOrWorkshopManager || isOrgManager || isSystemAdmin)) {
           if (!finalActions.includes('RETURN_TO_CONTRACTOR')) {
             finalActions.push('RETURN_TO_CONTRACTOR');
           }
-        }
-        if (!allConsultantDiscApproved) {
-          finalActions = finalActions.filter((a) => a !== 'APPROVE' && a !== 'FINAL_APPROVE');
         }
       }
     }
@@ -1830,9 +1958,8 @@ export const WorkflowService = {
       finalActions = finalActions.filter(a => !externalActions.includes(a));
     }
 
-    // Role-based restrictions for other senior actions
-    // For letters, we DO NOT filter out APPROVE or REJECT for Experts/Supervisors.
-    if (!isPMOrWorkshopManager && !t.includes('سرپرست') && !l.includes('سرپرست')) {
+    // Role-based restrictions for FINAL_APPROVE & external actions: strictly PM / Workshop Manager / Org Manager / System Admin (not Unit Supervisors)
+    if (!isPMOrWorkshopManager) {
       const restrictedActions: WorkflowAction[] = [
         'FINAL_APPROVE',
         ...externalActions
@@ -1880,6 +2007,28 @@ export const WorkflowService = {
       (item as any).module === 'PERMITS' ||
       (item as any).module === 'permits';
     if (isWorkPermitItem) {
+      // Consultant is the final workflow station for Work Permits:
+      // 1. Once approved by Consultant (or frozen), workflow is complete and no further workflow actions exist.
+      // 2. Employer organization is strictly Read-Only on Work Permits.
+      // 3. Work Permits are never sent to Employer (SEND_TO_EMPLOYER is never allowed).
+      if (
+        Boolean((item as any).isFinalFrozen) ||
+        status === WorkflowStatus.APPROVED_BY_CONSULTANT ||
+        status === WorkflowStatus.APPROVED_BY_EMPLOYER ||
+        (item as any).disciplineRoutingStage === 'ISSUED'
+      ) {
+        return [];
+      }
+      if (
+        !isSystemAdmin &&
+        (resolvedOrgType === OrganizationType.EMPLOYER || userOrgType === OrganizationType.EMPLOYER)
+      ) {
+        return [];
+      }
+      finalActions = finalActions.filter(
+        (a) => a !== 'SEND_TO_EMPLOYER' && a !== 'RETURN_TO_CONSULTANT' && a !== 'UNFREEZE_BY_VARIATION',
+      );
+
       const allContractorDisciplinesApproved = Boolean(
         (item as any).contractorDcc?.isApproved &&
           (item as any).contractorSurveyor?.isApproved &&
@@ -2042,14 +2191,33 @@ export const WorkflowService = {
     switch (action) {
       case 'SUBMIT':
       case 'RESUBMIT':
-        nextStatus = WorkflowStatus.IN_REVIEW;
         if (!payload?.assigneeId && !isEstimate) throw new Error('Assignee is required for Submit/Resubmit');
+        if (userOrgType === OrganizationType.CONSULTANT && nextOrgId === actor.orgId) {
+          nextStatus = WorkflowStatus.IN_CONSULTANT_REVIEW;
+        } else if (userOrgType === OrganizationType.EMPLOYER && nextOrgId === actor.orgId) {
+          nextStatus = WorkflowStatus.IN_EMPLOYER_REVIEW;
+        } else {
+          nextStatus = WorkflowStatus.IN_REVIEW;
+        }
         break;
       case 'REASSIGN':
-        nextStatus = currentStatus === WorkflowStatus.DRAFT ? WorkflowStatus.IN_REVIEW : currentStatus; // Status doesn't change usually
         if (!payload?.assigneeId) throw new Error('Assignee is required for Reassign');
+        if (currentStatus === WorkflowStatus.DRAFT) {
+          nextStatus = WorkflowStatus.IN_REVIEW;
+        } else if (currentStatus === WorkflowStatus.SENT_TO_CONSULTANT) {
+          nextStatus = WorkflowStatus.IN_CONSULTANT_REVIEW;
+        } else if (currentStatus === WorkflowStatus.SENT_TO_EMPLOYER) {
+          nextStatus = WorkflowStatus.IN_EMPLOYER_REVIEW;
+        } else {
+          nextStatus = currentStatus;
+        }
         break;
       case 'APPROVE':
+        // For Adjustment records, non-manager roles (Experts & Unit Supervisors) MUST select an intra-org recipient
+        // so internal review approval routes upward cleanly and never unlocks external send or final approval.
+        if ('periods' in item && !isActorWithAuthority && !payload?.assigneeId) {
+          throw new Error('برای تایید کارشناسی یا سرپرست واحد، انتخاب گیرنده بعدی در سازمان (سرپرست واحد یا سرپرست کارگاه) الزامی است.');
+        }
         // For letters approved by an authority (PM / Workshop Manager / Org Manager):
         // It always achieves internal approval (APPROVED_INTERNAL / APPROVED_BY_CONSULTANT)
         // so that the Send to Consultant / Send to Employer buttons can be unlocked!
@@ -2068,8 +2236,12 @@ export const WorkflowService = {
             } else {
               nextStatus = WorkflowStatus.IN_REVIEW;
             }
+          } else if (currentStatus === WorkflowStatus.SENT_TO_CONSULTANT) {
+            nextStatus = WorkflowStatus.IN_CONSULTANT_REVIEW;
+          } else if (currentStatus === WorkflowStatus.SENT_TO_EMPLOYER) {
+            nextStatus = WorkflowStatus.IN_EMPLOYER_REVIEW;
           }
-            // Status remains the same (e.g. IN_REVIEW), just assignee changes
+            // Otherwise status remains the same (e.g. IN_REVIEW), just assignee changes
         } else {
              // No assignee provided.
              if (currentStatus === WorkflowStatus.DRAFT || currentStatus === WorkflowStatus.IN_REVIEW || currentStatus === WorkflowStatus.REJECTED) {
@@ -2125,11 +2297,31 @@ export const WorkflowService = {
         if ((item as any).isFinalFrozen) {
           throw new Error('سند قبلاً قطعی شده است.');
         }
-        nextStatus = WorkflowStatus.APPROVED_INTERNAL; // Or keep it as is, but it's finalized
+        // Keep the canonical employer-approved status (APPROVED_BY_EMPLOYER + isFinalFrozen: true)
+        // for Adjustments, Technical Minutes, Statements, Estimates, and Variations instead of reverting to APPROVED_INTERNAL.
+        const finalProfile = WorkflowService.resolveDocumentProfile(item);
+        nextStatus =
+          'periods' in item ||
+          finalProfile.isTechMinute ||
+          finalProfile.isStatement ||
+          finalProfile.isAdjustment ||
+          finalProfile.isEstimate ||
+          finalProfile.isVariation
+            ? WorkflowStatus.APPROVED_BY_EMPLOYER
+            : WorkflowStatus.APPROVED_INTERNAL;
         break;
-      case 'UNFREEZE_BY_VARIATION':
+      case 'UNFREEZE_BY_VARIATION': {
         // Phase 4D: Unfreeze
         if (!(item as any).isFinalFrozen) throw new Error('سند فریز نشده است.');
+
+        const unfreezeProfile = WorkflowService.resolveDocumentProfile(item);
+        if (unfreezeProfile.isTechMinute || unfreezeProfile.isStatement || unfreezeProfile.isAdjustment) {
+          throw new Error(
+            unfreezeProfile.isAdjustment
+              ? 'بازگشایی مستقیم صورت‌وضعیت تعدیل تایید نهایی‌شده مجاز نیست (جهت حفظ اسنپ‌شات مالی، سوابق پرداخت و زنجیره کسر علی‌الحساب). برای هرگونه اصلاح یا تسویه بعدی، صورت‌وضعیت تعدیل «مابه‌التفاوت» صادر نمایید.'
+              : 'بازگشایی مستقیم صورت‌جلسات و صورت‌وضعیت‌های تایید نهایی‌شده مجاز نیست. لطفاً از دکمه «اصلاح قانونی» (صورت‌جلسه اصلاحی +/-، نسخه تجدیدنظر Rev یا متمم قطعی ماده ۴۰) استفاده نمایید.',
+          );
+        }
         
         // Strict Permission Check: Only Employer Manager/Admin or System Admin or Employer Authority (e.g. Project Manager, Workshop Supervisor)
         if (userOrgType !== OrganizationType.EMPLOYER && !isSystemAdmin) throw new Error('بازگشایی فقط توسط کارفرما یا مدیر سیستم امکان‌پذیر است.');
@@ -2146,6 +2338,7 @@ export const WorkflowService = {
 
         nextStatus = WorkflowStatus.IN_EMPLOYER_REVIEW; // Send back to employer review to allow edits
         break;
+      }
       case 'REJECT':
         nextStatus = WorkflowStatus.REJECTED;
         if (!payload?.comment?.trim()) throw new Error('Comment is required for Reject');
@@ -3280,9 +3473,25 @@ export const WorkflowService = {
       }
     }
 
-    // RULE: If explicitly assigned to the user within their organization's court, allow editing (provided they haven't handed it over)
+    const docProfile = WorkflowService.resolveDocumentProfile(item);
+    const targetModule = docProfile.moduleId;
+    const canEditPerm = SystemAdminService.checkPermission(user.id, targetModule, 'edit');
+
+    // RULE: If explicitly assigned to the user within their organization's court, allow editing ONLY if their module permission grants edit (prevents VIEW_ONLY bypass)
     if (isAssignee && isInUserOrg && !item?.isFinalFrozen) {
-      return true;
+      if (canEditPerm) return true;
+      const isMrsDoc = 'entryDate' in item && !('periods' in item) && !('permitNumber' in item);
+      if (
+        isMrsDoc &&
+        (userOrgTypeForEdit === OrganizationType.CONSULTANT ||
+          userOrgTypeForEdit === OrganizationType.EMPLOYER) &&
+        (SystemAdminService.checkPermission(user.id, ModuleId.QUALITY_CONTROL, 'edit') ||
+          SystemAdminService.checkPermission(user.id, ModuleId.QUALITY_CONTROL, 'approve') ||
+          SystemAdminService.checkPermission(user.id, ModuleId.TECHNICAL_OFFICE, 'approve'))
+      ) {
+        return true;
+      }
+      return false;
     }
 
     const isEstimate = 'unitPrice' in item && 'quantity' in item;
@@ -3321,15 +3530,12 @@ export const WorkflowService = {
       (isPM && itemCurrentOrgId === user.orgId && (isAssignedToWorkshopManager || !item.assigneeId)) ||
       (roleFlags.isWorkshopManager && !item.assigneeId);
 
-    const docProfile = WorkflowService.resolveDocumentProfile(item);
     const isExecution = docProfile.isExecution;
 
     if (item?.isFinalFrozen) return false;
     if (itemCurrentOrgId && itemCurrentOrgId !== user.orgId) return false;
     if (!isInUserOrg) return false;
 
-    const targetModule = docProfile.moduleId;
-    const canEditPerm = SystemAdminService.checkPermission(user.id, targetModule, 'edit');
     if (!canEditPerm) return false;
 
     // Explicit assignee lockdown: when assigned to someone, nobody else can edit
@@ -3348,6 +3554,10 @@ export const WorkflowService = {
         return isOrgAuthority || isAssignee || isSystemAdmin;
       }
       if (status === WorkflowStatus.DRAFT) {
+        // For Adjustments, unassigned DRAFT with a creator is strictly editable by its creator (or System Admin above)
+        if (docProfile.isAdjustment && !item.assigneeId && item.createdById) {
+          return isCreator;
+        }
         return (
           (isCreator && !item.assigneeId) ||
           isAssignee ||
@@ -3471,8 +3681,22 @@ export const WorkflowService = {
       }
     }
 
-    if (isAdjustment && status !== WorkflowStatus.DRAFT && status !== WorkflowStatus.REJECTED) {
-      return false;
+    if (isAdjustment) {
+      if (status !== WorkflowStatus.DRAFT && status !== WorkflowStatus.REJECTED) {
+        return false;
+      }
+      // An unassigned DRAFT adjustment owned by a creator can only be deleted by its creator (or System Admin above)
+      if (status === WorkflowStatus.DRAFT && !item.assigneeId && item.createdById && item.createdById !== user.id) {
+        return false;
+      }
+    }
+
+    if (docProfile.isMaterials) {
+      const matRoleFlags = WorkflowService.getUserRoleFlags(user);
+      const isMatOrgAuthority = matRoleFlags.isPMOrWorkshopManager || matRoleFlags.isOrgManager;
+      if (status === WorkflowStatus.DRAFT && !item.assigneeId && item.createdById && item.createdById !== user.id && !isMatOrgAuthority) {
+        return false;
+      }
     }
 
     // Internally approved documents (APPROVED_INTERNAL / APPROVED_BY_CONSULTANT / APPROVED_BY_EMPLOYER)

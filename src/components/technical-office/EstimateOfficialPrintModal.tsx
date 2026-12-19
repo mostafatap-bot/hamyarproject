@@ -47,6 +47,7 @@ interface EstimateOfficialPrintModalProps {
     discipline: string;
     chapter: string;
     itemType: string;
+    workflowStatus?: string;
     searchTerm: string;
   };
 }
@@ -82,6 +83,7 @@ const EstimateOfficialPrintModal: React.FC<EstimateOfficialPrintModalProps> = ({
     activeFilters.discipline !== 'ALL' ||
       activeFilters.chapter !== 'ALL' ||
       activeFilters.itemType !== 'ALL' ||
+      (activeFilters.workflowStatus && activeFilters.workflowStatus !== 'ALL') ||
       activeFilters.searchTerm.trim() !== '',
   );
 
@@ -95,6 +97,14 @@ const EstimateOfficialPrintModal: React.FC<EstimateOfficialPrintModalProps> = ({
     }
     if (activeFilters.itemType !== 'ALL') {
       parts.push(`نوع: ${TYPE_LABELS[activeFilters.itemType] || activeFilters.itemType}`);
+    }
+    if (activeFilters.workflowStatus && activeFilters.workflowStatus !== 'ALL') {
+      const wfLabels: Record<string, string> = {
+        APPROVED: 'تایید نهایی کارفرما',
+        IN_REVIEW: 'در جریان بررسی',
+        DRAFT: 'پیش‌نویس / عودت‌شده',
+      };
+      parts.push(`وضعیت: ${wfLabels[activeFilters.workflowStatus] || activeFilters.workflowStatus}`);
     }
     if (activeFilters.searchTerm.trim() !== '') {
       parts.push(`جستجو: «${activeFilters.searchTerm.trim()}»`);

@@ -8,6 +8,7 @@ export default defineConfig(({ mode }) => {
       server: {
         port: 3000,
         host: '0.0.0.0',
+        allowedHosts: true,
         hmr: false,
         ws: false,
         headers: {
@@ -23,8 +24,51 @@ export default defineConfig(({ mode }) => {
           'react-dom': path.resolve(__dirname, 'node_modules/react-dom'),
         }
       },
+      build: {
+        chunkSizeWarningLimit: 1200,
+        rollupOptions: {
+          output: {
+            manualChunks(id) {
+              if (!id.includes('node_modules')) return;
+              if (
+                id.includes('/react/') ||
+                id.includes('/react-dom/') ||
+                id.includes('/react-router-dom/') ||
+                id.includes('/scheduler/')
+              ) {
+                return 'vendor-react';
+              }
+              if (id.includes('/recharts/') || id.includes('/d3-')) {
+                return 'vendor-charts';
+              }
+              if (id.includes('/framer-motion/') || id.includes('/motion/')) {
+                return 'vendor-motion';
+              }
+              if (id.includes('/lucide-react/')) {
+                return 'vendor-icons';
+              }
+              if (
+                id.includes('/jspdf/') ||
+                id.includes('/html2canvas/') ||
+                id.includes('/canvg/') ||
+                id.includes('/fflate/') ||
+                id.includes('/dompurify/')
+              ) {
+                return 'vendor-pdf';
+              }
+              if (id.includes('/xlsx/')) {
+                return 'vendor-xlsx';
+              }
+              if (id.includes('/react-hook-form/') || id.includes('/sonner/')) {
+                return 'vendor-forms';
+              }
+            },
+          },
+        },
+      },
       optimizeDeps: {
         entries: ['index.html'],
+        holdUntilCrawlEnd: false,
         include: [
           'react',
           'react-dom',
@@ -33,7 +77,12 @@ export default defineConfig(({ mode }) => {
           'react/jsx-dev-runtime',
           'react-router-dom',
           'recharts',
+          'framer-motion',
           'lucide-react',
+          'react-hook-form',
+          'sonner',
+          'clsx',
+          'tailwind-merge',
           'jalaali-js',
           'xlsx',
           'html2canvas',

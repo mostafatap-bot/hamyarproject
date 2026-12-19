@@ -1,5 +1,10 @@
 import React from "react";
 import { Statement, ProjectMinute, MetreRow } from "../../../../types";
+import {
+  isBreakdownStyleContract,
+  isDocumentArchived,
+  isMinuteAllowedInStatementStatus,
+} from "../../../../services/financialCalculationEngine";
 
 interface Props {
   statement: Statement;
@@ -14,6 +19,7 @@ interface Props {
 export const StatementSummaryMetreReport: React.FC<Props> = ({
   statement,
   currentProject,
+  minutes,
   metres,
   selectedProjectId,
   getCumulativeMinuteIdsForStatement,
@@ -32,11 +38,17 @@ export const StatementSummaryMetreReport: React.FC<Props> = ({
   };
 
   const itemMap = new Map<string, any>();
+  const isCBS = isBreakdownStyleContract(currentProject);
   const minIds = getCumulativeMinuteIdsForStatement(statement);
 
   minIds.forEach((minId) => {
+    const min = minutes.find((m) => m.id === minId);
+    if (!min || !isMinuteAllowedInStatementStatus(min, isCBS)) return;
     const associatedMetres = metres.filter(
-      (m) => m.minuteId === minId && m.projectId === selectedProjectId,
+      (m) =>
+        m.minuteId === minId &&
+        m.projectId === selectedProjectId &&
+        !isDocumentArchived(m),
     );
     associatedMetres.forEach((m) => {
       const cQty = m.contractorTotal !== undefined ? m.contractorTotal : m.partialTotal;

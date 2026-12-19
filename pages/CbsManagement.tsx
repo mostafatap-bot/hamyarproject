@@ -8,6 +8,7 @@ import {
   syncCbsNodesToProjectAndPlanning as sharedSyncCbsNodesToProjectAndPlanning,
 } from "../utils/cbsSync";
 import CbsEstimateOfficialPrintModal from "../src/components/technical-office/CbsEstimateOfficialPrintModal";
+import { appToast } from "../components/ui";
 import {
   Layers,
   Calculator,
@@ -107,10 +108,13 @@ const repairCbsNodes = (allNodes: CbsNode[]): CbsNode[] => {
         unit: n.unit || "پروژه",
       };
 
-      repairedNode.unitPrice =
-        repairedNode.quantity > 0
-          ? repairedNode.budget / repairedNode.quantity
-          : repairedNode.budget;
+      const preservedUnitPrice =
+        Number(n.unitPrice || 0) > 0
+          ? Number(n.unitPrice)
+          : repairedNode.quantity > 0
+            ? Number((repairedNode.budget / repairedNode.quantity).toFixed(4))
+            : repairedNode.budget;
+      repairedNode.unitPrice = preservedUnitPrice;
 
       idToRepairedNode[n.id] = repairedNode;
       repaired.push(repairedNode);
@@ -147,11 +151,15 @@ const repairCbsNodes = (allNodes: CbsNode[]): CbsNode[] => {
     };
 
     projRepaired.forEach((node) => {
+      const hasChildren = projRepaired.some((x) => x.parentId === node.id);
       const effB = getRolledBudget(node.id);
       const effW = getRolledWeight(node.id);
       node.budget = effB;
       node.weightPercent = effW;
-      node.unitPrice = node.quantity > 0 ? Math.round(effB / node.quantity) : effB;
+      if (hasChildren || !(Number(node.unitPrice || 0) > 0)) {
+        node.unitPrice =
+          node.quantity > 0 ? Number((effB / node.quantity).toFixed(4)) : effB;
+      }
     });
   });
 
@@ -245,6 +253,26 @@ export default function CbsManagement({
   const projectTitle = activeProjectObj?.title || "ساختار شکست مبنا (CBS)";
   const activeCurrency = activeProjectObj?.currency || "ریال";
 
+  const isSystemAdminUser = currentUser?.role === "SYSTEM_ADMIN" || currentUser?.username === "admin";
+  const hasProjectAccess = useMemo(() => {
+    if (!activeProjectObj) return true;
+    return SystemAdminService.canUserAccessProject(activeProjectObj.id, currentUser);
+  }, [activeProjectObj, currentUser]);
+
+  const isProjectLocked = Boolean(
+    activeProjectObj &&
+      (activeProjectObj.status === "ARCHIVED" ||
+        activeProjectObj.approvalStatus === "PENDING_APPROVAL" ||
+        activeProjectObj.approvalStatus === "REJECTED"),
+  );
+
+  const canSyncOrModifyCbs = useMemo(() => {
+    if (!currentUser || !hasProjectAccess) return false;
+    if (isSystemAdminUser) return true;
+    if (isProjectLocked) return false;
+    return SystemAdminService.checkPermission(currentUser.id, "project-definition", "edit");
+  }, [currentUser, hasProjectAccess, isSystemAdminUser, isProjectLocked]);
+
   const formatAmount = (val: number) => Math.round(val || 0).toLocaleString("fa-IR");
 
   // Live external sync listeners
@@ -316,7 +344,13 @@ export default function CbsManagement({
 
   const syncFromContractManagement = useCallback(
     (forceReplace = false) => {
-      if (!activeProjectObj) return;
+      if (!activeProjectObj || !hasProjectAccess) return;
+      if (!canSyncOrModifyCbs) {
+        if (forceReplace) {
+          appToast.error("شما مجوز همگام‌سازی یا تغییر ساختار شکست هزینه (CBS) این قرارداد را ندارید.");
+        }
+        return;
+      }
       const projectNodes = nodes.filter(
         (n) => String(n.projectId).trim() === String(projId).trim(),
       );
@@ -344,12 +378,12 @@ export default function CbsManagement({
       const repaired = repairCbsNodes(merged);
       setNodes((prev) => (JSON.stringify(prev) === JSON.stringify(repaired) ? prev : repaired));
     },
-    [activeProjectObj, nodes, projId, actorDisplayName],
+    [activeProjectObj, hasProjectAccess, canSyncOrModifyCbs, nodes, projId, actorDisplayName],
   );
 
   useEffect(() => {
     syncFromContractManagement(false);
-  }, [projId, activeProjectObj?.id]);
+  }, [projId, activeProjectObj?.id, canSyncOrModifyCbs]);
 
   const syncCbsNodesToProjectAndPlanning = (
     targetProjId: string,
@@ -377,30 +411,46 @@ export default function CbsManagement({
         (n: any) => !projNodes.some((ch: any) => ch.parentId === n.id),
       );
       const storedEst = JSON.parse(localStorage.getItem("hamyar_estimates") || "[]");
+      const existingProjEstMap = new Map<string, any>();
+      if (Array.isArray(storedEst)) {
+        storedEst.forEach((e: any) => {
+          if (String(e.projectId || "").trim() === String(targetProjId).trim()) {
+            existingProjEstMap.set(String(e.code || e.itemCode || "").trim(), e);
+          }
+        });
+      }
       const otherEst = Array.isArray(storedEst)
         ? storedEst.filter(
             (e: any) => String(e.projectId || "").trim() !== String(targetProjId).trim(),
           )
         : [];
-      const syncedEst = leafNodes.map((n: any, i: number) => ({
-        id: `est_sync_${targetProjId}_${i}_${n.code}`,
-        projectId: targetProjId,
-        code: n.code,
-        itemCode: n.code,
-        description: n.title,
-        unit: n.unit || "پروژه",
-        quantity: Number(n.quantity || 1),
-        unitPrice: Number(n.unitPrice || n.budget || 0),
-        total: Number(n.budget || 0),
-        weightPercent: Number(n.weightPercent || 0),
-        status: "APPROVED_BY_EMPLOYER",
-        isFinalFrozen: true,
-      }));
+      const syncedEst = leafNodes.map((n: any, i: number) => {
+        const prev = existingProjEstMap.get(String(n.code || "").trim());
+        const qty = Number(n.quantity || 1);
+        return {
+          id: prev?.id || `est_sync_${targetProjId}_${i}_${n.code}`,
+          projectId: targetProjId,
+          code: n.code,
+          itemCode: n.code,
+          description: n.title,
+          unit: n.unit || "پروژه",
+          quantity: qty,
+          originalContractQty:
+            prev?.originalContractQty !== undefined ? prev.originalContractQty : qty,
+          isContractBaseline: prev?.isContractBaseline !== undefined ? prev.isContractBaseline : true,
+          unitPrice: Number(n.unitPrice || n.budget || 0),
+          total: Number(n.budget || 0),
+          weightPercent: Number(n.weightPercent || 0),
+          status: "APPROVED_BY_EMPLOYER",
+          isFinalFrozen: true,
+        };
+      });
       localStorage.setItem("hamyar_estimates", JSON.stringify([...syncedEst, ...otherEst]));
     } catch {}
   };
 
   useEffect(() => {
+    if (!canSyncOrModifyCbs) return;
     const serialized = JSON.stringify(nodes);
     if (localStorage.getItem("hamyar_cbs_nodes") !== serialized) {
       localStorage.setItem("hamyar_cbs_nodes", serialized);
@@ -408,7 +458,7 @@ export default function CbsManagement({
       window.dispatchEvent(new CustomEvent("cbs-nodes-updated", { detail: { projectId: projId } }));
       window.dispatchEvent(new CustomEvent("estimates-updated", { detail: { projectId: projId } }));
     }
-  }, [nodes, projId]);
+  }, [nodes, projId, canSyncOrModifyCbs]);
 
   // Filters & Table View States (matching Unit-Price Estimate)
   const [searchQuery, setSearchQuery] = useState("");
@@ -447,8 +497,10 @@ export default function CbsManagement({
     type: "success" | "error" | "info";
   } | null>(null);
   const showToast = (message: string, type: "success" | "error" | "info" = "info") => {
-    setToast({ message, type });
-    setTimeout(() => setToast(null), 4000);
+    if (type === "success") appToast.success(message);
+    else if (type === "error") appToast.error(message);
+    else appToast.info(message);
+    setToast(null);
   };
 
   // Recursive Helpers
@@ -488,7 +540,9 @@ export default function CbsManagement({
       if (children.length === 0) {
         let cumPct = 0;
         projStmts.forEach((s: any) => {
-          const v = (s.values || []).find((val: any) => val.cbsId === nodeId);
+          const v = (s.values || []).find(
+            (val: any) => val.cbsId === nodeId || val.cbsNodeId === nodeId,
+          );
           if (v) cumPct += Number(v.currentProgressPercent || 0);
         });
         return Math.min(100, Math.max(0, cumPct));
@@ -552,17 +606,19 @@ export default function CbsManagement({
     [currentProjectNodes],
   );
 
-  // Approved Variations Analytics for this CBS project
+  // Approved Variations Analytics for this CBS project (only final-frozen / fully approved VOs)
   const approvedVariationsStats = useMemo(() => {
     const approvedVos = variationsList.filter((v) => {
       if (String(v.projectId).trim() !== String(projId).trim()) return false;
       if ((v as any).isArchived) return false;
+      if (v.isFinalFrozen === true || (v as any).isFrozen === true) return true;
       const st = String(v.status || "").toUpperCase();
       return (
-        v.isFinalFrozen ||
-        st === WorkflowStatus.APPROVED_BY_EMPLOYER ||
-        st === "APPROVED_BY_EMPLOYER" ||
-        st === "APPROVED"
+        st === WorkflowStatus.APPROVED_FINAL ||
+        st === "FINAL_APPROVED" ||
+        st === "APPROVED_FINAL" ||
+        st === "APPROVED" ||
+        (st === WorkflowStatus.APPROVED_BY_EMPLOYER && v.isFinalFrozen !== false)
       );
     });
 
@@ -576,7 +632,8 @@ export default function CbsManagement({
           item.employerQty ?? item.consultantQty ?? item.contractorQty ?? origQty,
         );
         const unitPrice = Number(item.unitPrice || 0);
-        const delta = (effQty - origQty) * unitPrice;
+        const coeff = Number((item as any).independentCoefficient || 1);
+        const delta = Math.round((effQty - origQty) * unitPrice * coeff);
         netDelta += delta;
         const cleanC = String(item.code || "").trim();
         if (cleanC) {
@@ -624,13 +681,15 @@ export default function CbsManagement({
       totalBudgetCalculated > 0 ? (totalEarnedValue / totalBudgetCalculated) * 100 : 0;
 
     const initialContractBudget = Number(activeProjectObj?.initialBudget || 0);
-    const projectRevisionsDelta = Array.isArray(activeProjectObj?.revisions)
-      ? activeProjectObj!.revisions
-          .filter((r: any) => !r.status || r.status === "APPROVED")
-          .reduce((s: number, r: any) => s + Number(r.amountDifference || 0), 0)
-      : 0;
+    const approvedRevisions = Array.isArray(activeProjectObj?.revisions)
+      ? activeProjectObj!.revisions.filter((r: any) => !r.status || r.status === "APPROVED")
+      : [];
+    const projectRevisionsDelta = approvedRevisions.reduce(
+      (s: number, r: any) => s + Number(r.amountDifference || 0),
+      0,
+    );
     const effectiveApprovedDelta =
-      projectRevisionsDelta !== 0 ? projectRevisionsDelta : approvedVariationsStats.netDelta;
+      approvedRevisions.length > 0 ? projectRevisionsDelta : approvedVariationsStats.netDelta;
     const currentContractBudget =
       initialContractBudget > 0
         ? Math.max(0, initialContractBudget + effectiveApprovedDelta)
@@ -1503,7 +1562,7 @@ export default function CbsManagement({
                           ? "ساختار شکست هزینه در بخش «مدیریت قراردادها» تعریف و به صورت خودکار با دفتر فنی همگام‌سازی می‌شود."
                           : "عبارت جستجو یا فیلترهای سرفصل و وضعیت را تغییر دهید."}
                       </p>
-                      {currentProjectNodes.length === 0 && (
+                      {currentProjectNodes.length === 0 && canSyncOrModifyCbs && (
                         <button
                           type="button"
                           onClick={() => syncFromContractManagement(true)}

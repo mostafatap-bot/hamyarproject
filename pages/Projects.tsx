@@ -5,7 +5,8 @@ import {
   Loader2, Percent, Info, Users, Save, CheckCircle, Calendar, DollarSign, MapPin, 
   Layers, Globe, Clock, Sliders, FileText, Check, Activity, Paperclip, MessageSquare, 
   History, Settings, ShieldCheck, ChevronRight, Download, Network, Printer, Search, FolderKanban, Sparkles,
-  Scale, TrendingUp, Award, BookOpen, Eye, Filter, RefreshCw, Briefcase, CheckCircle2, Lock
+  Scale, TrendingUp, Award, BookOpen, Eye, Filter, RefreshCw, Briefcase, CheckCircle2, Lock,
+  ArrowLeft, ArrowRight, Link2, MoreHorizontal, Archive, RotateCcw, ArrowUpDown
 } from 'lucide-react';
 import { MOCK_PROJECTS } from '../constants';
 import { Project, PriceList, PriceListItem, GeneralCoefficient, ChapterCoefficient, ContractWarranty, ContractRevision, CbsMappingItem, EstimateItem, WorkflowStatus, PlanningActivity } from '../types';
@@ -17,12 +18,39 @@ import { ModuleId, OrganizationType } from '../systemAdminTypes';
 import { formatShamsiDate, calculateShamsiDayDiff, getTodayShamsi, calculateActivityPlannedProgress, addDaysToShamsiDate, parseShamsiDate, jalaliToDayNumber } from '../utils/dateUtils';
 import { ShamsiDatePicker } from '../components/ShamsiDatePicker';
 import { ContractWizardModal, WizardAdvancedExtras } from '../components/contracts/ContractWizardModal';
-import { CbsContract } from '../types';
+import {
+  ContractSafeDeleteModal,
+  normalizeContractVerificationToken,
+} from '../components/contracts/ContractSafeDeleteModal';
+import { ContractArchiveModal } from '../components/contracts/ContractArchiveModal';
+import { ContractBackupImportModal } from '../components/contracts/ContractBackupImportModal';
+import { AdminPasswordGateModal } from '../components/contracts/AdminPasswordGateModal';
+import { ContractDatasheetPrintModal } from '../components/contracts/ContractDatasheetPrintModal';
+import { ContractEditRequestModal } from '../components/contracts/ContractEditRequestModal';
+import { ContractGovernancePanel } from '../components/contracts/ContractGovernancePanel';
+import { Contract360Drawer } from '../components/contracts/Contract360Drawer';
+import { MyContractRequestsPanel } from '../components/contracts/MyContractRequestsPanel';
+import { ArchiveScopeType, ContractsPortfolioView } from '../components/contracts/ContractsPortfolioView';
+import { ContractBackupService } from '../services/contractBackupService';
+import { ContractGovernanceService } from '../services/contractGovernanceService';
+import {
+  checkAndNotifyExpiringWarranties,
+  computeContractEvmSnapshot,
+  computeContractLegalFinancials,
+  computeGuaranteeAndRetentionStatus,
+  ContractGuaranteeRetentionStatus,
+  isRevisionApproved,
+} from '../services/contractLegalMetricsService';
+import {
+  CbsContract,
+  ContractChangeAuditRecord,
+  ContractChangeRequest,
+  ContractFieldDiff,
+} from '../types';
 import { syncProjectMappingToCbsNodes } from '../utils/cbsSync';
 import { PlanningV2Store } from '../src/planning/v2';
 import { buildContractDatasheetReportParts } from '../services/dccOriginPrintDispatcher';
-import { triggerSynchronousPortalPrint } from '../services/officialReportTemplate';
-import { OfficialPdfDownloadButton, OfficialPrintPortal } from '../src/components/common/OfficialPrintPortal';
+import { escapeHtml, triggerSynchronousPortalPrint } from '../services/officialReportTemplate';
 import {
   DISCIPLINE_META,
   DisciplineKey,
@@ -53,6 +81,108 @@ const FIXED_COEFFICIENT_DESCRIPTORS: FixedCoefficientDescriptor[] = [
   { label: 'سایر ضرایب', key: 'others' },
 ];
 
+type PortfolioCurrency = 'ریال' | 'تومان';
+type RiskFilterType = 'ALL' | 'WARRANTIES' | 'ARTICLE29' | 'WBS';
+type ContractSortType = 'NEWEST' | 'BUDGET_DESC' | 'RISK_DESC' | 'SPI_ASC';
+
+const normalizeCurrencyUnit = (raw?: string): PortfolioCurrency => {
+  const s = String(raw || '').trim();
+  return s.includes('ریال') ? 'ریال' : 'تومان';
+};
+
+const convertToPortfolioCurrency = (
+  amount: number,
+  fromCurrency: string | undefined,
+  targetCurrency: PortfolioCurrency
+): number => {
+  const val = Number(amount || 0);
+  if (!Number.isFinite(val) || val === 0) return 0;
+  const src = normalizeCurrencyUnit(fromCurrency);
+  if (src === targetCurrency) return val;
+  return src === 'ریال' && targetCurrency === 'تومان'
+    ? Math.round(val / 10)
+    : Math.round(val * 10);
+};
+
+const getContractTypeLabel = (type?: string): string => {
+  switch (type) {
+    case 'CBS':
+      return 'ساختار شکست (CBS)';
+    case 'LUMP_SUM':
+      return 'سرجمع (مقطوع)';
+    case 'COST_PLUS':
+      return 'مدیریت پیمان';
+    default:
+      return 'فهرست بهایی';
+  }
+};
+
+const getContractStatusMeta = (status?: string): { label: string; dotClass: string; textClass: string } => {
+  switch (status) {
+    case 'REGISTERED':
+      return { label: 'ثبت اولیه', dotClass: 'bg-sky-500', textClass: 'text-sky-700 dark:text-sky-400' };
+    case 'ACTIVE':
+      return { label: 'ابلاغ و فعال', dotClass: 'bg-emerald-500', textClass: 'text-emerald-700 dark:text-emerald-400' };
+    case 'PENDING':
+      return { label: 'تعلیق شده', dotClass: 'bg-amber-500', textClass: 'text-amber-700 dark:text-amber-400' };
+    case 'COMPLETED':
+      return { label: 'تحویل / تکمیل', dotClass: 'bg-violet-500', textClass: 'text-violet-700 dark:text-violet-400' };
+    case 'ARCHIVED':
+    default:
+      return { label: 'بایگانی‌شده', dotClass: 'bg-stone-400', textClass: 'text-stone-500 dark:text-slate-400' };
+  }
+};
+
+const DEPENDENCY_BUCKETS: { id: string; label: string; keys: string[] }[] = [
+  {
+    id: 'statements',
+    label: 'صورت‌وضعیت‌ها، تعدیل و صورت‌مجالس',
+    keys: ['hamyar_cbs_statements', 'hamyar_statements', 'hamyar_adjustments', 'hamyar_variations', 'hamyar_minutes', 'hamyar_metres'],
+  },
+  {
+    id: 'daily',
+    label: 'گزارش‌های روزانه و مجوزهای کارگاهی',
+    keys: ['hamyar_daily_reports', 'hamyar_permits'],
+  },
+  {
+    id: 'qc_hse',
+    label: 'اسناد کنترل کیفیت (QC) و ایمنی (HSE)',
+    keys: [
+      'hamyar_qc_inspections', 'hamyar_qc_ncrs', 'hamyar_qc_lab_tests', 'hamyar_qc_checklists',
+      'hamyar_hse_work_permits', 'hamyar_hse_incidents', 'hamyar_hse_environmental',
+      'hamyar_hse_periodic_reports', 'hamyar_hse_plans', 'hamyar_hse_ncrs', 'hamyar_hse_certificates',
+    ],
+  },
+  {
+    id: 'materials',
+    label: 'اسناد مصالح و انبار',
+    keys: ['hamyar_mrs', 'hamyar_mivs', 'hamyar_mrvs', 'hamyar_stocktaking'],
+  },
+  {
+    id: 'comms_dcc',
+    label: 'مکاتبات، نقشه‌ها و کنترل مدارک (DCC)',
+    keys: [
+      'hamyar_official_letters', 'hamyar_communications_letters', 'hamyar_communications_meetings',
+      'hamyar_meetings', 'hamyar_drawings', 'hamyar_dcc_documents', 'hamyar_dcc_custom_docs', 'hamyar_dcc_transmittals',
+    ],
+  },
+  {
+    id: 'claims_planning',
+    label: 'گزارش‌های برنامه‌ریزی و ادعاها',
+    keys: [
+      'hamyar_planning_reports', 'hamyar_planning_delays', 'hamyar_periodic_plans',
+      'hamyar_progress_trackings', 'hamyar_delay_claims', 'delay_claims_list',
+      'hamyar_loss_claims', 'loss_claims_list',
+    ],
+  },
+];
+
+interface ProjectDependencySummary {
+  totalRecords: number;
+  hasExecutionRecords: boolean;
+  breakdown: { id: string; label: string; count: number }[];
+}
+
 export interface WbsHierarchyNodeInfo {
   index: number;
   rawCode: string;
@@ -80,10 +210,10 @@ const normalizeCodeSegment = (seg: string): string => {
  * - Parent-child relationships across dotted codes (01, 01.01, 1.00, 1.01), dashed/slashed codes,
  *   and 2-digit chapter codes (01, 02) paired with 6-digit item codes (010101).
  */
-const analyzeWbsHierarchy = <T extends { cbsCode?: string; code?: string }>(items: T[]): WbsHierarchyNodeInfo[] => {
+const analyzeWbsHierarchy = <T extends { wbsCode?: string; cbsCode?: string; code?: string }>(items: T[]): WbsHierarchyNodeInfo[] => {
   if (!items || items.length === 0) return [];
 
-  const rawCodes = items.map(it => toEnglishDigitsStr(String(it.cbsCode ?? it.code ?? '')).trim());
+  const rawCodes = items.map(it => toEnglishDigitsStr(String(it.wbsCode || it.cbsCode || it.code || '')).trim());
 
   // Check if list mixes short 1-2 digit numeric chapter codes (e.g. "01", "02") and 4+ digit item codes (e.g. "010101") without delimiters
   const shortChapterSet = new Set<string>();
@@ -526,6 +656,29 @@ export default function Projects() {
   const handleSaveOrgAssignments = (e: React.FormEvent) => {
     e.preventDefault();
     if (!orgAssignModalProject) return;
+
+    const isAdminActor = DocumentCascadeService.isSystemAdminUser(currentUser);
+    const canAssignOrgs = SystemAdminService.canUserAssignProjectOrganizations(currentUser);
+    const isPendingDraft =
+      orgAssignModalProject.approvalStatus === 'PENDING_APPROVAL' ||
+      orgAssignModalProject.approvalStatus === 'REJECTED';
+    const isOwnedDraft =
+      isPendingDraft &&
+      canAssignOrgs &&
+      (String(orgAssignModalProject.employerOrgId || '').trim() === String(currentUser?.orgId || '').trim() ||
+        String(orgAssignModalProject.createdByOrgId || '').trim() === String(currentUser?.orgId || '').trim() ||
+        String(orgAssignModalProject.createdByUsername || '').trim().toLowerCase() ===
+          String(currentUser?.username || '').trim().toLowerCase());
+
+    if (!isAdminActor && !isOwnedDraft) {
+      showToast(
+        'تغییر سازمان‌های طرف قرارداد برای پیمان‌های ابلاغ‌شده فقط توسط مدیر کل سیستم (یا از طریق ثبت درخواست ویرایش پیمان) امکان‌پذیر است.',
+        'error'
+      );
+      setOrgAssignModalProject(null);
+      return;
+    }
+
     const allOrgs = SystemAdminService.getOrganizations();
     const empOrg = allOrgs.find(o => o.id === orgAssignForm.employerOrgId);
     const conOrg = allOrgs.find(o => o.id === orgAssignForm.consultantOrgId);
@@ -557,11 +710,45 @@ export default function Projects() {
     );
     setProjects(updatedList);
     localStorage.setItem('hamyar_projects', JSON.stringify(updatedList));
+
+    // Synchronize updated organization bindings into hamyar_cbs_contracts as well
+    try {
+      const rawCbs = localStorage.getItem('hamyar_cbs_contracts');
+      if (rawCbs) {
+        const parsedCbs = JSON.parse(rawCbs);
+        if (Array.isArray(parsedCbs)) {
+          let cbsChanged = false;
+          const nextCbs = parsedCbs.map((c: any) => {
+            if (String(c?.projectId || '').trim() !== String(orgAssignModalProject.id).trim()) return c;
+            cbsChanged = true;
+            return {
+              ...c,
+              employerOrgId: orgAssignForm.employerOrgId,
+              consultantOrgId: orgAssignForm.consultantOrgId,
+              contractorOrgId: orgAssignForm.contractorOrgId,
+              employerName: empOrg?.name || c.employerName,
+              consultantName: conOrg?.name || c.consultantName,
+              contractorName: ctrOrg?.name || c.contractorName,
+              updatedAt: Date.now(),
+            };
+          });
+          if (cbsChanged) {
+            localStorage.setItem('hamyar_cbs_contracts', JSON.stringify(nextCbs));
+            window.dispatchEvent(new CustomEvent('cbs-contracts-updated', { detail: { projectId: orgAssignModalProject.id } }));
+          }
+        }
+      }
+    } catch (err) {
+      console.error('Error syncing org assignments to hamyar_cbs_contracts:', err);
+    }
+
     window.dispatchEvent(new Event('projects-updated'));
     window.dispatchEvent(new Event('storage'));
     void DatabaseBackupService.flushPendingSync([
       'hamyar_projects',
+      'hamyar_cbs_contracts',
       'system_admin_projects',
+      'system_admin_access',
       'system_admin_organizations',
       'system_admin_users',
       'hamyar_hr_personnel',
@@ -596,7 +783,7 @@ export default function Projects() {
     projectType: 'EPC',
     location: '',
     calendar: 'تقویم کارگاهی (۶ روزه - ۴۴ ساعت در هفته)',
-    currency: 'تومان ایران',
+    currency: 'ریال',
     uom: 'مترمکعب',
     language: 'فارسی',
     timezone: 'UTC+03:30 (Tehran)',
@@ -611,10 +798,10 @@ export default function Projects() {
     notesList: [],
     attachmentsList: [],
     revisionHistoryList: [
-      { id: 'rev_1', version: 'V1.0', author: 'مدیر پروژه', changes: 'تعریف و راه‌اندازی اولیه پروژه', date: new Date().toLocaleDateString('fa-IR') }
+      { id: 'rev_1', version: 'V1.0', author: 'مدیر پروژه', changes: 'تعریف و راه‌اندازی اولیه پروژه', date: getTodayShamsi() }
     ],
     auditLogsList: [
-      { id: 'log_1', user: 'مدیر پروژه', action: 'CREATE_PROJECT', details: 'اطلاعات اولیه پروژه و ساختار شکست هزینه پایه‌ریزی شد.', date: new Date().toLocaleDateString('fa-IR') }
+      { id: 'log_1', user: 'مدیر پروژه', action: 'CREATE_PROJECT', details: 'اطلاعات اولیه پروژه و ساختار شکست هزینه پایه‌ریزی شد.', date: getTodayShamsi() }
     ],
     lumpSumTerms: {
       variationValuationBasis: 'CONTRACT_BREAKDOWN',
@@ -635,6 +822,10 @@ export default function Projects() {
       revolvingFundReplenishPercent: 70,
       reimbursableCostsPolicy: 'خرید مصالح و تجهیزات به نام کارفرما، دستمزد مستقیم اکیپ‌های اجرایی، پیمانکاران جزء تأییدشده، کرایه ماشین‌آلات و تجهیز کارگاه طبق فاکتور و اسناد مثبته.',
       nonReimbursableCostsPolicy: 'هزینه‌های بالاسری دفتر مرکزی پیمانکار، حقوق مدیران ستادی، مالیات تکلیفی حق‌الزحمه مدیریت و جرایم ناشی از قصور پیمانکار.'
+    },
+    unitPriceTerms: {
+      unbudgetedBasePriceListPolicy: 'REQUIRE_VARIATION_APPROVAL',
+      applyContractCoefficientsToUnbudgetedBaseItems: true,
     },
     defaultSettings: {
       allowOverBudget: false,
@@ -678,10 +869,66 @@ export default function Projects() {
   const [editingRevision, setEditingRevision] = useState<ContractRevision | null>(null);
 
   // Main Page View Mode & Filters
-  const [mainViewTab, setMainViewTab] = useState<'registry' | 'dashboard'>('registry');
+  const [mainViewTab, setMainViewTab] = useState<'registry' | 'dashboard' | 'governance' | 'my_requests'>('registry');
+  const [archiveScope, setArchiveScope] = useState<ArchiveScopeType>('ACTIVE');
   const [searchQuery, setSearchQuery] = useState('');
   const [filterContractType, setFilterContractType] = useState<string>('ALL');
   const [filterStatus, setFilterStatus] = useState<string>('ALL');
+  const [riskFilter, setRiskFilter] = useState<RiskFilterType>('ALL');
+  const [sortBy, setSortBy] = useState<ContractSortType>('NEWEST');
+  const [portfolioCurrency, setPortfolioCurrency] = useState<PortfolioCurrency>(() => {
+    const rialCount = projects.filter(p => normalizeCurrencyUnit(p.currency) === 'ریال').length;
+    const tomanCount = projects.length - rialCount;
+    return rialCount >= tomanCount ? 'ریال' : 'تومان';
+  });
+  const [archiveModalProject, setArchiveModalProject] = useState<Project | null>(null);
+  const [drawer360ProjectId, setDrawer360ProjectId] = useState<string | null>(null);
+  const [isBackupImportModalOpen, setIsBackupImportModalOpen] = useState<boolean>(false);
+  const [deleteConfirmInput, setDeleteConfirmInput] = useState<string>('');
+  const [storageTick, setStorageTick] = useState<number>(0);
+  const [actionToast, setActionToast] = useState<{ text: string; tone: 'success' | 'warning' | 'error' } | null>(null);
+
+  // Governance & Security States (Approvals, Change Requests, Audit Logs, Admin Password Gate)
+  const [changeRequests, setChangeRequests] = useState<ContractChangeRequest[]>(() =>
+    ContractGovernanceService.getChangeRequests()
+  );
+  const [auditRecords, setAuditRecords] = useState<ContractChangeAuditRecord[]>(() =>
+    ContractGovernanceService.getAuditRecords()
+  );
+  const [adminPasswordGate, setAdminPasswordGate] = useState<{
+    title: string;
+    description: string;
+    actionLabel: string;
+    actionContext: string;
+    tone?: 'danger' | 'warning' | 'primary';
+    onVerified: () => void | Promise<void>;
+  } | null>(null);
+  const [pendingEditRequestDraft, setPendingEditRequestDraft] = useState<{
+    liveProject: Project;
+    proposedProject: Project;
+    diffs: ContractFieldDiff[];
+    syncPayload: NonNullable<ContractChangeRequest['proposedSyncPayload']>;
+  } | null>(null);
+
+  useEffect(() => {
+    const refreshGovernance = () => {
+      setChangeRequests(ContractGovernanceService.getChangeRequests());
+      setAuditRecords(ContractGovernanceService.getAuditRecords());
+    };
+    window.addEventListener('contract-governance-updated', refreshGovernance);
+    window.addEventListener('storage', refreshGovernance);
+    return () => {
+      window.removeEventListener('contract-governance-updated', refreshGovernance);
+      window.removeEventListener('storage', refreshGovernance);
+    };
+  }, []);
+
+  const showToast = (text: string, tone: 'success' | 'warning' | 'error' = 'success') => {
+    setActionToast({ text, tone });
+    window.setTimeout(() => {
+      setActionToast(prev => (prev?.text === text ? null : prev));
+    }, 4500);
+  };
 
   // File Upload State
   const [attachmentPurpose, setAttachmentPurpose] = useState('');
@@ -713,108 +960,146 @@ export default function Projects() {
     return jalaliToDayNumber(t.year, t.month, t.day) - jalaliToDayNumber(f.year, f.month, f.day);
   };
 
-  // 1. Financial & Legal 25% (Article 29) Metrics per Project/Contract
-  const getProjectFinancials = (p: Project) => {
-    const initialBudget = Number(p.initialBudget || 0);
-    const baseBudget = Number(p.baseBudget || p.initialBudget || 0);
-    const revs = p.revisions || [];
-    const revisionsDelta = revs.reduce((s, r) => s + Number(r.amountDifference || 0), 0);
-    const positiveRevs = revs.filter(r => Number(r.amountDifference || 0) > 0).reduce((s, r) => s + Number(r.amountDifference || 0), 0);
-    const negativeRevs = Math.abs(revs.filter(r => Number(r.amountDifference || 0) < 0).reduce((s, r) => s + Number(r.amountDifference || 0), 0));
-    const currentCeiling = Math.max(0, initialBudget + revisionsDelta);
+  // Cached external storage index (parsed ONCE per storage update instead of inside render loops)
+  const externalProjectIndex = useMemo(() => {
+    const cbsStatementsByProject = new Map<string, any[]>();
+    const cbsNodesByProject = new Map<string, any[]>();
+    const regularStatementsByProject = new Map<string, any[]>();
+    const planningActivitiesByProject = new Map<string, any[]>();
+    const variationsByProject = new Map<string, any[]>();
+    const dependencySummaryByProject = new Map<string, ProjectDependencySummary>();
 
-    const positivePct = initialBudget > 0 ? Number(((positiveRevs / initialBudget) * 100).toFixed(1)) : 0;
-    const negativePct = initialBudget > 0 ? Number(((negativeRevs / initialBudget) * 100).toFixed(1)) : 0;
-    const maxCeiling25 = Math.round(initialBudget * 1.25);
-    const minFloor25 = Math.round(initialBudget * 0.75);
-    const isOver25 = positivePct > 25 || negativePct > 25;
-    const isNear25 = !isOver25 && (positivePct >= 20 || negativePct >= 20);
+    const safeReadArray = (key: string): any[] => {
+      try {
+        const raw = localStorage.getItem(key);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    };
 
-    // Certified work from statements or actual progress
-    let certifiedWork = 0;
-    try {
-      const cbsStmts = JSON.parse(localStorage.getItem('hamyar_cbs_statements') || '[]');
-      if (Array.isArray(cbsStmts)) {
-        const projStmts = cbsStmts.filter((s: any) => String(s.projectId).trim() === String(p.id).trim());
-        if (projStmts.length > 0) {
-          certifiedWork = Math.max(...projStmts.map((s: any) => Number(s.cumulativeAmount || s.grossAmount || 0)), 0);
-          if (certifiedWork === 0) {
-            // Fallback calculation from statement values and hamyar_cbs_nodes for statements saved prior to summary fields
-            const allCbsNodes = JSON.parse(localStorage.getItem('hamyar_cbs_nodes') || '[]');
-            const projNodes = Array.isArray(allCbsNodes)
-              ? allCbsNodes.filter((n: any) => String(n.projectId).trim() === String(p.id).trim())
-              : [];
-            let sumAllPeriods = 0;
-            projStmts.forEach((s: any) => {
-              (s.values || []).forEach((v: any) => {
-                const node = projNodes.find((n: any) => n.id === v.cbsId);
-                if (node) {
-                  const isLeaf = !projNodes.some((ch: any) => ch.parentId === node.id);
-                  if (isLeaf) {
-                    sumAllPeriods += ((Number(v.currentProgressPercent) || 0) / 100) * (Number(node.budget) || 0);
-                  }
-                }
-              });
-            });
-            certifiedWork = Math.round(sumAllPeriods);
-          }
+    const extractPid = (rec: any): string =>
+      String(rec?.projectId ?? rec?.contractId ?? rec?.project_id ?? '').trim();
+
+    const indexInto = (map: Map<string, any[]>, items: any[]) => {
+      for (const item of items) {
+        const pid = extractPid(item);
+        if (!pid) continue;
+        const bucket = map.get(pid);
+        if (bucket) bucket.push(item);
+        else map.set(pid, [item]);
+      }
+    };
+
+    const cbsStmtsAll = safeReadArray('hamyar_cbs_statements');
+    const cbsNodesAll = safeReadArray('hamyar_cbs_nodes');
+    const regStmtsAll = safeReadArray('hamyar_statements');
+    const planActsAll = safeReadArray('hamyar_planning_activities');
+    const variationsAll = safeReadArray('hamyar_variations');
+
+    indexInto(cbsStatementsByProject, cbsStmtsAll);
+    indexInto(cbsNodesByProject, cbsNodesAll);
+    indexInto(regularStatementsByProject, regStmtsAll);
+    indexInto(planningActivitiesByProject, planActsAll);
+    indexInto(variationsByProject, variationsAll);
+
+    // Pre-aggregate downstream execution document counts per project for Archive/Delete Guard
+    const bucketCountsByProject = new Map<string, Map<string, number>>();
+    const addCount = (pid: string, bucketId: string, delta = 1) => {
+      let pm = bucketCountsByProject.get(pid);
+      if (!pm) {
+        pm = new Map<string, number>();
+        bucketCountsByProject.set(pid, pm);
+      }
+      pm.set(bucketId, (pm.get(bucketId) || 0) + delta);
+    };
+
+    const alreadyRead: Record<string, any[]> = {
+      hamyar_cbs_statements: cbsStmtsAll,
+      hamyar_statements: regStmtsAll,
+      hamyar_variations: variationsAll,
+    };
+
+    for (const bucket of DEPENDENCY_BUCKETS) {
+      for (const key of bucket.keys) {
+        const rows = alreadyRead[key] ?? safeReadArray(key);
+        for (const row of rows) {
+          const pid = extractPid(row);
+          if (pid) addCount(pid, bucket.id, 1);
         }
       }
-      if (certifiedWork === 0) {
-        const regularStmts = JSON.parse(localStorage.getItem('hamyar_statements') || '[]');
-        if (Array.isArray(regularStmts)) {
-          const projReg = regularStmts.filter((s: any) => String(s.projectId).trim() === String(p.id).trim());
-          if (projReg.length > 0) {
-            certifiedWork = Math.max(...projReg.map((s: any) => Number(s.netAmount || s.grossAmount || 0)), 0);
-          }
+    }
+
+    // Count planning activities that actually have recorded execution progress (>0%)
+    for (const act of planActsAll) {
+      if (Number(act?.actualProgress || 0) > 0) {
+        const pid = extractPid(act);
+        if (pid) addCount(pid, 'planning_progress', 1);
+      }
+    }
+
+    const bucketLabelMap = new Map<string, string>(DEPENDENCY_BUCKETS.map(b => [b.id, b.label]));
+    bucketLabelMap.set('planning_progress', 'فعالیت‌های زمان‌بندی با پیشرفت واقعی ثبت‌شده');
+
+    for (const [pid, counts] of bucketCountsByProject.entries()) {
+      const breakdown: { id: string; label: string; count: number }[] = [];
+      let totalRecords = 0;
+      for (const [bid, count] of counts.entries()) {
+        if (count > 0) {
+          totalRecords += count;
+          breakdown.push({ id: bid, label: bucketLabelMap.get(bid) || bid, count });
         }
       }
-    } catch {}
-
-    const remainingBacklog = Math.max(0, currentCeiling - certifiedWork);
-    const advancePct = p.advancePaymentPercent !== undefined ? Number(p.advancePaymentPercent) : 20;
-    const retentionPct = p.performanceBondPercent !== undefined ? Number(p.performanceBondPercent) : (p.goodPerformanceRetentionPercent !== undefined ? Number(p.goodPerformanceRetentionPercent) : 10);
-    const insurancePct = p.insurancePercent !== undefined ? Number(p.insurancePercent) : 5;
-    const taxPct = p.isTaxExempt ? 0 : (p.taxPercent !== undefined ? Number(p.taxPercent) : 10);
-
-    const advanceAmount = Math.round((initialBudget * advancePct) / 100);
-    const retentionAmount = Math.round((currentCeiling * retentionPct) / 100);
-    const insuranceAmount = Math.round((currentCeiling * insurancePct) / 100);
-    const taxAmount = Math.round((currentCeiling * taxPct) / 100);
+      dependencySummaryByProject.set(pid, {
+        totalRecords,
+        hasExecutionRecords: totalRecords > 0,
+        breakdown,
+      });
+    }
 
     return {
-      initialBudget,
-      baseBudget,
-      revisionsDelta,
-      positiveRevs,
-      negativeRevs,
-      currentCeiling,
-      positivePct,
-      negativePct,
-      maxCeiling25,
-      minFloor25,
-      isOver25,
-      isNear25,
-      certifiedWork,
-      remainingBacklog,
-      advancePct,
-      retentionPct,
-      insurancePct,
-      taxPct,
-      advanceAmount,
-      retentionAmount,
-      insuranceAmount,
-      taxAmount
+      cbsStatementsByProject,
+      cbsNodesByProject,
+      regularStatementsByProject,
+      planningActivitiesByProject,
+      variationsByProject,
+      dependencySummaryByProject,
     };
+  }, [storageTick, projects]);
+
+  const getProjectDependencySummary = (projectId?: string | null): ProjectDependencySummary => {
+    if (!projectId) return { totalRecords: 0, hasExecutionRecords: false, breakdown: [] };
+    return (
+      externalProjectIndex.dependencySummaryByProject.get(String(projectId).trim()) || {
+        totalRecords: 0,
+        hasExecutionRecords: false,
+        breakdown: [],
+      }
+    );
   };
 
-  // 2. Time, Schedule & EVM Metrics per Project/Contract
+  // 1. Unified Contract-Type-Aware Legal & Financial Metrics (4 Iranian Contract Patterns)
+  const getProjectFinancials = (p: Project) => {
+    const pid = String(p.id).trim();
+    return computeContractLegalFinancials(p, {
+      cbsStatements: externalProjectIndex.cbsStatementsByProject.get(pid) || [],
+      cbsNodes: externalProjectIndex.cbsNodesByProject.get(pid) || [],
+      regularStatements: externalProjectIndex.regularStatementsByProject.get(pid) || [],
+      variations: externalProjectIndex.variationsByProject.get(pid) || [],
+    });
+  };
+
+  // 2. Time, Schedule & EVM Metrics per Project/Contract (using cached index & APPROVED revisions only)
   const getProjectTimeAndEvmMetrics = (p: Project) => {
     const today = getTodayShamsi();
     const startDate = p.startDate || today;
     const initialEndDate = p.endDate || addDaysToShamsiDate(startDate, 365);
     const initialDuration = calculateShamsiDayDiff(startDate, initialEndDate) || 365;
-    const extensionDays = (p.revisions || []).reduce((s, r) => s + Number(r.durationDifference || 0), 0);
+    const extensionDays = (p.revisions || [])
+      .filter((r) => isRevisionApproved(r))
+      .reduce((s, r) => s + Number(r.durationDifference || 0), 0);
     const totalDuration = Math.max(1, initialDuration + extensionDays);
     const currentEndDate = extensionDays !== 0 && p.endDate ? addDaysToShamsiDate(p.endDate, extensionDays) : initialEndDate;
 
@@ -831,39 +1116,32 @@ export default function Projects() {
     const wbsTotalWeight = calculateWbsMainWeightsSum(wbsItems);
     const isWbsBalanced = wbsRowCount > 0 && Math.abs(wbsTotalWeight - 100) <= 0.5;
 
-    // Planned vs Actual Progress from hamyar_planning_activities or WBS (using Main Levels to avoid double counting)
+    // Planned vs Actual Progress from cached planning activities / CBS statements
+    const pid = String(p.id).trim();
     let plannedProgress = elapsedPct;
     let actualProgress = 0;
-    try {
-      const storedActs = JSON.parse(localStorage.getItem('hamyar_planning_activities') || '[]');
-      if (Array.isArray(storedActs)) {
-        const projActs = storedActs.filter((a: any) => String(a.projectId).trim() === String(p.id).trim());
-        if (projActs.length > 0) {
-          const actNodes = analyzeWbsHierarchy(projActs);
-          const mainActs = actNodes.filter(n => n.isMainLevel).map(n => projActs[n.index]);
-          const evalActs = mainActs.length > 0 ? mainActs : projActs;
-          const totalW = evalActs.reduce((s: number, a: any) => s + (Number(a.weightPercent) || 0), 0) || 100;
-          plannedProgress = Number(
-            (evalActs.reduce((s: number, a: any) => s + ((Number(a.plannedProgress) || 0) * (Number(a.weightPercent) || 0)), 0) / totalW).toFixed(1)
-          );
-          actualProgress = Number(
-            (evalActs.reduce((s: number, a: any) => s + ((Number(a.actualProgress) || 0) * (Number(a.weightPercent) || 0)), 0) / totalW).toFixed(1)
-          );
+    const projActs = externalProjectIndex.planningActivitiesByProject.get(pid) || [];
+    if (projActs.length > 0) {
+      const actNodes = analyzeWbsHierarchy(projActs);
+      const mainActs = actNodes.filter(n => n.isMainLevel).map(n => projActs[n.index]);
+      const evalActs = mainActs.length > 0 ? mainActs : projActs;
+      const totalW = evalActs.reduce((s: number, a: any) => s + (Number(a.weightPercent) || 0), 0) || 100;
+      plannedProgress = Number(
+        (evalActs.reduce((s: number, a: any) => s + ((Number(a.plannedProgress) || 0) * (Number(a.weightPercent) || 0)), 0) / totalW).toFixed(1)
+      );
+      actualProgress = Number(
+        (evalActs.reduce((s: number, a: any) => s + ((Number(a.actualProgress) || 0) * (Number(a.weightPercent) || 0)), 0) / totalW).toFixed(1)
+      );
+    }
+    if (actualProgress === 0 && (p.contractType === 'CBS' || p.contractType === 'LUMP_SUM' || p.contractType === 'COST_PLUS')) {
+      const projStmts = externalProjectIndex.cbsStatementsByProject.get(pid) || [];
+      if (projStmts.length > 0) {
+        const maxCumProg = Math.max(...projStmts.map((s: any) => Number(s.cumulativeProgressPercent || 0)), 0);
+        if (maxCumProg > 0) {
+          actualProgress = Number(maxCumProg.toFixed(1));
         }
       }
-      if (actualProgress === 0 && (p.contractType === 'CBS' || p.contractType === 'LUMP_SUM' || p.contractType === 'COST_PLUS')) {
-        const cbsStmts = JSON.parse(localStorage.getItem('hamyar_cbs_statements') || '[]');
-        if (Array.isArray(cbsStmts)) {
-          const projStmts = cbsStmts.filter((s: any) => String(s.projectId).trim() === String(p.id).trim());
-          if (projStmts.length > 0) {
-            const maxCumProg = Math.max(...projStmts.map((s: any) => Number(s.cumulativeProgressPercent || 0)), 0);
-            if (maxCumProg > 0) {
-              actualProgress = Number(maxCumProg.toFixed(1));
-            }
-          }
-        }
-      }
-    } catch {}
+    }
 
     const spi = plannedProgress > 0 ? Number((actualProgress / plannedProgress).toFixed(2)) : 1.0;
 
@@ -882,7 +1160,7 @@ export default function Projects() {
       isWbsBalanced,
       plannedProgress,
       actualProgress,
-      spi
+      spi,
     };
   };
 
@@ -913,6 +1191,10 @@ export default function Projects() {
 
   // 5. Export Full Contract Registry to Excel
   const handleExportProjectsExcel = (list: Project[]) => {
+    if (!list || list.length === 0) {
+      showToast('قراردادی در فهرست فعلی برای خروجی اکسل وجود ندارد.', 'warning');
+      return;
+    }
     const rows = list.map((p, idx) => {
       const fin = getProjectFinancials(p);
       const tm = getProjectTimeAndEvmMetrics(p);
@@ -920,7 +1202,8 @@ export default function Projects() {
         'ردیف': idx + 1,
         'شماره قرارداد': p.contractNumber || `PRJ-${p.id}`,
         'عنوان رسمی پروژه / پیمان': p.title,
-        'الگوی پیمان': p.contractType,
+        'الگوی پیمان': getContractTypeLabel(p.contractType),
+        'واحد پولی': normalizeCurrencyUnit(p.currency),
         'کارفرما': p.employerName,
         'مشاور': p.consultantName,
         'پیمانکار اجرایی': p.contractorName,
@@ -932,21 +1215,25 @@ export default function Projects() {
         'تاریخ پایان جاری': tm.currentEndDate,
         'مبلغ اولیه پیمان': fin.initialBudget,
         'خالص تغییرات الحاقیه‌ها': fin.revisionsDelta,
+        'درصد خالص تغییرات (٪)': fin.netPct,
         'سقف جاری پیمان': fin.currentCeiling,
-        'درصد افزایش ماده ۲۹ (٪)': fin.positivePct,
+        'افزایش ماده ۲۹ (٪)': fin.positivePct,
+        'کاهش ماده ۲۹ (٪)': fin.negativePct,
+        'کارهای جدید بند ج (٪)': fin.newWorkPct,
         'کارکرد تاییدشده': fin.certifiedWork,
-        'مانده تعهدات (Backlog)': fin.remainingBacklog,
+        'مانده تعهدات': fin.remainingBacklog,
         'پیشرفت برنامه‌ای (٪)': tm.plannedProgress,
         'پیشرفت واقعی (٪)': tm.actualProgress,
         'شاخص زمان‌بندی (SPI)': tm.spi,
         'تعداد تضامین و بیمه‌نامه‌ها': (p.warranties || []).length,
-        'وضعیت پیمان': p.status === 'ACTIVE' ? 'فعال' : p.status === 'REGISTERED' ? 'ثبت شده' : p.status === 'PENDING' ? 'تعلیق' : p.status === 'COMPLETED' ? 'تکمیل شده' : 'بایگانی'
+        'وضعیت پیمان': getContractStatusMeta(p.status).label,
       };
     });
     const ws = XLSX.utils.json_to_sheet(rows);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'دفتر_ثبت_قراردادها');
     XLSX.writeFile(wb, `دفتر_جامع_ثبت_قراردادها_${getTodayShamsi().replace(/\//g, '-')}.xlsx`);
+    showToast(`فایل اکسل شامل ${list.length.toLocaleString('fa-IR')} قرارداد با موفقیت دانلود شد.`, 'success');
   };
 
   // 6. Formal A4 Printable Contract Summary HTML Generator & Handlers
@@ -1566,7 +1853,7 @@ export default function Projects() {
   // 8C. Generate Standard PMBOK WBS & CPM Schedule from Unit-Price BOQ Chapters & Disciplines
   const handleGenerateStandardWbsFromBoq = () => {
     if (uploadedEstimateItems.length === 0) {
-      alert('ابتدا ردیف‌های برآورد فهرست‌بها را در بخش «۱. جدول برآورد مقادیر و بهای واحد (BOQ)» وارد یا از اکسل بارگذاری نمایید.');
+      showToast('ابتدا ردیف‌های برآورد فهرست‌بها را در بخش «۱. جدول برآورد مقادیر و بهای واحد (BOQ)» وارد یا از اکسل بارگذاری نمایید.', 'warning');
       return;
     }
     const generated = generateStandardWbsFromBoq(uploadedEstimateItems, formData);
@@ -1740,7 +2027,7 @@ export default function Projects() {
   const handleScaleWbsToContractBudget = () => {
     const targetBudget = Number(formData.initialBudget || 0);
     if (targetBudget <= 0) {
-      alert('لطفاً ابتدا «مبلغ اولیه پیمان» را در تب «۲. ارکان، مبالغ و کسورات قانونی» وارد نمایید.');
+      showToast('لطفاً ابتدا «مبلغ اولیه پیمان» را در تب «۲. ارکان، مبالغ و کسورات قانونی» وارد نمایید.', 'warning');
       return;
     }
     const current = [...(formData.wbsScheduleMapping || [])];
@@ -1981,7 +2268,7 @@ export default function Projects() {
   const handleScaleCbsStructureToBudget = (plId: string) => {
     const targetBudget = Number(formData.initialBudget || 0);
     if (targetBudget <= 0) {
-      alert('لطفاً ابتدا «مبلغ اولیه پیمان» را در تب «۲. ارکان، مبالغ و کسورات قانونی» وارد نمایید.');
+      showToast('لطفاً ابتدا «مبلغ اولیه پیمان» را در تب «۲. ارکان، مبالغ و کسورات قانونی» وارد نمایید.', 'warning');
       return;
     }
     setFormData(prev => {
@@ -2135,7 +2422,7 @@ export default function Projects() {
           setWbsUploadSuccessMsg(msg);
           setEstimateUploadSuccessMsg(msg);
         } catch (err: any) {
-          alert(`خطا در بارگذاری فایل اکسل برآورد: ${err.message}`);
+          showToast(`خطا در بارگذاری فایل اکسل برآورد: ${err.message}`, 'error');
         } finally {
           setIsUploadingEstimate(false);
           if (boqFileInputRef.current) boqFileInputRef.current.value = '';
@@ -2316,7 +2603,7 @@ export default function Projects() {
       const updated = (prev.warranties || []).map(w => w.id === editingWarranty.id ? editingWarranty : w);
       const newAudit = {
         id: `log_${Date.now()}`,
-        user: currentUser?.username || 'Mostafa.nasrollahnejad',
+        user: currentUser?.username || 'system',
         action: 'EDIT_WARRANTY',
         details: `اطلاعات ضمانت‌نامه/بیمه‌نامه شماره ${editingWarranty.referenceNumber} ویرایش شد.`,
         date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').substring(0, 5)
@@ -2337,7 +2624,7 @@ export default function Projects() {
       const updated = (prev.revisions || []).map(r => r.id === editingRevision.id ? editingRevision : r);
       const newAudit = {
         id: `log_${Date.now()}`,
-        user: currentUser?.username || 'Mostafa.nasrollahnejad',
+        user: currentUser?.username || 'system',
         action: 'EDIT_REVISION',
         details: `سند الحاقیه شماره ${editingRevision.version} ویرایش گردید.`,
         date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').substring(0, 5)
@@ -2377,12 +2664,14 @@ export default function Projects() {
       ? logsList.filter(l => l.user === selectedUser)
       : logsList;
 
+    const safeTitle = escapeHtml(titleStr);
+    const safeUserFilter = escapeHtml(selectedUser && selectedUser !== 'ALL' ? selectedUser : 'همه کاربران');
     const html = `
       <!DOCTYPE html>
       <html dir="rtl" lang="fa">
       <head>
         <meta charset="utf-8" />
-        <title>گزارش سوابق و لاگ حسابرسی - ${titleStr}</title>
+        <title>گزارش سوابق و لاگ حسابرسی - ${safeTitle}</title>
         <style>
           body { font-family: Tahoma, 'IRANSans', Vazir, sans-serif; direction: rtl; padding: 25px; color: #1e293b; background: #fff; }
           .header { text-align: center; border-bottom: 2px solid #000; padding-bottom: 12px; margin-bottom: 20px; }
@@ -2400,11 +2689,11 @@ export default function Projects() {
       <body>
         <div class="header">
           <h1>گزارش لاگ حسابرسی و ردپای امنیتی کاربر (Audit Trail)</h1>
-          <p>${titleStr}</p>
+          <p>${safeTitle}</p>
         </div>
         <div class="meta">
-          <span><strong>فیلتر کاربر:</strong> ${selectedUser && selectedUser !== 'ALL' ? selectedUser : 'همه کاربران'}</span>
-          <span><strong>تاریخ ثبت خروجی:</strong> ${new Date().toLocaleDateString('fa-IR')} - ${new Date().toLocaleTimeString('fa-IR').substring(0, 5)}</span>
+          <span><strong>فیلتر کاربر:</strong> ${safeUserFilter}</span>
+          <span><strong>تاریخ ثبت خروجی:</strong> ${escapeHtml(new Date().toLocaleDateString('fa-IR'))} - ${escapeHtml(new Date().toLocaleTimeString('fa-IR').substring(0, 5))}</span>
           <span><strong>تعداد رکوردها:</strong> ${filtered.length} مورد</span>
         </div>
         <table>
@@ -2421,13 +2710,13 @@ export default function Projects() {
             ${filtered.map((log, index) => `
               <tr>
                 <td>${index + 1}</td>
-                <td style="font-family: monospace; text-align: center;">${log.date || ''}</td>
-                <td style="font-weight: bold; color: #d97706;">${log.user || ''}</td>
-                <td><span class="badge">${log.action || ''}</span></td>
-                <td>${log.details || ''}</td>
+                <td style="font-family: monospace; text-align: center;">${escapeHtml(log.date || '')}</td>
+                <td style="font-weight: bold; color: #d97706;">${escapeHtml(log.user || '')}</td>
+                <td><span class="badge">${escapeHtml(log.action || '')}</span></td>
+                <td>${escapeHtml(log.details || '')}</td>
               </tr>
             `).join('')}
-            ${filtered.length === 0 ? `<tr><td colSpan="5" style="text-align: center; color: #94a3b8; padding: 20px;">هیچ رکوردی یافت نشد.</td></tr>` : ''}
+            ${filtered.length === 0 ? `<tr><td colspan="5" style="text-align: center; color: #94a3b8; padding: 20px;">هیچ رکوردی یافت نشد.</td></tr>` : ''}
           </tbody>
         </table>
         <div class="footer">
@@ -2457,7 +2746,7 @@ export default function Projects() {
 
   const handleAddWarranty = () => {
     if (!warrantyForm.referenceNumber || !warrantyForm.issuerBank || !warrantyForm.amount) {
-      alert('لطفاً مشخصات اصلی ضمانت‌نامه/بیمه‌نامه (صادرکننده، شماره مرجع و مبلغ) را وارد کنید.');
+      showToast('لطفاً مشخصات اصلی ضمانت‌نامه/بیمه‌نامه (صادرکننده، شماره مرجع و مبلغ) را وارد کنید.', 'warning');
       return;
     }
     const newW: ContractWarranty = {
@@ -2475,7 +2764,7 @@ export default function Projects() {
       const updatedWarranties = [...(prev.warranties || []), newW];
       const newAudit = {
         id: `log_${Date.now()}`,
-        user: currentUser?.username || 'Mostafa.nasrollahnejad',
+        user: currentUser?.username || 'system',
         action: 'ADD_WARRANTY',
         details: `سند تضمین/بیمه جدید به شماره ${newW.referenceNumber} ثبت گردید.`,
         date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').substring(0, 5)
@@ -2504,7 +2793,7 @@ export default function Projects() {
       const updatedWarranties = (prev.warranties || []).filter(w => w.id !== wId);
       const newAudit = {
         id: `log_${Date.now()}`,
-        user: currentUser?.username || 'Mostafa.nasrollahnejad',
+        user: currentUser?.username || 'system',
         action: 'REMOVE_WARRANTY',
         details: `سند تضمین/بیمه شماره ${refNum} حذف گردید.`,
         date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').substring(0, 5)
@@ -2519,7 +2808,7 @@ export default function Projects() {
 
   const handleAddRevision = () => {
     if (!revisionForm.version || !revisionForm.changesDescription) {
-      alert('لطفاً عنوان مصوبه/نسخه و شرح مختصر تغییرات را وارد کنید.');
+      showToast('لطفاً عنوان مصوبه/نسخه و شرح مختصر تغییرات را وارد کنید.', 'warning');
       return;
     }
     const newRev: ContractRevision = {
@@ -2539,7 +2828,7 @@ export default function Projects() {
       const updatedRevs = [...(prev.revisions || []), newRev];
       const newAudit = {
         id: `log_${Date.now()}`,
-        user: currentUser?.username || 'Mostafa.nasrollahnejad',
+        user: currentUser?.username || 'system',
         action: 'ADD_REVISION',
         details: `سند مصوبه جدید "${newRev.version}" (${newRev.clauseRef}) ثبت گردید.`,
         date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').substring(0, 5)
@@ -2570,7 +2859,7 @@ export default function Projects() {
       const updatedRevs = (prev.revisions || []).filter(r => r.id !== revId);
       const newAudit = {
         id: `log_${Date.now()}`,
-        user: 'Mostafa.nasrollahnejad',
+        user: currentUser?.username || 'system',
         action: 'REMOVE_REVISION',
         details: `سند مصوبه "${versionStr}" از لیست سوابق حذف گردید.`,
         date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').substring(0, 5)
@@ -2602,20 +2891,22 @@ export default function Projects() {
           }
         }
       } catch {}
+      setStorageTick(t => t + 1);
     };
-    window.addEventListener('cbs-nodes-updated', handleExternalSync);
-    window.addEventListener('cbs-statements-updated', handleExternalSync);
-    window.addEventListener('projects-updated', handleExternalSync);
-    window.addEventListener('hamyar_database_restored', handleExternalSync);
-    window.addEventListener('hamyar_remote_sync_completed', handleExternalSync);
-    window.addEventListener('storage', handleExternalSync);
+    const events = [
+      'cbs-nodes-updated',
+      'cbs-statements-updated',
+      'cbs-contracts-updated',
+      'statements-updated',
+      'wbs-updated',
+      'projects-updated',
+      'hamyar_database_restored',
+      'hamyar_remote_sync_completed',
+      'storage',
+    ];
+    events.forEach(ev => window.addEventListener(ev, handleExternalSync));
     return () => {
-      window.removeEventListener('cbs-nodes-updated', handleExternalSync);
-      window.removeEventListener('cbs-statements-updated', handleExternalSync);
-      window.removeEventListener('projects-updated', handleExternalSync);
-      window.removeEventListener('hamyar_database_restored', handleExternalSync);
-      window.removeEventListener('hamyar_remote_sync_completed', handleExternalSync);
-      window.removeEventListener('storage', handleExternalSync);
+      events.forEach(ev => window.removeEventListener(ev, handleExternalSync));
     };
   }, []);
 
@@ -2628,7 +2919,7 @@ export default function Projects() {
         const next = { ...prev, [field]: updated };
         const newAudit = {
           id: `log_${Date.now()}`,
-          user: 'Mostafa.nasrollahnejad',
+          user: currentUser?.username || 'system',
           action: 'ADD_PBS_ITEM',
           details: `آیتم "${value.trim()}" به ساختار ${field} اضافه شد.`,
           date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').substring(0, 5)
@@ -2647,7 +2938,7 @@ export default function Projects() {
       const next = { ...prev, [field]: updated };
       const newAudit = {
         id: `log_${Date.now()}`,
-        user: 'Mostafa.nasrollahnejad',
+        user: currentUser?.username || 'system',
         action: 'REMOVE_PBS_ITEM',
         details: `آیتم "${itemValue}" از ساختار ${field} حذف شد.`,
         date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').substring(0, 5)
@@ -2661,7 +2952,7 @@ export default function Projects() {
     if (!newNote.trim()) return;
     const newNoteObj = {
       id: `note_${Date.now()}`,
-      author: 'Mostafa.nasrollahnejad',
+      author: currentUser?.fullName || currentUser?.username || 'system',
       text: newNote.trim(),
       date: new Date().toLocaleDateString('fa-IR')
     };
@@ -2672,7 +2963,7 @@ export default function Projects() {
       };
       const newAudit = {
         id: `log_${Date.now()}`,
-        user: 'Mostafa.nasrollahnejad',
+        user: currentUser?.username || 'system',
         action: 'ADD_NOTE',
         details: 'یک یادداشت جدید برای پروژه ثبت شد.',
         date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').substring(0, 5)
@@ -2697,7 +2988,7 @@ export default function Projects() {
       };
       const newAudit = {
         id: `log_${Date.now()}`,
-        user: 'Mostafa.nasrollahnejad',
+        user: currentUser?.username || 'system',
         action: 'ADD_ATTACHMENT',
         details: `پیوست "${fileName}" به پروژه اضافه شد.`,
         date: new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR').substring(0, 5)
@@ -3245,7 +3536,7 @@ export default function Projects() {
           setPlTitleInput('');
         } catch (error: any) {
           console.error("Excel Error:", error);
-          alert(`خطا: ${error.message || 'مشکل در پردازش فایل'}`);
+          showToast(`خطا: ${error.message || 'مشکل در پردازش فایل'}`, 'error');
         } finally {
           setIsUploading(false);
           if (fileInputRef.current) fileInputRef.current.value = '';
@@ -3254,7 +3545,7 @@ export default function Projects() {
     };
 
     reader.onerror = () => {
-      alert('خطا در خواندن فایل از روی سیستم.');
+      showToast('خطا در خواندن فایل از روی سیستم.', 'error');
       setIsUploading(false);
     };
 
@@ -3401,7 +3692,7 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
       }
       exportStandardWbsScheduleToExcel(formData.wbsScheduleMapping || [], formData, true);
     } catch (err: any) {
-      alert(`خطا در ایجاد قالب اکسل استاندارد: ${err.message}`);
+      showToast(`خطا در ایجاد قالب اکسل استاندارد: ${err.message}`, 'error');
     }
   };
 
@@ -3620,7 +3911,7 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
             `فایل اکسل ساختار شکست و برنامه زمان‌بندی با موفقیت بارگذاری و تحلیل CPM شد: ${parsedItems.length.toLocaleString('fa-IR')} ردیف (${mainCount.toLocaleString('fa-IR')} سطح اصلی، ${subCount.toLocaleString('fa-IR')} بسته کاری فرعی و ${critCount.toLocaleString('fa-IR')} فعالیت در مسیر بحرانی).`
           );
         } catch (err: any) {
-          alert(`خطا در پردازش فایل اکسل: ${err.message}`);
+          showToast(`خطا در پردازش فایل اکسل: ${err.message}`, 'error');
         } finally {
           setIsUploading(false);
           setIsUploadingEstimate(false);
@@ -3867,7 +4158,7 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!canCreate) {
-      alert('خطا: شما دسترسی لازم برای ایجاد یا ویرایش پروژه را ندارید.');
+      showToast('خطا: شما دسترسی لازم برای ایجاد یا ویرایش پروژه را ندارید.', 'error');
       return;
     }
 
@@ -4095,6 +4386,7 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
     void DatabaseBackupService.flushPendingSync([
       'hamyar_projects',
       'system_admin_projects',
+      'system_admin_access',
       'system_admin_organizations',
       'system_admin_users',
       'hamyar_hr_personnel',
@@ -4145,27 +4437,125 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
       coefficient: Number(ch.multiplier || 1),
     }));
 
-    const calendarLabel = newContract.calendarConfig
-      ? `تقویم کارگاهی (${newContract.calendarConfig.workingDays.length} روز کاری در هفته - روزانه ${newContract.calendarConfig.dailyWorkHours} ساعت)`
-      : (editingProject?.calendar || initialFormState.calendar);
+    const calendarLabel =
+      isEditing && advancedExtras?.preserveCalendar
+        ? (editingProject?.calendar ?? initialFormState.calendar)
+        : newContract.calendarConfig
+          ? `تقویم کارگاهی (${newContract.calendarConfig.workingDays.length} روز کاری در هفته - روزانه ${newContract.calendarConfig.dailyWorkHours} ساعت${newContract.calendarConfig.useIranianHolidays ? ' - با تعطیلات رسمی شمسی' : ''})`
+          : (editingProject?.calendar || initialFormState.calendar);
 
-    const cpmReadyMapping = calculateCpmNetwork(
-      syncedMapping || [],
-      newContract.startDate || '1404/01/01',
-      newContract.initialEndDate || '1404/12/29',
-      true
+    const wizDayMap: Record<string, string> = {
+      SAT: 'Sat',
+      SUN: 'Sun',
+      MON: 'Mon',
+      TUE: 'Tue',
+      WED: 'Wed',
+      THU: 'Thu',
+      FRI: 'Fri',
+    };
+    const cpmCalendarOptions = newContract.calendarConfig
+      ? {
+          workingDays: (newContract.calendarConfig.workingDays || []).map(
+            (d) => wizDayMap[String(d).toUpperCase()] || d
+          ),
+          dailyWorkHours: Number(newContract.calendarConfig.dailyWorkHours) || 8,
+          useIranianHolidays: newContract.calendarConfig.useIranianHolidays !== false,
+          holidays: newContract.calendarConfig.holidays,
+        }
+      : undefined;
+
+    // applyDatesToBaseline: false so user-defined / MSP-imported baseline dates are never silently overwritten
+    const shouldPreserveWbs = Boolean(isEditing && advancedExtras?.preserveWbsMapping);
+    const cpmReadyMapping = shouldPreserveWbs
+      ? (editingProject?.wbsScheduleMapping || editingProject?.cbsMapping || [])
+      : calculateCpmNetwork(
+          syncedMapping || [],
+          newContract.startDate || '1404/01/01',
+          newContract.initialEndDate || '1404/12/29',
+          false,
+          cpmCalendarOptions
+        );
+
+    const shouldPreserveExistingEstimate = Boolean(
+      isEditing && (advancedExtras?.preserveExistingEstimate || advancedExtras?.preserveBoqEstimate)
     );
 
     const normalizedEstimates: EstimateItem[] = (estimateItemsForTechOffice || []).map((item: any, idx: number) => ({
       ...item,
       id: item.id || `est_${targetProjectId}_${idx + 1}`,
       projectId: targetProjectId,
+      originalContractQty:
+        item.originalContractQty !== undefined ? Number(item.originalContractQty) : Number(item.quantity || 0),
+      isContractBaseline: item.isContractBaseline !== undefined ? Boolean(item.isContractBaseline) : true,
       status: WorkflowStatus.APPROVED_BY_EMPLOYER,
       isFinalFrozen: true
     }));
 
     const mappedWarranties: ContractWarranty[] = advancedExtras?.warranties || [];
     const baseState = editingProject || initialFormState;
+
+    const resolveOptionalEditNum = (
+      rawVal: number | string | undefined,
+      baseVal: number | undefined,
+      newDefault: number,
+    ): number | undefined => {
+      if (rawVal !== undefined && rawVal !== '' && !Number.isNaN(Number(rawVal))) {
+        return Number(rawVal);
+      }
+      if (isEditing) {
+        return baseVal;
+      }
+      return newDefault;
+    };
+
+    const resolvedAdvancePaymentPercent = resolveOptionalEditNum(
+      advancedExtras?.rawAdvancePaymentPercent,
+      baseState.advancePaymentPercent,
+      Number(newContract.advancePaymentPercent ?? 15),
+    );
+    const resolvedAdvanceDeductionPercent = resolveOptionalEditNum(
+      advancedExtras?.rawAdvancePaymentDeductionPercent,
+      baseState.advancePaymentDeductionPercent,
+      Number(
+        advancedExtras?.cbsDetails?.advancePaymentDeductionPercent ??
+          newContract.advancePaymentDeductionPercent ??
+          newContract.advancePaymentPercent ??
+          0
+      ),
+    );
+    const resolvedGoodPerformanceRetentionPercent = resolveOptionalEditNum(
+      advancedExtras?.rawGoodPerformanceRetentionPercent,
+      baseState.goodPerformanceRetentionPercent,
+      Number(newContract.goodPerformanceRetentionPercent ?? 10),
+    );
+    const resolvedInsurancePercent = resolveOptionalEditNum(
+      advancedExtras?.rawInsurancePercent,
+      baseState.insurancePercent,
+      Number(newContract.insurancePercent ?? 5),
+    );
+    const resolvedTaxPercent = newContract.isTaxExempt
+      ? 0
+      : resolveOptionalEditNum(
+          advancedExtras?.rawTaxPercent,
+          baseState.taxPercent,
+          Number(newContract.taxPercent ?? 3),
+        );
+    const resolvedMaterialsOnSitePercent = Math.max(
+      0,
+      Math.min(
+        100,
+        resolveOptionalEditNum(
+          advancedExtras?.rawMaterialsOnSitePercent,
+          baseState.materialsOnSitePercent,
+          Number((newContract as any).materialsOnSitePercent ?? 70),
+        ),
+      ),
+    );
+    const resolvedGuaranteePeriodMonths = resolveOptionalEditNum(
+      advancedExtras?.rawGuaranteePeriodMonths,
+      baseState.guaranteePeriodMonths,
+      Number(advancedExtras?.guaranteePeriodMonths ?? newContract.guaranteePeriodMonths ?? 12),
+    );
 
     const wizardSaveTs = Date.now();
     const savedProjectObj: Project = {
@@ -4174,78 +4564,174 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
       title: newContract.title,
       contractNumber: newContract.number,
       contractType: mappedContractType,
-      projectType: advancedExtras?.projectType || baseState.projectType || 'EPC',
+      projectType: isEditing
+        ? (advancedExtras?.projectType ?? baseState.projectType ?? '')
+        : (advancedExtras?.projectType || baseState.projectType || 'EPC'),
       employerName: newContract.employer,
       contractorName: newContract.contractor,
-      consultantName: newContract.consultant || 'مهندسین مشاور',
-      employerOrgId: newContract.employerOrgId || baseState.employerOrgId,
-      contractorOrgId: newContract.contractorOrgId || baseState.contractorOrgId,
-      consultantOrgId: newContract.consultantOrgId || baseState.consultantOrgId,
-      location: advancedExtras?.location || baseState.location,
+      consultantName: isEditing
+        ? (newContract.consultant ?? '')
+        : (newContract.consultant || 'مهندسین مشاور'),
+      employerOrgId: newContract.employerOrgId || '',
+      contractorOrgId: newContract.contractorOrgId || '',
+      consultantOrgId: newContract.consultantOrgId || '',
+      location: advancedExtras?.location ?? baseState.location,
       startDate: newContract.startDate,
       endDate: newContract.initialEndDate,
-      issueDate: advancedExtras?.issueDate || newContract.issueDate || newContract.startDate,
-      siteDeliveryDate: advancedExtras?.siteDeliveryDate || newContract.startDate,
+      issueDate: isEditing
+        ? (advancedExtras?.issueDate ?? baseState.issueDate ?? '')
+        : (advancedExtras?.issueDate || newContract.issueDate || newContract.startDate),
+      siteDeliveryDate: isEditing
+        ? (advancedExtras?.siteDeliveryDate ?? baseState.siteDeliveryDate ?? '')
+        : (advancedExtras?.siteDeliveryDate || newContract.startDate),
+      guaranteePeriodMonths: resolvedGuaranteePeriodMonths,
+      paymentTerms:
+        advancedExtras?.paymentTerms !== undefined
+          ? advancedExtras.paymentTerms
+          : (newContract.paymentTerms ?? baseState.paymentTerms),
       initialBudget: Number(newContract.initialAmount || 0),
-      baseBudget: Number(newContract.baseBudgetAmount || newContract.initialAmount || 0),
+      baseBudget:
+        isEditing && advancedExtras?.preserveBaseBudget
+          ? baseState.baseBudget
+          : Number(newContract.baseBudgetAmount || newContract.initialAmount || 0),
       currency: newContract.currency || 'ریال',
       calendar: calendarLabel,
+      calendarConfig:
+        isEditing && advancedExtras?.preserveCalendar
+          ? baseState.calendarConfig
+          : (newContract.calendarConfig || baseState.calendarConfig),
+      adjustmentBaseQuarter:
+        advancedExtras !== undefined
+          ? advancedExtras.adjustmentBaseQuarter
+          : (newContract.adjustmentBaseQuarter ?? baseState.adjustmentBaseQuarter),
+      adjustmentBaseYear:
+        advancedExtras !== undefined
+          ? advancedExtras.adjustmentBaseYear
+          : (newContract.adjustmentBaseYear ?? baseState.adjustmentBaseYear),
+      bidSubmissionDate:
+        advancedExtras !== undefined
+          ? advancedExtras.bidSubmissionDate
+          : (newContract.bidSubmissionDate ?? baseState.bidSubmissionDate),
       status: advancedExtras?.status || baseState.status || 'ACTIVE',
-      advancePaymentPercent: Number(newContract.advancePaymentPercent ?? 15),
-      advancePaymentAmount: Number(newContract.advancePaymentAmount ?? Math.round((Number(newContract.initialAmount || 0) * Number(newContract.advancePaymentPercent ?? 15)) / 100)),
-      advancePaymentDeductionPercent: Number(
-        advancedExtras?.cbsDetails?.advancePaymentDeductionPercent ??
-          newContract.advancePaymentDeductionPercent ??
-          newContract.advancePaymentPercent ??
-          0
+      advancePaymentPercent: resolvedAdvancePaymentPercent,
+      advancePaymentAmount: Number(
+        newContract.advancePaymentAmount ??
+          Math.round((Number(newContract.initialAmount || 0) * Number(resolvedAdvancePaymentPercent ?? 0)) / 100)
       ),
-      performanceBondPercent: Number(newContract.goodPerformanceRetentionPercent ?? 10),
-      goodPerformanceRetentionPercent: Number(newContract.goodPerformanceRetentionPercent ?? 10),
-      insurancePercent: Number(newContract.insurancePercent ?? 5),
-      taxPercent: Number(newContract.taxPercent ?? 3),
+      advancePaymentDeductionPercent: resolvedAdvanceDeductionPercent,
+      // Keep Article 34 performanceBondPercent independent from Article 35 goodPerformanceRetentionPercent
+      performanceBondPercent: isEditing
+        ? baseState.performanceBondPercent
+        : (baseState.performanceBondPercent ?? 5),
+      goodPerformanceRetentionPercent: resolvedGoodPerformanceRetentionPercent,
+      insurancePercent: resolvedInsurancePercent,
+      taxPercent: resolvedTaxPercent,
       isTaxExempt: Boolean(newContract.isTaxExempt),
-      includeVat: Boolean(advancedExtras?.cbsDetails?.includeVat ?? newContract.includeVat ?? true),
+      includeVat: Boolean(
+        advancedExtras?.cbsDetails !== undefined
+          ? advancedExtras.cbsDetails.includeVat
+          : (newContract.includeVat ?? (isEditing ? baseState.includeVat : true))
+      ),
       vatPercent: Number(advancedExtras?.cbsDetails?.vatPercent ?? newContract.vatPercent ?? 10),
-      adjustmentPeriod: newContract.adjustmentPeriod || baseState.adjustmentPeriod,
-      cbsTerms: advancedExtras?.cbsDetails
-        ? {
-            isAdjustable: advancedExtras.cbsDetails.isAdjustable,
-            adjustmentIndexType: advancedExtras.cbsDetails.adjustmentIndexType,
-            maxVariationCeilingPercent: baseState.cbsTerms?.maxVariationCeilingPercent ?? 25,
-          }
-        : baseState.cbsTerms,
+      materialsOnSitePercent: resolvedMaterialsOnSitePercent,
+      adjustmentPeriod:
+        isEditing && advancedExtras?.preserveAdjustmentPeriod
+          ? baseState.adjustmentPeriod
+          : (newContract.adjustmentPeriod || baseState.adjustmentPeriod),
+      cbsTerms:
+        mappedContractType === 'CBS' && advancedExtras?.cbsDetails
+          ? {
+              ...(baseState.cbsTerms || {}),
+              isAdjustable: advancedExtras.cbsDetails.isAdjustable,
+              adjustmentIndexType: advancedExtras.cbsDetails.adjustmentIndexType,
+              maxVariationCeilingPercent: Number(
+                advancedExtras.cbsDetails.maxVariationCeilingPercent ??
+                  baseState.cbsTerms?.maxVariationCeilingPercent ??
+                  20
+              ),
+              adjustmentFormulaNotes: advancedExtras.cbsDetails.adjustmentFormulaNotes,
+              engineeringInsurancePercent: advancedExtras.cbsDetails.engineeringInsurancePercent,
+              procurementInsurancePercent: advancedExtras.cbsDetails.procurementInsurancePercent,
+              constructionInsurancePercent: advancedExtras.cbsDetails.constructionInsurancePercent,
+              liquidatedDamagesCapPercent: advancedExtras.cbsDetails.liquidatedDamagesCapPercent,
+              hasForeignCurrencyPortion: advancedExtras.cbsDetails.hasForeignCurrencyPortion,
+              foreignCurrencyCode: advancedExtras.cbsDetails.foreignCurrencyCode,
+              baseExchangeRate: advancedExtras.cbsDetails.baseExchangeRate,
+            }
+          : baseState.cbsTerms,
+      lumpSumTerms:
+        mappedContractType === 'LUMP_SUM' && advancedExtras?.lumpSumDetails
+          ? {
+              ...(baseState.lumpSumTerms || {}),
+              variationValuationBasis: advancedExtras.lumpSumDetails.variationValuationBasis,
+              variationReferencePriceList: advancedExtras.lumpSumDetails.variationReferencePriceList,
+              variationPlusMinusPercent: Number(advancedExtras.lumpSumDetails.variationPlusMinusPercent || 0),
+              maxVariationCeilingPercent: Number(advancedExtras.lumpSumDetails.maxVariationCeilingPercent ?? 10),
+              adjustmentType: advancedExtras.lumpSumDetails.adjustmentType,
+            }
+          : baseState.lumpSumTerms,
+      unitPriceTerms:
+        mappedContractType === 'فهرست بهایی' && advancedExtras?.unitPriceDetails
+          ? {
+              ...(baseState.unitPriceTerms || {}),
+              ...advancedExtras.unitPriceDetails,
+            }
+          : baseState.unitPriceTerms,
       warranties: mappedWarranties,
       revisions: advancedExtras?.revisions || baseState.revisions || [],
       attachmentsList: advancedExtras?.attachments || baseState.attachmentsList || [],
       notesList: advancedExtras?.notes || baseState.notesList || [],
-      priceLists: advancedExtras?.priceLists && advancedExtras.priceLists.length > 0
-        ? advancedExtras.priceLists
-        : baseState.priceLists,
+      priceLists:
+        advancedExtras?.priceLists !== undefined
+          ? advancedExtras.priceLists
+          : baseState.priceLists,
       coefficients: {
-        ...baseState.coefficients,
+        ...(generalCoeffs.length > 0
+          ? {
+              regional: 1,
+              overhead: 1,
+              contractor: 1,
+              equipment: 1,
+              others: 1,
+            }
+          : baseState.coefficients),
         generalCoefficients: generalCoeffs,
-        chapterCoefficients: mappedChapterCoeffs.length > 0 ? mappedChapterCoeffs : (baseState.coefficients?.chapterCoefficients || [])
+        chapterCoefficients:
+          advancedExtras?.chapterCoefficients !== undefined
+            ? mappedChapterCoeffs
+            : (baseState.coefficients?.chapterCoefficients || [])
       },
-      costPlusTerms: advancedExtras?.costPlusDetails
-        ? {
-            ...(baseState.costPlusTerms || initialFormState.costPlusTerms!),
-            feeModel: advancedExtras.costPlusDetails.feeModel,
-            baseManagementFeePercent: Number(newContract.managementFeePercent ?? 12),
-            materialsFeePercent: Number(advancedExtras.costPlusDetails.materialsFeePercent ?? newContract.managementFeePercent ?? 10),
-            laborSubcontractorFeePercent: Number(advancedExtras.costPlusDetails.laborFeePercent ?? newContract.managementFeePercent ?? 15),
-            machineryEquipmentFeePercent: Number(advancedExtras.costPlusDetails.machineryFeePercent ?? newContract.managementFeePercent ?? 8),
-            revolvingFundAmount: Number(advancedExtras.costPlusDetails.revolvingFundAmount || 0)
-          }
-        : {
-            ...(baseState.costPlusTerms || initialFormState.costPlusTerms!),
-            baseManagementFeePercent: Number(newContract.managementFeePercent ?? 12),
-            materialsFeePercent: Number(newContract.managementFeePercent ?? 12),
-            laborSubcontractorFeePercent: Number(newContract.managementFeePercent ?? 12),
-            machineryEquipmentFeePercent: Number(newContract.managementFeePercent ?? 12),
-          },
-      wbsScheduleMapping: cpmReadyMapping,
-      cbsMapping: cpmReadyMapping,
-      boqEstimateItems: normalizedEstimates.length > 0 ? normalizedEstimates : (baseState.boqEstimateItems || []),
+      costPlusTerms:
+        mappedContractType === 'COST_PLUS'
+          ? advancedExtras?.costPlusDetails
+            ? {
+                ...(baseState.costPlusTerms || initialFormState.costPlusTerms!),
+                feeModel: advancedExtras.costPlusDetails.feeModel,
+                baseManagementFeePercent: Number(newContract.managementFeePercent ?? baseState.costPlusTerms?.baseManagementFeePercent ?? 0),
+                materialsFeePercent: Number(advancedExtras.costPlusDetails.materialsFeePercent ?? newContract.managementFeePercent ?? 0),
+                laborSubcontractorFeePercent: Number(advancedExtras.costPlusDetails.laborFeePercent ?? newContract.managementFeePercent ?? 0),
+                machineryEquipmentFeePercent: Number(advancedExtras.costPlusDetails.machineryFeePercent ?? newContract.managementFeePercent ?? 0),
+                fixedMonthlyFeeAmount: Number(advancedExtras.costPlusDetails.fixedMonthlyFeeAmount || 0) || undefined,
+                revolvingFundAmount: Number(advancedExtras.costPlusDetails.revolvingFundAmount || 0),
+                gmpCeiling: Number(advancedExtras.costPlusDetails.gmpCeiling || 0) || undefined,
+              }
+            : {
+                ...(baseState.costPlusTerms || initialFormState.costPlusTerms!),
+                baseManagementFeePercent: Number(newContract.managementFeePercent ?? 12),
+                materialsFeePercent: Number(newContract.managementFeePercent ?? 12),
+                laborSubcontractorFeePercent: Number(newContract.managementFeePercent ?? 12),
+                machineryEquipmentFeePercent: Number(newContract.managementFeePercent ?? 12),
+              }
+          : baseState.costPlusTerms,
+      wbsScheduleMapping: shouldPreserveWbs ? baseState.wbsScheduleMapping : cpmReadyMapping,
+      cbsMapping: shouldPreserveWbs
+        ? baseState.cbsMapping
+        : mappedContractType === 'CBS' && advancedExtras?.financialCbsMapping?.length
+          ? advancedExtras.financialCbsMapping
+          : cpmReadyMapping,
+      boqEstimateItems: shouldPreserveExistingEstimate
+        ? baseState.boqEstimateItems
+        : (normalizedEstimates.length > 0 ? normalizedEstimates : (baseState.boqEstimateItems || [])),
       createdAt: (baseState as any).createdAt || wizardSaveTs,
       updatedAt: wizardSaveTs,
       createdByUserId: baseState.createdByUserId || currentUser?.id || 'admin',
@@ -4259,13 +4745,269 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
           user: currentUser?.username || 'مدیر پروژه',
           action: isEditing ? 'UPDATE_CONTRACT' : 'CREATE_CONTRACT',
           details: `قرارداد «${newContract.title}» (${newContract.number}) ${isEditing ? 'بروزرسانی' : 'ثبت'} و همگام‌سازی شد.`,
-          date: new Date().toLocaleDateString('fa-IR')
+          date: getTodayShamsi()
         },
         ...(baseState.auditLogsList || [])
       ]
     };
 
-    // 1. Save to Projects list (reading latest localStorage first to avoid stale closure overwrites) & select as active project
+    const resolvedFinancialCbsMapping =
+      mappedContractType === 'CBS' && advancedExtras?.financialCbsMapping?.length
+        ? advancedExtras.financialCbsMapping
+        : cpmReadyMapping;
+
+    const syncPayload: NonNullable<ContractChangeRequest['proposedSyncPayload']> = {
+      cbsContract: {
+        ...newContract,
+        cbsMapping: resolvedFinancialCbsMapping,
+        projectId: targetProjectId,
+      },
+      syncedMapping: cpmReadyMapping,
+      financialCbsMapping:
+        mappedContractType === 'CBS' && advancedExtras?.financialCbsMapping?.length
+          ? advancedExtras.financialCbsMapping
+          : undefined,
+      normalizedEstimates,
+      planningActivities: planningActivitiesForSchedule || [],
+      preserveExistingEstimate: shouldPreserveExistingEstimate,
+    };
+
+    const isAdminActor = DocumentCascadeService.isSystemAdminUser(currentUser);
+    const actorDisplayName = currentUser?.fullName || currentUser?.username || 'مدیر پروژه';
+
+    // GOVERNANCE CHECK 1: Editing an ALREADY-APPROVED contract by a non-System-Admin
+    // -> Never overwrite live contract; compute exact field-level diffs and collect reason for System Admin approval.
+    if (isEditing && editingProject && !isAdminActor && ContractGovernanceService.isProjectApproved(editingProject)) {
+      const existingPendingEdit = ContractGovernanceService.getPendingRequestForProject(editingProject.id, 'EDIT');
+      if (existingPendingEdit) {
+        showToast(
+          'برای این قرارداد هم‌اکنون یک درخواست ویرایش در انتظار بررسی مدیر کل ثبت شده است. تا تعیین تکلیف آن امکان ثبت درخواست جدید نیست.',
+          'warning'
+        );
+        setIsSmartWizardOpen(false);
+        setEditingProject(null);
+        return;
+      }
+
+      const diffs = ContractGovernanceService.computeProjectDiff(editingProject, savedProjectObj);
+      if (diffs.length === 0) {
+        showToast('هیچ تغییری نسبت به نسخه فعلی قرارداد ایجاد نشده است.', 'warning');
+        setIsSmartWizardOpen(false);
+        setEditingProject(null);
+        return;
+      }
+
+      setPendingEditRequestDraft({
+        liveProject: editingProject,
+        proposedProject: {
+          ...savedProjectObj,
+          approvalStatus: 'APPROVED',
+          approvedBy: editingProject.approvedBy,
+          approvedAt: editingProject.approvedAt,
+          approvedShamsiDate: editingProject.approvedShamsiDate,
+        },
+        diffs,
+        syncPayload,
+      });
+      setIsSmartWizardOpen(false);
+      setEditingProject(null);
+      return;
+    }
+
+    // GOVERNANCE CHECK 2: Creating a NEW contract (or fixing an unapproved draft) by a non-System-Admin
+    // -> Hold in PENDING_APPROVAL status until System Admin approves execution start.
+    if (!isAdminActor) {
+      const pendingProjectObj: Project = {
+        ...savedProjectObj,
+        status: 'REGISTERED',
+        approvalStatus: 'PENDING_APPROVAL',
+        submittedForApprovalAt: wizardSaveTs,
+        submittedForApprovalBy: actorDisplayName,
+        rejectionReason: undefined,
+      };
+
+      let latestProjectsList = projects;
+      try {
+        const latestRaw = localStorage.getItem('hamyar_projects');
+        if (latestRaw) {
+          const parsedLatest = JSON.parse(latestRaw);
+          if (Array.isArray(parsedLatest)) latestProjectsList = parsedLatest;
+        }
+      } catch {}
+
+      const updatedProjects = isEditing
+        ? latestProjectsList.map((p) => (String(p.id).trim() === targetProjectId ? pendingProjectObj : p))
+        : [pendingProjectObj, ...latestProjectsList];
+      setProjects(updatedProjects);
+      localStorage.setItem('hamyar_projects', JSON.stringify(updatedProjects));
+
+      // Register as REGISTERED (awaiting admin activation) in SystemAdminService
+      try {
+        SystemAdminService.saveProject({
+          id: targetProjectId,
+          name: pendingProjectObj.title,
+          code: pendingProjectObj.contractNumber || '',
+          isActive: false,
+          status: 'REGISTERED',
+          employerName: pendingProjectObj.employerName,
+          consultantName: pendingProjectObj.consultantName,
+          contractorName: pendingProjectObj.contractorName,
+          employerOrgId: pendingProjectObj.employerOrgId,
+          consultantOrgId: pendingProjectObj.consultantOrgId,
+          contractorOrgId: pendingProjectObj.contractorOrgId,
+          createdByUsername: pendingProjectObj.createdByUsername,
+          createdByRole: pendingProjectObj.createdByRole,
+          createdByJobLevel: pendingProjectObj.createdByJobLevel,
+          removeUnselected: isEditing,
+        } as any);
+      } catch (e) {
+        console.error('Error registering pending project:', e);
+      }
+
+      const diffs = isEditing && editingProject
+        ? ContractGovernanceService.computeProjectDiff(editingProject, pendingProjectObj)
+        : [];
+      ContractGovernanceService.appendAuditRecord({
+        projectId: targetProjectId,
+        contractNumber: pendingProjectObj.contractNumber || `PRJ-${targetProjectId}`,
+        projectTitle: pendingProjectObj.title,
+        eventType: 'CONTRACT_CREATED_PENDING',
+        actorUsername: currentUser?.username || 'user',
+        actorName: actorDisplayName,
+        actorRole: currentUser?.jobTitle || currentUser?.jobLevel || currentUser?.role,
+        summary: isEditing
+          ? `پیش‌نویس قرارداد اصلاح و مجدداً جهت تأیید شروع به مدیر کل سیستم ارسال شد.`
+          : `قرارداد جدید ثبت و جهت تأیید نهایی و ابلاغ شروع به کارتابل مدیر کل سیستم ارسال شد.`,
+        diffs,
+      });
+
+      ContractGovernanceService.notifySystemAdmins({
+        actor: currentUser,
+        project: pendingProjectObj,
+        documentTitle: `درخواست تأیید نهایی و شروع قرارداد — ${pendingProjectObj.title}`,
+        message: `${actorDisplayName} قرارداد «${pendingProjectObj.title}» (${pendingProjectObj.contractNumber || targetProjectId}) را ثبت کرد و منتظر تأیید نهایی مدیر کل برای شروع عملیات است.`,
+        priority: 'HIGH',
+      });
+
+      window.dispatchEvent(new Event('projects-updated'));
+      window.dispatchEvent(new Event('storage'));
+      void DatabaseBackupService.flushPendingSync([
+        'hamyar_projects',
+        'system_admin_projects',
+        'system_admin_access',
+        'hamyar_cbs_contracts',
+        'hamyar_cbs_nodes',
+      ]);
+      setIsSmartWizardOpen(false);
+      setEditingProject(null);
+      showToast(
+        `قرارداد «${pendingProjectObj.title}» ثبت شد و جهت تأیید نهایی و ابلاغ شروع به کارتابل مدیر کل سیستم ارسال گردید.`,
+        'success'
+      );
+      return;
+    }
+
+    // SYSTEM_ADMIN DIRECT CREATE OR DIRECT EDIT: Auto-approve + full downstream sync + exact diff audit log
+    const adminApprovedProjectObj: Project = {
+      ...savedProjectObj,
+      approvalStatus: 'APPROVED',
+      approvedBy: savedProjectObj.approvedBy || actorDisplayName,
+      approvedAt: savedProjectObj.approvedAt || wizardSaveTs,
+      approvedShamsiDate: savedProjectObj.approvedShamsiDate || getTodayShamsi(),
+      rejectionReason: undefined,
+    };
+
+    const directEditDiffs =
+      isEditing && editingProject
+        ? ContractGovernanceService.computeProjectDiff(editingProject, adminApprovedProjectObj)
+        : [];
+    const hasWbsOrBoqDiff =
+      !isEditing || directEditDiffs.some((d) => d.section === 'WBS_ESTIMATE');
+
+    persistAndSyncApprovedProject(adminApprovedProjectObj, isEditing, syncPayload, {
+      syncWbsAndPlanning: hasWbsOrBoqDiff,
+    });
+
+    if (isEditing && directEditDiffs.length > 0) {
+      ContractGovernanceService.appendAuditRecord({
+        projectId: targetProjectId,
+        contractNumber: adminApprovedProjectObj.contractNumber || `PRJ-${targetProjectId}`,
+        projectTitle: adminApprovedProjectObj.title,
+        eventType: 'DIRECT_EDIT',
+        actorUsername: currentUser?.username || 'admin',
+        actorName: actorDisplayName,
+        actorRole: 'مدیر کل سیستم',
+        reviewedByName: actorDisplayName,
+        summary: `ویرایش مستقیم قرارداد توسط مدیر کل سیستم (${directEditDiffs.length.toLocaleString('fa-IR')} مورد تغییر).`,
+        diffs: directEditDiffs,
+      });
+    } else if (!isEditing) {
+      ContractGovernanceService.appendAuditRecord({
+        projectId: targetProjectId,
+        contractNumber: adminApprovedProjectObj.contractNumber || `PRJ-${targetProjectId}`,
+        projectTitle: adminApprovedProjectObj.title,
+        eventType: 'CONTRACT_APPROVED',
+        actorUsername: currentUser?.username || 'admin',
+        actorName: actorDisplayName,
+        actorRole: 'مدیر کل سیستم',
+        reviewedByName: actorDisplayName,
+        summary: `قرارداد جدید مستقیماً توسط مدیر کل سیستم ثبت، تأیید نهایی و ابلاغ شد.`,
+        diffs: [],
+      });
+    }
+
+    setIsSmartWizardOpen(false);
+    setEditingProject(null);
+    showToast(
+      isEditing
+        ? `تغییرات پیمان «${adminApprovedProjectObj.title}» ذخیره و در تاریخچه حسابرسی ثبت شد.`
+        : `پیمان «${adminApprovedProjectObj.title}» ثبت، تأیید و برای شروع عملیات ابلاغ شد.`,
+      'success'
+    );
+  };
+
+  // Shared helper that persists an approved contract & synchronizes downstream modules safely
+  const persistAndSyncApprovedProject = (
+    approvedProjectObj: Project,
+    isEditing: boolean,
+    syncPayload?: ContractChangeRequest['proposedSyncPayload'],
+    options?: { syncWbsAndPlanning?: boolean }
+  ) => {
+    const targetProjectId = String(approvedProjectObj.id).trim();
+    const mapping =
+      syncPayload?.syncedMapping ||
+      approvedProjectObj.wbsScheduleMapping ||
+      approvedProjectObj.cbsMapping ||
+      [];
+    const cbsFinancialMapping =
+      syncPayload?.financialCbsMapping && syncPayload.financialCbsMapping.length > 0
+        ? syncPayload.financialCbsMapping
+        : approvedProjectObj.contractType === 'CBS' &&
+            approvedProjectObj.cbsMapping &&
+            approvedProjectObj.cbsMapping.length > 0
+          ? approvedProjectObj.cbsMapping
+          : mapping;
+    const normalizedEstimates =
+      syncPayload?.normalizedEstimates || approvedProjectObj.boqEstimateItems || [];
+    const shouldPreserveExistingEstimate = Boolean(syncPayload?.preserveExistingEstimate);
+
+    // Check if the project already has existing planning activities so non-WBS edits never clobber live progress
+    let hasExistingPlanningActs = false;
+    try {
+      const existingPlanRaw = localStorage.getItem('hamyar_planning_activities');
+      if (existingPlanRaw) {
+        const parsedPlan = JSON.parse(existingPlanRaw);
+        if (Array.isArray(parsedPlan)) {
+          hasExistingPlanningActs = parsedPlan.some(
+            (a: any) => String(a?.projectId || '').trim() === targetProjectId
+          );
+        }
+      }
+    } catch {}
+    const shouldForceWbsAndPlanning =
+      !isEditing || !hasExistingPlanningActs || options?.syncWbsAndPlanning !== false;
+
+    // 1. Save to Projects list (reading latest localStorage first to avoid stale closure overwrites)
     let latestProjectsList = projects;
     try {
       const latestRaw = localStorage.getItem('hamyar_projects');
@@ -4276,23 +5018,27 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
         }
       }
     } catch {}
-    const updatedProjects = isEditing
-      ? latestProjectsList.map((p) => (String(p.id).trim() === targetProjectId ? savedProjectObj : p))
-      : [savedProjectObj, ...latestProjectsList];
+    const existsInList = latestProjectsList.some((p) => String(p.id).trim() === targetProjectId);
+    const updatedProjects =
+      isEditing || existsInList
+        ? latestProjectsList.map((p) => (String(p.id).trim() === targetProjectId ? approvedProjectObj : p))
+        : [approvedProjectObj, ...latestProjectsList];
     setProjects(updatedProjects);
     localStorage.setItem('hamyar_projects', JSON.stringify(updatedProjects));
     localStorage.setItem('hamyar_selected_project_id', targetProjectId);
     localStorage.setItem('hamyar_active_project_id', targetProjectId);
 
-    // 2. Sync CBS / WBS Nodes using savedProjectObj directly
-    syncProjectMappingToCbsNodes(savedProjectObj, {
-      overrideMapping: cpmReadyMapping,
-      dispatchEvents: true,
-      actorName: currentUser?.fullName || currentUser?.username || 'مدیر پروژه',
-    });
+    // 2. Sync CBS Nodes from financial CBS tree (NOT schedule WBS!)
+    if (shouldForceWbsAndPlanning) {
+      syncProjectMappingToCbsNodes(approvedProjectObj, {
+        overrideMapping: cbsFinancialMapping,
+        dispatchEvents: true,
+        actorName: currentUser?.fullName || currentUser?.username || 'مدیر کل سیستم',
+      });
+    }
 
-    // 3. Sync Technical Office Estimates (only overwrite project estimates when wizard provides estimate rows)
-    if (normalizedEstimates.length > 0) {
+    // 3. Sync Technical Office Estimates (only when WBS/BOQ changed and not preserving existing estimates)
+    if (shouldForceWbsAndPlanning && normalizedEstimates.length > 0 && !shouldPreserveExistingEstimate) {
       try {
         const existingEstimatesRaw = localStorage.getItem('hamyar_estimates');
         const existingEstimates = existingEstimatesRaw ? JSON.parse(existingEstimatesRaw) : [];
@@ -4302,64 +5048,84 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
         localStorage.setItem('hamyar_estimates', JSON.stringify([...normalizedEstimates, ...cleanEstimates]));
         window.dispatchEvent(new CustomEvent('estimates-updated', { detail: { projectId: targetProjectId } }));
       } catch (e) {
-        console.error('Error syncing estimates from wizard:', e);
+        console.error('Error syncing estimates:', e);
       }
     }
 
-    // 4. Sync Baseline Schedule Activities (hamyar_planning_activities)
-    try {
-      const storedActs = JSON.parse(localStorage.getItem('hamyar_planning_activities') || '[]');
-      const otherActs = Array.isArray(storedActs)
-        ? storedActs.filter((a: any) => String(a.projectId).trim() !== targetProjectId)
-        : [];
-      const actsWithProjId = (planningActivitiesForSchedule || []).map((a: any) => ({
-        ...a,
-        projectId: targetProjectId
-      }));
-      localStorage.setItem('hamyar_planning_activities', JSON.stringify([...otherActs, ...actsWithProjId]));
-      window.dispatchEvent(new CustomEvent('planning-activities-updated', {
-        detail: { projectId: targetProjectId, activities: actsWithProjId }
-      }));
-    } catch (e) {
-      console.error('Error syncing planning activities from wizard:', e);
+    // 4. Sync Baseline Schedule Activities (preserve existing progress when editing non-WBS contract fields)
+    if (shouldForceWbsAndPlanning && syncPayload?.planningActivities) {
+      try {
+        const storedActs = JSON.parse(localStorage.getItem('hamyar_planning_activities') || '[]');
+        const existingProjActsMap = new Map<string, any>();
+        if (Array.isArray(storedActs)) {
+          storedActs.forEach((a: any) => {
+            if (String(a?.projectId || '').trim() === targetProjectId) {
+              const key = String(a.wbsCode || a.activityId || a.id || '').trim();
+              if (key) existingProjActsMap.set(key, a);
+            }
+          });
+        }
+        const otherActs = Array.isArray(storedActs)
+          ? storedActs.filter((a: any) => String(a.projectId).trim() !== targetProjectId)
+          : [];
+        const actsWithProjId = (syncPayload.planningActivities || []).map((a: any) => {
+          const key = String(a.wbsCode || a.activityId || a.id || '').trim();
+          const prevAct = key ? existingProjActsMap.get(key) : undefined;
+          return {
+            ...a,
+            projectId: targetProjectId,
+            actualProgress:
+              prevAct && Number(prevAct.actualProgress || 0) > 0 && !Number(a.actualProgress || 0)
+                ? prevAct.actualProgress
+                : a.actualProgress,
+          };
+        });
+        localStorage.setItem('hamyar_planning_activities', JSON.stringify([...otherActs, ...actsWithProjId]));
+        window.dispatchEvent(
+          new CustomEvent('planning-activities-updated', {
+            detail: { projectId: targetProjectId, activities: actsWithProjId },
+          })
+        );
+      } catch (e) {
+        console.error('Error syncing planning activities:', e);
+      }
     }
 
     // 5. Sync with hamyar_cbs_contracts
-    try {
-      const savedContracts = JSON.parse(localStorage.getItem('hamyar_cbs_contracts') || '[]');
-      const contractWithProjId: CbsContract = {
-        ...newContract,
-        cbsMapping: cpmReadyMapping,
-        projectId: targetProjectId
-      };
-      const cleanContracts = Array.isArray(savedContracts)
-        ? savedContracts.filter((c: any) => String(c.projectId).trim() !== targetProjectId)
-        : [];
-      localStorage.setItem(
-        'hamyar_cbs_contracts',
-        JSON.stringify([contractWithProjId, ...cleanContracts])
-      );
-    } catch (e) {
-      console.error('Error syncing cbs_contracts from wizard:', e);
+    if (syncPayload?.cbsContract) {
+      try {
+        const savedContracts = JSON.parse(localStorage.getItem('hamyar_cbs_contracts') || '[]');
+        const contractWithProjId: CbsContract = {
+          ...syncPayload.cbsContract,
+          cbsMapping: mapping,
+          projectId: targetProjectId,
+        };
+        const cleanContracts = Array.isArray(savedContracts)
+          ? savedContracts.filter((c: any) => String(c.projectId).trim() !== targetProjectId)
+          : [];
+        localStorage.setItem('hamyar_cbs_contracts', JSON.stringify([contractWithProjId, ...cleanContracts]));
+      } catch (e) {
+        console.error('Error syncing cbs_contracts:', e);
+      }
     }
 
-    // 6. Register in SystemAdminService
+    // 6. Register as active in SystemAdminService
     try {
       SystemAdminService.saveProject({
         id: targetProjectId,
-        name: savedProjectObj.title,
-        code: savedProjectObj.contractNumber || '',
-        isActive: true,
-        status: savedProjectObj.status === 'ACTIVE' ? 'ACTIVE' : 'REGISTERED',
-        employerName: savedProjectObj.employerName,
-        consultantName: savedProjectObj.consultantName,
-        contractorName: savedProjectObj.contractorName,
-        employerOrgId: savedProjectObj.employerOrgId,
-        consultantOrgId: savedProjectObj.consultantOrgId,
-        contractorOrgId: savedProjectObj.contractorOrgId,
-        createdByUsername: savedProjectObj.createdByUsername,
-        createdByRole: savedProjectObj.createdByRole,
-        createdByJobLevel: savedProjectObj.createdByJobLevel,
+        name: approvedProjectObj.title,
+        code: approvedProjectObj.contractNumber || '',
+        isActive: approvedProjectObj.status !== 'ARCHIVED',
+        status: approvedProjectObj.status === 'ACTIVE' ? 'ACTIVE' : approvedProjectObj.status,
+        employerName: approvedProjectObj.employerName,
+        consultantName: approvedProjectObj.consultantName,
+        contractorName: approvedProjectObj.contractorName,
+        employerOrgId: approvedProjectObj.employerOrgId,
+        consultantOrgId: approvedProjectObj.consultantOrgId,
+        contractorOrgId: approvedProjectObj.contractorOrgId,
+        createdByUsername: approvedProjectObj.createdByUsername,
+        createdByRole: approvedProjectObj.createdByRole,
+        createdByJobLevel: approvedProjectObj.createdByJobLevel,
         removeUnselected: isEditing,
       } as any);
       const syncedRaw = localStorage.getItem('hamyar_projects');
@@ -4371,19 +5137,40 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
       console.error('Error saving project to SystemAdminService:', e);
     }
 
-    // 7. Immediately synchronize Planning V2 Workspace with the updated Contract & WBS
+    // 7. Synchronize Planning V2 Workspace & auto-lock Initial Baseline BL-01
     try {
       const latestProjRaw = localStorage.getItem('hamyar_projects');
       const latestProjs = latestProjRaw ? JSON.parse(latestProjRaw) : updatedProjects;
       const freshSavedProj = Array.isArray(latestProjs)
-        ? latestProjs.find((p: any) => String(p.id).trim() === targetProjectId) || savedProjectObj
-        : savedProjectObj;
+        ? latestProjs.find((p: any) => String(p.id).trim() === targetProjectId) || approvedProjectObj
+        : approvedProjectObj;
       PlanningV2Store.syncProjectWithContractAndExecution(
         targetProjectId,
         getTodayShamsi(),
         freshSavedProj,
-        { forceContractWbs: true }
+        { forceContractWbs: shouldForceWbsAndPlanning }
       );
+      const syncedWorkspace = PlanningV2Store.loadWorkspace(targetProjectId, freshSavedProj);
+      if (
+        syncedWorkspace &&
+        (!syncedWorkspace.baselines || syncedWorkspace.baselines.length === 0) &&
+        (syncedWorkspace.activeNodes || []).length > 0
+      ) {
+        PlanningV2Store.lockNewBaseline(
+          targetProjectId,
+          {
+            title: `برنامه زمان‌بندی مبنای اولیه پیمان (${approvedProjectObj.contractNumber || approvedProjectObj.title})`,
+            version: 'BL-01',
+            approvalDate: approvedProjectObj.startDate || getTodayShamsi(),
+            approvedBy: approvedProjectObj.approvedBy || currentUser?.fullName || currentUser?.username || 'مدیر کل سیستم',
+            legalTrigger: 'INITIAL_CONTRACT',
+            legalReferenceNumber: approvedProjectObj.contractNumber,
+            description: 'قفل خودکار خط مبنای اولیه (BL-01) همزمان با تأیید نهایی و ابلاغ رسمی قرارداد',
+            canSupervisorUnlock: true,
+          },
+          freshSavedProj
+        );
+      }
     } catch (e) {
       console.error('Error syncing Planning V2 workspace after contract save:', e);
     }
@@ -4396,6 +5183,7 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
     void DatabaseBackupService.flushPendingSync([
       'hamyar_projects',
       'system_admin_projects',
+      'system_admin_access',
       'system_admin_organizations',
       'system_admin_users',
       'hamyar_hr_personnel',
@@ -4405,24 +5193,819 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
       'hamyar_cbs_contracts',
       `hamyar_planning_v2_${targetProjectId}`,
     ]);
-    setIsSmartWizardOpen(false);
-    setEditingProject(null);
+    setStorageTick((t) => t + 1);
+  };
+
+  const isSystemAdmin = useMemo(() => DocumentCascadeService.isSystemAdminUser(currentUser), [currentUser]);
+
+  // Deep-link & notification click handler for Contracts Management ('projects')
+  useEffect(() => {
+    const applyProjectsRouteTarget = (rawSubTab?: string | null) => {
+      const target = String(rawSubTab || '').trim().toLowerCase();
+      if (target === 'governance' && isSystemAdmin) {
+        setMainViewTab('governance');
+      } else if (target === 'my_requests' && !isSystemAdmin) {
+        setMainViewTab('my_requests');
+      } else if (target === 'dashboard') {
+        setMainViewTab('dashboard');
+      } else if (target === 'registry') {
+        setMainViewTab('registry');
+      }
+    };
+
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const urlTab = params.get('tab');
+      if (urlTab === 'governance' || urlTab === 'my_requests' || urlTab === 'dashboard' || urlTab === 'registry') {
+        applyProjectsRouteTarget(urlTab);
+      }
+      const pendingRaw = sessionStorage.getItem('hamyar_pending_open_doc');
+      if (pendingRaw) {
+        const pending = JSON.parse(pendingRaw);
+        const mod = String(pending?.module || '').toUpperCase();
+        if (pending?.tab === 'projects' || mod === 'PROJECTS' || mod === 'CONTRACTS') {
+          applyProjectsRouteTarget(pending?.subTab || 'registry');
+          sessionStorage.removeItem('hamyar_pending_open_doc');
+        }
+      }
+    } catch {}
+
+    const handleNotifClick = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (!detail) return;
+      const mod = String(detail.module || '').toUpperCase();
+      if (mod !== 'PROJECTS' && mod !== 'CONTRACTS' && detail.tab !== 'projects') return;
+      const requestedTab =
+        detail.subTab ||
+        detail.targetModuleTab ||
+        (typeof detail.deepLink === 'string' && detail.deepLink.includes('tab=governance')
+          ? 'governance'
+          : typeof detail.deepLink === 'string' && detail.deepLink.includes('tab=my_requests')
+            ? 'my_requests'
+            : 'registry');
+      applyProjectsRouteTarget(requestedTab);
+      setChangeRequests(ContractGovernanceService.getChangeRequests());
+      setAuditRecords(ContractGovernanceService.getAuditRecords());
+    };
+
+    window.addEventListener('hamyar-notification-clicked', handleNotifClick);
+    window.addEventListener('hamyar_open_document', handleNotifClick);
+    return () => {
+      window.removeEventListener('hamyar-notification-clicked', handleNotifClick);
+      window.removeEventListener('hamyar_open_document', handleNotifClick);
+    };
+  }, [isSystemAdmin]);
+
+  // Daily deduplicated warranty & CAR insurance expiry alert check (<= 30 days)
+  useEffect(() => {
+    if (projects.length === 0) return;
+    checkAndNotifyExpiringWarranties(projects, currentUser);
+  }, [projects.length, currentUser?.id]);
+
+  // Governance derived counts & maps
+  const pendingApprovalProjects = useMemo(
+    () => projects.filter((p) => p.approvalStatus === 'PENDING_APPROVAL'),
+    [projects]
+  );
+
+  const pendingChangeRequests = useMemo(
+    () => changeRequests.filter((r) => r.status === 'PENDING'),
+    [changeRequests]
+  );
+
+  const pendingRequestByProjectId = useMemo(() => {
+    const map = new Map<string, { type: string; diffCount: number }>();
+    pendingChangeRequests.forEach((r) => {
+      map.set(r.projectId, { type: r.requestType, diffCount: r.diffs?.length || 0 });
+    });
+    return map;
+  }, [pendingChangeRequests]);
+
+  // Requester-scoped tracking data for non-admin managers/supervisors
+  const mySubmittedContracts = useMemo(() => {
+    if (isSystemAdmin || !currentUser) return [];
+    const uid = String(currentUser.id || '').trim().toLowerCase();
+    const uname = String(currentUser.username || '').trim().toLowerCase();
+    return projects.filter((p) => {
+      const pUid = String(p.createdByUserId || '').trim().toLowerCase();
+      const pUname = String(p.createdByUsername || '').trim().toLowerCase();
+      return (uid && pUid === uid) || (uname && pUname === uname);
+    });
+  }, [projects, currentUser, isSystemAdmin]);
+
+  const myChangeRequests = useMemo(() => {
+    if (isSystemAdmin || !currentUser) return [];
+    const uid = String(currentUser.id || '').trim().toLowerCase();
+    const uname = String(currentUser.username || '').trim().toLowerCase();
+    return changeRequests.filter((r) => {
+      const rUid = String(r.requestedByUserId || '').trim().toLowerCase();
+      const rUname = String(r.requestedByUsername || '').trim().toLowerCase();
+      return (uid && rUid === uid) || (uname && rUname === uname);
+    });
+  }, [changeRequests, currentUser, isSystemAdmin]);
+
+  const myOpenRequestsCount = useMemo(() => {
+    const openContracts = mySubmittedContracts.filter(
+      (p) => p.approvalStatus === 'PENDING_APPROVAL' || p.approvalStatus === 'REJECTED'
+    ).length;
+    const openReqs = myChangeRequests.filter((r) => r.status === 'PENDING').length;
+    return openContracts + openReqs;
+  }, [mySubmittedContracts, myChangeRequests]);
+
+  const projectsByIdMap = useMemo(() => {
+    const m = new Map<string, Project>();
+    projects.forEach((p) => m.set(p.id, p));
+    return m;
+  }, [projects]);
+
+  // Governance Handlers (SYSTEM_ADMIN approval & rejection + Change Request submission)
+  const handleSubmitEditChangeRequest = (reason: string) => {
+    if (!pendingEditRequestDraft) return;
+    const res = ContractGovernanceService.submitChangeRequest({
+      project: pendingEditRequestDraft.liveProject,
+      requestType: 'EDIT',
+      actor: currentUser,
+      reason,
+      diffs: pendingEditRequestDraft.diffs,
+      proposedProject: pendingEditRequestDraft.proposedProject,
+      proposedSyncPayload: pendingEditRequestDraft.syncPayload,
+    });
+    setPendingEditRequestDraft(null);
+    if (!res.ok) {
+      showToast(res.error || 'امکان ثبت درخواست ویرایش وجود ندارد.', 'warning');
+      return;
+    }
+    showToast(
+      `درخواست ویرایش پیمان (${pendingEditRequestDraft.diffs.length.toLocaleString('fa-IR')} مورد تغییر) به کارتابل مدیر کل سیستم ارسال شد. نسخه فعلی پیمان تا زمان تأیید بدون تغییر باقی می‌ماند.`,
+      'success'
+    );
+  };
+
+  const handleApproveNewContract = (proj: Project) => {
+    if (!isSystemAdmin) return;
+    const adminName = currentUser?.fullName || currentUser?.username || 'مدیر کل سیستم';
+    const approvedProj: Project = {
+      ...proj,
+      status: 'ACTIVE',
+      approvalStatus: 'APPROVED',
+      approvedBy: adminName,
+      approvedAt: Date.now(),
+      approvedShamsiDate: getTodayShamsi(),
+      rejectionReason: undefined,
+      updatedAt: Date.now(),
+      auditLogsList: [
+        {
+          id: `log_${Date.now()}`,
+          user: adminName,
+          action: 'APPROVE_CONTRACT_START',
+          details: `تأیید نهایی و ابلاغ شروع پیمان توسط مدیر کل سیستم (${adminName}).`,
+          date: getTodayShamsi(),
+        },
+        ...(proj.auditLogsList || []),
+      ],
+    };
+
+    const wbsMapping = approvedProj.wbsScheduleMapping || approvedProj.cbsMapping || [];
+    const todayShamsi = getTodayShamsi();
+    const planningActs = wbsMapping.map((m, idx) => {
+      const bStart = m.baselineStartDate || approvedProj.startDate || todayShamsi;
+      const bEnd = m.baselineEndDate || approvedProj.endDate || todayShamsi;
+      const auto = calculateActivityPlannedProgress(bStart, bEnd, todayShamsi);
+      const actType = (m.activityType || (Number(m.durationDays) === 0 ? 'MILESTONE' : 'NORMAL')) as 'NORMAL' | 'MILESTONE';
+      const wbsCodeVal = String(m.wbsCode || m.cbsCode || `WBS-1.${idx + 1}`).trim();
+      const actProgress = Number(m.actualProgress || 0);
+      return {
+        id: `act_${approvedProj.id}_${wbsCodeVal.replace(/[^a-zA-Z0-9._-]/g, '') || idx + 1}`,
+        projectId: approvedProj.id,
+        code: wbsCodeVal,
+        activityId: m.activityId || `A${1010 + idx * 10}`,
+        title: m.description || `فعالیت ${idx + 1}`,
+        activityType: actType,
+        isSummaryTask: Boolean(m.isSummary),
+        cbsNodeId: m.cbsCode || wbsCodeVal,
+        mappedBoqCodes:
+          Array.isArray(m.mappedBoqCodes) && m.mappedBoqCodes.length > 0
+            ? m.mappedBoqCodes
+            : m.cbsCode
+              ? [m.cbsCode]
+              : [],
+        weightPercent: Number(m.weightPercent || 0),
+        financialWeightPercent: Number(m.financialWeightPercent ?? m.weightPercent ?? 0),
+        baselineStartDate: bStart,
+        baselineEndDate: bEnd,
+        durationDays: actType === 'MILESTONE' ? 0 : Number(m.durationDays) || auto.totalDays || 30,
+        predecessorCodes: m.predecessorCodes || '',
+        constraintType: m.constraintType,
+        constraintDate: m.constraintDate,
+        manHours: m.manHours,
+        earlyStartDate: m.earlyStartDate,
+        earlyFinishDate: m.earlyFinishDate,
+        lateStartDate: m.lateStartDate,
+        lateFinishDate: m.lateFinishDate,
+        totalFloatDays: m.totalFloatDays,
+        freeFloatDays: m.freeFloatDays,
+        isCriticalPath: Boolean(m.isCriticalPath),
+        plannedProgress: auto.plannedProgress,
+        actualProgress: actProgress,
+        status:
+          (actProgress || auto.plannedProgress) >= 100
+            ? 'COMPLETED'
+            : (actProgress || auto.plannedProgress) > 0
+              ? 'IN_PROGRESS'
+              : 'NOT_STARTED',
+        unit: m.unit || (actType === 'MILESTONE' ? 'مایلستون' : 'مقطوع'),
+        totalQuantity: Number(m.quantity || 1),
+        unitPrice: Number(m.unitPrice || 0),
+        allocatedAmount: Number(m.allocatedAmount || 0),
+      };
+    });
+
+    const durationDaysApproved = Math.max(
+      1,
+      calculateShamsiDayDiff(approvedProj.startDate, approvedProj.endDate) || 365
+    );
+    const syncedCbsContract: CbsContract = {
+      id: `con-${approvedProj.id}`,
+      projectId: approvedProj.id,
+      number: approvedProj.contractNumber || `PRJ-${approvedProj.id}`,
+      title: approvedProj.title,
+      type:
+        approvedProj.contractType === 'CBS'
+          ? 'CBS'
+          : approvedProj.contractType === 'LUMP_SUM'
+            ? 'LUMP_SUM'
+            : approvedProj.contractType === 'COST_PLUS'
+              ? 'COST_PLUS'
+              : 'UNIT_PRICE',
+      status: 'ACTIVE',
+      employer: approvedProj.employerName || '',
+      contractor: approvedProj.contractorName || '',
+      consultant: approvedProj.consultantName || '',
+      employerOrgId: approvedProj.employerOrgId,
+      contractorOrgId: approvedProj.contractorOrgId,
+      consultantOrgId: approvedProj.consultantOrgId,
+      issueDate: approvedProj.issueDate || approvedProj.startDate,
+      siteDeliveryDate: approvedProj.siteDeliveryDate || approvedProj.startDate,
+      startDate: approvedProj.startDate,
+      duration: durationDaysApproved,
+      initialEndDate: approvedProj.endDate,
+      currentEndDate: approvedProj.endDate,
+      guaranteePeriodMonths: Number(approvedProj.guaranteePeriodMonths ?? 12),
+      initialAmount: Number(approvedProj.initialBudget || 0),
+      baseBudgetAmount: Number(approvedProj.baseBudget || approvedProj.initialBudget || 0),
+      currency: (approvedProj.currency as any) || 'ریال',
+      exchangeRate:
+        approvedProj.contractType === 'CBS' &&
+        approvedProj.cbsTerms?.hasForeignCurrencyPortion &&
+        Number(approvedProj.cbsTerms?.baseExchangeRate) > 0
+          ? Number(approvedProj.cbsTerms.baseExchangeRate)
+          : 1,
+      cbsTerms: approvedProj.cbsTerms,
+      paymentTerms: approvedProj.paymentTerms || '',
+      billingPeriod: approvedProj.contractType === 'LUMP_SUM' ? 'بر اساس تحقق مراحل (Milestones)' : 'ماهانه',
+      adjustmentPeriod: approvedProj.adjustmentPeriod || '',
+      adjustmentBaseQuarter: approvedProj.adjustmentBaseQuarter,
+      adjustmentBaseYear: approvedProj.adjustmentBaseYear,
+      bidSubmissionDate: approvedProj.bidSubmissionDate,
+      advancePaymentPercent: Number(approvedProj.advancePaymentPercent ?? 0),
+      advancePaymentAmount: Number(approvedProj.advancePaymentAmount ?? 0),
+      advanceRetentionPercent: Number(
+        approvedProj.advancePaymentDeductionPercent ?? approvedProj.advancePaymentPercent ?? 0
+      ),
+      advancePaymentDeductionPercent: Number(
+        approvedProj.advancePaymentDeductionPercent ?? approvedProj.advancePaymentPercent ?? 0
+      ),
+      goodPerformanceRetentionPercent: Number(approvedProj.goodPerformanceRetentionPercent ?? 10),
+      insurancePercent: Number(approvedProj.insurancePercent ?? 5),
+      taxPercent: Number(approvedProj.taxPercent ?? 3),
+      isTaxExempt: Boolean(approvedProj.isTaxExempt),
+      includeVat: Boolean(approvedProj.includeVat),
+      vatPercent: Number(approvedProj.vatPercent ?? 10),
+      materialsOnSitePercent: Number(approvedProj.materialsOnSitePercent ?? 70),
+      otherDeductions:
+        approvedProj.contractType === 'CBS'
+          ? 'طبق شرایط عمومی پیمان EPC (نشریه ۵۴۹۰)'
+          : 'طبق شرایط عمومی پیمان (نشریه ۴۳۱۱)',
+      specialConditions: String((approvedProj as any).description || ''),
+      cbsMapping:
+        approvedProj.contractType === 'CBS' && approvedProj.cbsMapping?.length
+          ? approvedProj.cbsMapping
+          : wbsMapping,
+      warranties: approvedProj.warranties || [],
+      revisions: approvedProj.revisions || [],
+      attachments: (approvedProj.attachmentsList || []).map((a: any) => ({
+        id: a.id,
+        name: a.name,
+        type: a.category || a.type || 'سند پیمان',
+        size: a.size || '1 MB',
+        date: a.date || todayShamsi,
+        url: a.url,
+        uploadDate: a.date || todayShamsi,
+      })),
+      notes: approvedProj.notesList || [],
+      auditLogs: [
+        {
+          id: `l-approve-${Date.now()}`,
+          user: currentUser?.username || 'system',
+          action: 'تایید و ابلاغ قرارداد',
+          details: `قرارداد توسط ${adminName} بررسی و تایید نهایی گردید.`,
+          date: todayShamsi,
+        },
+      ],
+      createdByUserId: approvedProj.createdByUserId,
+      createdByUsername: approvedProj.createdByUsername,
+      createdByOrgId: approvedProj.createdByOrgId,
+      createdByRole: approvedProj.createdByRole,
+      createdByJobLevel: approvedProj.createdByJobLevel,
+    };
+
+    persistAndSyncApprovedProject(approvedProj, true, {
+      cbsContract: syncedCbsContract,
+      syncedMapping: wbsMapping,
+      financialCbsMapping:
+        approvedProj.contractType === 'CBS' && approvedProj.cbsMapping?.length
+          ? approvedProj.cbsMapping
+          : undefined,
+      normalizedEstimates: approvedProj.boqEstimateItems || [],
+      planningActivities: planningActs as any,
+    });
+
+    ContractGovernanceService.appendAuditRecord({
+      projectId: approvedProj.id,
+      contractNumber: approvedProj.contractNumber || `PRJ-${approvedProj.id}`,
+      projectTitle: approvedProj.title,
+      eventType: 'CONTRACT_APPROVED',
+      actorUsername: approvedProj.createdByUsername || 'user',
+      actorName: approvedProj.submittedForApprovalBy || approvedProj.createdByUsername || 'ثبت‌کننده',
+      reviewedByName: adminName,
+      summary: `تأیید نهایی و ابلاغ شروع پیمان توسط مدیر کل سیستم انجام و عملیات اجرایی فعال شد.`,
+      diffs: [
+        {
+          id: `diff_approve_${Date.now()}`,
+          section: 'BASIC_DATES',
+          sectionLabel: 'اطلاعات پایه و زمان‌بندی',
+          fieldKey: 'approvalStatus',
+          fieldLabel: 'وضعیت تأیید و شروع پیمان',
+          changeType: 'MODIFIED',
+          oldValue: 'در انتظار تأیید مدیر کل (ثبت اولیه)',
+          newValue: 'تأیید و ابلاغ‌شده (فعال در اجرا)',
+        },
+      ],
+    });
+
+    ContractGovernanceService.notifyUserByIdOrUsername({
+      actor: currentUser,
+      targetUserId: approvedProj.createdByUserId,
+      targetUsername: approvedProj.createdByUsername,
+      project: approvedProj,
+      documentTitle: `تأیید نهایی و ابلاغ شروع قرارداد — ${approvedProj.title}`,
+      message: `قرارداد «${approvedProj.title}» (${approvedProj.contractNumber}) توسط مدیر کل سیستم تأیید نهایی شد و هم‌اکنون برای شروع عملیات اجرایی فعال است.`,
+      action: 'APPROVE',
+    });
+
+    showToast(`پیمان «${approvedProj.title}» تأیید نهایی و برای شروع عملیات اجرایی ابلاغ شد.`, 'success');
+  };
+
+  const handleRejectNewContract = (proj: Project, reason: string) => {
+    if (!isSystemAdmin) return;
+    const adminName = currentUser?.fullName || currentUser?.username || 'مدیر کل سیستم';
+    const rejectedProj: Project = {
+      ...proj,
+      status: 'REGISTERED',
+      approvalStatus: 'REJECTED',
+      rejectionReason: reason,
+      updatedAt: Date.now(),
+      auditLogsList: [
+        {
+          id: `log_${Date.now()}`,
+          user: adminName,
+          action: 'REJECT_CONTRACT_START',
+          details: `رد و برگشت قرارداد جهت اصلاح توسط مدیر کل سیستم — علت: ${reason}`,
+          date: getTodayShamsi(),
+        },
+        ...(proj.auditLogsList || []),
+      ],
+    };
+
+    const nextList = projects.map((p) => (p.id === proj.id ? rejectedProj : p));
+    setProjects(nextList);
+    localStorage.setItem('hamyar_projects', JSON.stringify(nextList));
+    window.dispatchEvent(new Event('projects-updated'));
+    void DatabaseBackupService.flushPendingSync(['hamyar_projects']);
+
+    ContractGovernanceService.appendAuditRecord({
+      projectId: proj.id,
+      contractNumber: proj.contractNumber || `PRJ-${proj.id}`,
+      projectTitle: proj.title,
+      eventType: 'CONTRACT_REJECTED',
+      actorUsername: proj.createdByUsername || 'user',
+      actorName: proj.submittedForApprovalBy || proj.createdByUsername || 'ثبت‌کننده',
+      reviewedByName: adminName,
+      summary: `قرارداد جدید توسط مدیر کل سیستم برگشت داده شد.`,
+      reviewNote: reason,
+      diffs: [],
+    });
+
+    ContractGovernanceService.notifyUserByIdOrUsername({
+      actor: currentUser,
+      targetUserId: proj.createdByUserId,
+      targetUsername: proj.createdByUsername,
+      project: proj,
+      documentTitle: `برگشت قرارداد جدید جهت اصلاح — ${proj.title}`,
+      message: `قرارداد «${proj.title}» جهت اصلاح توسط مدیر کل سیستم برگشت داده شد. علت: ${reason}`,
+      action: 'REJECT',
+      targetSubTab: 'my_requests',
+    });
+
+    showToast(`قرارداد «${proj.title}» با ذکر علت جهت اصلاح به ثبت‌کننده برگشت داده شد.`, 'warning');
+  };
+
+  const handleApproveChangeRequest = (req: ContractChangeRequest, note?: string) => {
+    if (!isSystemAdmin) return;
+    const targetProject = projects.find((p) => String(p.id) === String(req.projectId));
+    if (!targetProject) {
+      showToast('قرارداد مرتبط با این درخواست در سامانه یافت نشد.', 'error');
+      return;
+    }
+
+    if (req.requestType === 'EDIT' && req.proposedProject) {
+      const mergedProject: Project = {
+        ...req.proposedProject,
+        // Enforce immutability of contractType on already-approved contracts
+        contractType: targetProject.contractType,
+        approvalStatus: 'APPROVED',
+        approvedBy: targetProject.approvedBy || currentUser?.fullName || currentUser?.username,
+        approvedAt: targetProject.approvedAt || Date.now(),
+        approvedShamsiDate: targetProject.approvedShamsiDate || getTodayShamsi(),
+        updatedAt: Date.now(),
+      };
+      const hasWbsChangeInReq = (req.diffs || []).some((d) => d.section === 'WBS_ESTIMATE');
+      persistAndSyncApprovedProject(mergedProject, true, req.proposedSyncPayload, {
+        syncWbsAndPlanning: hasWbsChangeInReq,
+      });
+    } else if (
+      (req.requestType === 'ARCHIVE' && targetProject.status !== 'ARCHIVED') ||
+      (req.requestType === 'RESTORE' && targetProject.status === 'ARCHIVED')
+    ) {
+      executeArchiveToggle(targetProject, req.reason, true);
+    }
+
+    ContractGovernanceService.resolveChangeRequest(req.id, 'APPROVED', currentUser, note);
+    showToast(`درخواست تغییر پیمان «${req.projectTitle}» تأیید و با موفقیت روی قرارداد اعمال شد.`, 'success');
+  };
+
+  const handleRejectChangeRequest = (req: ContractChangeRequest, note: string) => {
+    if (!isSystemAdmin) return;
+    ContractGovernanceService.resolveChangeRequest(req.id, 'REJECTED', currentUser, note);
+    showToast(`درخواست تغییر پیمان «${req.projectTitle}» رد شد و نسخه فعلی قرارداد بدون تغییر باقی ماند.`, 'warning');
+  };
+
+  const handleOpenDeleteModal = (proj: Project) => {
+    setProjectToDelete(proj.id);
+    setDeleteConfirmInput('');
+    setIsDeleteModalOpen(true);
+  };
+
+  const handleRequestArchiveToggle = (proj: Project) => {
+    if (!canCreate && !isSystemAdmin) {
+      showToast('شما مجوز تغییر وضعیت یا بایگانی قرارداد را ندارید.', 'error');
+      return;
+    }
+    setArchiveModalProject(proj);
+  };
+
+  const executeArchiveToggle = (
+    targetProject: Project,
+    reason?: string,
+    skipDirectAudit?: boolean
+  ) => {
+    const isCurrentlyArchived = targetProject.status === 'ARCHIVED';
+    const restoredStatus: Project['status'] =
+      targetProject.previousStatus && targetProject.previousStatus !== 'ARCHIVED'
+        ? targetProject.previousStatus
+        : 'ACTIVE';
+    const nextStatus: Project['status'] = isCurrentlyArchived ? restoredStatus : 'ARCHIVED';
+    const nowStr = getTodayShamsi();
+    const actorName = currentUser?.fullName || currentUser?.username || 'مدیر کل سیستم';
+    const auditEntry = {
+      id: `log_${Date.now()}`,
+      user: actorName,
+      action: isCurrentlyArchived ? 'RESTORE_PROJECT' : 'ARCHIVE_PROJECT',
+      details: isCurrentlyArchived
+        ? `قرارداد از بایگانی بازگردانی شد و به وضعیت «${getContractStatusMeta(restoredStatus).label}» برگشت.`
+        : `قرارداد به صورت امن بایگانی شد${reason ? ` — علت: ${reason}` : ''} (تمامی سوابق سایر بخش‌ها محفوظ است).`,
+      date: nowStr,
+    };
+
+    const nextList = projects.map((p) =>
+      p.id === targetProject.id
+        ? {
+            ...p,
+            status: nextStatus,
+            previousStatus: isCurrentlyArchived ? undefined : p.status,
+            archivedAt: isCurrentlyArchived ? undefined : Date.now(),
+            archiveReason: isCurrentlyArchived ? undefined : reason,
+            updatedAt: Date.now(),
+            auditLogsList: [auditEntry, ...(p.auditLogsList || [])],
+          }
+        : p
+    );
+    setProjects(nextList);
+    localStorage.setItem('hamyar_projects', JSON.stringify(nextList));
+
+    try {
+      const adminRaw = localStorage.getItem('system_admin_projects');
+      if (adminRaw) {
+        const adminList = JSON.parse(adminRaw);
+        if (Array.isArray(adminList)) {
+          const syncedAdmin = adminList.map((ap: any) =>
+            String(ap.id) === String(targetProject.id)
+              ? { ...ap, status: nextStatus, isActive: nextStatus !== 'ARCHIVED', updatedAt: Date.now() }
+              : ap
+          );
+          localStorage.setItem('system_admin_projects', JSON.stringify(syncedAdmin));
+        }
+      }
+    } catch {}
+
+    if (!skipDirectAudit) {
+      ContractGovernanceService.appendAuditRecord({
+        projectId: targetProject.id,
+        contractNumber: targetProject.contractNumber || `PRJ-${targetProject.id}`,
+        projectTitle: targetProject.title,
+        eventType: isCurrentlyArchived ? 'DIRECT_RESTORE' : 'DIRECT_ARCHIVE',
+        actorUsername: currentUser?.username || 'admin',
+        actorName,
+        actorRole: 'مدیر کل سیستم',
+        reviewedByName: actorName,
+        summary: isCurrentlyArchived
+          ? `بازگردانی مستقیم قرارداد از بایگانی توسط مدیر کل سیستم.`
+          : `بایگانی مستقیم قرارداد توسط مدیر کل سیستم.`,
+        reason,
+        diffs: [
+          {
+            id: `diff_arch_${Date.now()}`,
+            section: 'BASIC_DATES',
+            sectionLabel: 'اطلاعات پایه و زمان‌بندی',
+            fieldKey: 'status',
+            fieldLabel: 'وضعیت پیمان',
+            changeType: 'MODIFIED',
+            oldValue: getContractStatusMeta(targetProject.status).label,
+            newValue: getContractStatusMeta(nextStatus).label,
+          },
+        ],
+      });
+    }
+
+    window.dispatchEvent(new Event('projects-updated'));
+    window.dispatchEvent(new Event('storage'));
+    void DatabaseBackupService.flushPendingSync([
+      'hamyar_projects',
+      'system_admin_projects',
+      'system_admin_access',
+      'hamyar_cbs_contracts',
+    ]);
+  };
+
+  const handleConfirmArchiveToggle = (targetProject: Project, reason?: string) => {
+    if (!canCreate && !isSystemAdmin) {
+      showToast('شما مجوز تغییر وضعیت یا بایگانی قرارداد را ندارید.', 'error');
+      return;
+    }
+
+    const isCurrentlyArchived = targetProject.status === 'ARCHIVED';
+    const restoredStatus: Project['status'] =
+      targetProject.previousStatus && targetProject.previousStatus !== 'ARCHIVED'
+        ? targetProject.previousStatus
+        : 'ACTIVE';
+
+    // Non-System-Admin must submit an archive/restore request to System Admin
+    if (!isSystemAdmin) {
+      const requestType = isCurrentlyArchived ? 'RESTORE' : 'ARCHIVE';
+      const res = ContractGovernanceService.submitChangeRequest({
+        project: targetProject,
+        requestType,
+        actor: currentUser,
+        reason: reason || (isCurrentlyArchived ? 'درخواست بازگردانی از بایگانی' : 'درخواست بایگانی قرارداد'),
+        diffs: [
+          {
+            id: `diff_arch_req_${Date.now()}`,
+            section: 'BASIC_DATES',
+            sectionLabel: 'اطلاعات پایه و زمان‌بندی',
+            fieldKey: 'status',
+            fieldLabel: 'وضعیت پیمان',
+            changeType: 'MODIFIED',
+            oldValue: getContractStatusMeta(targetProject.status).label,
+            newValue: isCurrentlyArchived
+              ? getContractStatusMeta(restoredStatus).label
+              : 'بایگانی‌شده',
+          },
+        ],
+      });
+      setArchiveModalProject(null);
+      if (!res.ok) {
+        showToast(res.error || 'امکان ثبت درخواست وجود ندارد.', 'warning');
+        return;
+      }
+      showToast(
+        isCurrentlyArchived
+          ? `درخواست بازگردانی پیمان «${targetProject.title}» برای بررسی و تأیید به مدیر کل سیستم ارسال شد.`
+          : `درخواست بایگانی پیمان «${targetProject.title}» برای بررسی و تأیید به مدیر کل سیستم ارسال شد.`,
+        'success'
+      );
+      return;
+    }
+
+    // SYSTEM_ADMIN direct archive / restore
+    executeArchiveToggle(targetProject, reason);
+    setArchiveModalProject(null);
+    if (isDeleteModalOpen && projectToDelete === targetProject.id) {
+      setIsDeleteModalOpen(false);
+      setProjectToDelete(null);
+      setDeleteConfirmInput('');
+    }
+    showToast(
+      isCurrentlyArchived
+        ? `پیمان «${targetProject.title}» با موفقیت به وضعیت «${getContractStatusMeta(restoredStatus).label}» بازگردانی شد.`
+        : `پیمان «${targetProject.title}» به بخش «بایگانی‌شده» منتقل شد و در هر زمان قابل بازگردانی است.`,
+      'success'
+    );
+  };
+
+  // SYSTEM_ADMIN-only Contract Backup Export / Import handlers (Protected by Server-Verified Admin Password Gate)
+  const handleExportSingleContractBackup = (proj: Project) => {
+    if (!isSystemAdmin) {
+      showToast('پشتیبان‌گیری قرارداد فقط برای مدیر کل سیستم مجاز است.', 'error');
+      return;
+    }
+    setAdminPasswordGate({
+      title: 'تأیید رمز مدیر کل جهت پشتیبان‌گیری قرارداد',
+      description: `برای دریافت فایل پشتیبان کامل پیمان «${proj.title}» (${proj.contractNumber || proj.id}) همراه با تمامی اسناد ماژول‌ها، رمز ورود مدیر کل سیستم را وارد کنید.`,
+      actionLabel: 'تأیید رمز و دانلود پشتیبان',
+      actionContext: `پشتیبان‌گیری تکی پیمان ${proj.contractNumber || proj.id}`,
+      tone: 'warning',
+      onVerified: async () => {
+        try {
+          const res = await ContractBackupService.exportSingleContractBackup(proj);
+          ContractGovernanceService.appendAuditRecord({
+            projectId: proj.id,
+            contractNumber: proj.contractNumber || `PRJ-${proj.id}`,
+            projectTitle: proj.title,
+            eventType: 'BACKUP_EXPORT',
+            actorUsername: currentUser?.username || 'admin',
+            actorName: currentUser?.fullName || currentUser?.username || 'مدیر کل سیستم',
+            actorRole: 'مدیر کل سیستم',
+            summary: `فایل پشتیبان کامل پیمان (${res.totalRecords.toLocaleString('fa-IR')} سند وابسته) پس از احراز رمز مدیر کل دانلود شد.`,
+            diffs: [],
+          });
+          setAdminPasswordGate(null);
+          showToast(
+            `پشتیبان کامل پیمان «${proj.title}» همراه با ${res.totalRecords.toLocaleString('fa-IR')} سند وابسته دانلود شد.`,
+            'success'
+          );
+        } catch (err: any) {
+          setAdminPasswordGate(null);
+          showToast(err?.message || 'خطا در تهیه فایل پشتیبان قرارداد.', 'error');
+        }
+      },
+    });
+  };
+
+  const handleExportAllContractsBackup = () => {
+    if (!isSystemAdmin) {
+      showToast('پشتیبان‌گیری قراردادها فقط برای مدیر کل سیستم مجاز است.', 'error');
+      return;
+    }
+    setAdminPasswordGate({
+      title: 'تأیید رمز مدیر کل جهت پشتیبان‌گیری جامع قراردادها',
+      description: `برای تهیه فایل پشتیبان جامع از تمام ${projects.length.toLocaleString('fa-IR')} قرارداد و کل اسناد وابسته آن‌ها، رمز ورود مدیر کل سیستم را وارد کنید.`,
+      actionLabel: 'تأیید رمز و دانلود پشتیبان جامع',
+      actionContext: `پشتیبان‌گیری گروهی (${projects.length} قرارداد)`,
+      tone: 'warning',
+      onVerified: async () => {
+        try {
+          const res = await ContractBackupService.exportAllContractsBackup(projects);
+          ContractGovernanceService.appendAuditRecord({
+            projectId: 'ALL',
+            contractNumber: 'ALL-CONTRACTS',
+            projectTitle: `کل قراردادهای سامانه (${res.contractCount.toLocaleString('fa-IR')} پیمان)`,
+            eventType: 'BACKUP_EXPORT',
+            actorUsername: currentUser?.username || 'admin',
+            actorName: currentUser?.fullName || currentUser?.username || 'مدیر کل سیستم',
+            actorRole: 'مدیر کل سیستم',
+            summary: `پشتیبان جامع ${res.contractCount.toLocaleString('fa-IR')} قرارداد (${res.totalRecords.toLocaleString('fa-IR')} سند وابسته) پس از احراز رمز مدیر کل دانلود شد.`,
+            diffs: [],
+          });
+          setAdminPasswordGate(null);
+          showToast(
+            `پشتیبان جامع ${res.contractCount.toLocaleString('fa-IR')} قرارداد همراه با ${res.totalRecords.toLocaleString('fa-IR')} سند وابسته دانلود شد.`,
+            'success'
+          );
+        } catch (err: any) {
+          setAdminPasswordGate(null);
+          showToast(err?.message || 'خطا در تهیه فایل پشتیبان قراردادها.', 'error');
+        }
+      },
+    });
+  };
+
+  const handleRequestOpenImportBackupModal = () => {
+    if (!isSystemAdmin) {
+      showToast('وارد کردن پشتیبان قرارداد فقط برای مدیر کل سیستم مجاز است.', 'error');
+      return;
+    }
+    setAdminPasswordGate({
+      title: 'تأیید رمز مدیر کل جهت وارد کردن پشتیبان قرارداد',
+      description:
+        'وارد کردن و بازیابی پشتیبان می‌تواند اطلاعات قراردادها و اسناد ماژول‌ها را تغییر دهد. جهت ادامه، رمز ورود مدیر کل سیستم را وارد کنید.',
+      actionLabel: 'تأیید رمز و ورود به بخش بازیابی',
+      actionContext: 'وارد کردن فایل پشتیبان قرارداد',
+      tone: 'primary',
+      onVerified: () => {
+        setAdminPasswordGate(null);
+        setIsBackupImportModalOpen(true);
+      },
+    });
+  };
+
+  const handleContractBackupImported = (summary: { importedCount: number; totalModuleRecords: number }) => {
+    try {
+      const saved = localStorage.getItem('hamyar_projects');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) setProjects(parsed);
+      }
+    } catch {}
+    ContractGovernanceService.appendAuditRecord({
+      projectId: 'IMPORT',
+      contractNumber: 'BACKUP-RESTORE',
+      projectTitle: `بازیابی پشتیبان (${summary.importedCount.toLocaleString('fa-IR')} قرارداد)`,
+      eventType: 'BACKUP_IMPORT',
+      actorUsername: currentUser?.username || 'admin',
+      actorName: currentUser?.fullName || currentUser?.username || 'مدیر کل سیستم',
+      actorRole: 'مدیر کل سیستم',
+      summary: `${summary.importedCount.toLocaleString('fa-IR')} قرارداد همراه با ${summary.totalModuleRecords.toLocaleString('fa-IR')} سند وابسته پس از احراز رمز مدیر کل وارد سامانه شد.`,
+      diffs: [],
+    });
+    setStorageTick((t) => t + 1);
+    setIsBackupImportModalOpen(false);
+    showToast(
+      `${summary.importedCount.toLocaleString('fa-IR')} قرارداد همراه با ${summary.totalModuleRecords.toLocaleString('fa-IR')} سند وابسته با موفقیت در سامانه بازیابی شد.`,
+      'success'
+    );
   };
 
   const handleDelete = () => {
-    const isAdmin = DocumentCascadeService.isSystemAdminUser(currentUser);
-    if (!canCreate && !isAdmin) {
-      alert('خطا: شما دسترسی لازم برای حذف پروژه را ندارید.');
-      return;
-    }
-    if (projectToDelete) {
-      const targetId = projectToDelete;
-      const nextList = projects.filter(p => String(p.id) !== String(targetId));
-      setProjects(nextList);
-      DocumentCascadeService.deleteProjectCascade(targetId);
+    if (!projectToDelete) return;
+    const targetProject = projects.find((p) => String(p.id) === String(projectToDelete));
+    if (!targetProject) {
       setIsDeleteModalOpen(false);
       setProjectToDelete(null);
+      return;
     }
+
+    if (!isSystemAdmin) {
+      showToast('حذف قطعی قرارداد منحصراً با مجوز و رمز ورود مدیر کل سیستم امکان‌پذیر است.', 'error');
+      return;
+    }
+
+    const expectedToken = String(targetProject.contractNumber || targetProject.title || '').trim();
+    const normalizedExpected = normalizeContractVerificationToken(expectedToken);
+    const normalizedInput = normalizeContractVerificationToken(deleteConfirmInput);
+    if (normalizedExpected && normalizedInput !== normalizedExpected) {
+      showToast(`لطفاً شماره قرارداد «${expectedToken}» را به درستی جهت تأیید وارد کنید.`, 'warning');
+      return;
+    }
+
+    const targetId = projectToDelete;
+    setIsDeleteModalOpen(false);
+    setAdminPasswordGate({
+      title: 'تأیید نهایی حذف قطعی قرارداد با رمز مدیر کل',
+      description: `قرارداد «${targetProject.title}» (${targetProject.contractNumber || targetId}) و تمام اسناد وابسته آن به صورت غیرقابل بازگشت حذف خواهند شد. برای اجرای نهایی، رمز ورود مدیر کل سیستم را وارد کنید.`,
+      actionLabel: 'تأیید رمز و حذف قطعی قرارداد',
+      actionContext: `حذف قطعی قرارداد ${targetProject.contractNumber || targetId} (${targetProject.title})`,
+      tone: 'danger',
+      onVerified: () => {
+        setProjects((prev) => prev.filter((p) => String(p.id) !== String(targetId)));
+        DocumentCascadeService.deleteProjectCascade(targetId);
+        ContractGovernanceService.appendAuditRecord({
+          projectId: targetProject.id,
+          contractNumber: targetProject.contractNumber || `PRJ-${targetProject.id}`,
+          projectTitle: targetProject.title,
+          eventType: 'HARD_DELETE',
+          actorUsername: currentUser?.username || 'admin',
+          actorName: currentUser?.fullName || currentUser?.username || 'مدیر کل سیستم',
+          actorRole: 'مدیر کل سیستم',
+          summary: `قرارداد و تمام سوابق وابسته آن پس از تأیید شماره پیمان و احراز رمز مدیر کل به صورت قطعی حذف شد.`,
+          diffs: [],
+        });
+        setAdminPasswordGate(null);
+        setProjectToDelete(null);
+        setDeleteConfirmInput('');
+        setStorageTick((t) => t + 1);
+        showToast(`پیمان «${targetProject.title}» و سوابق وابسته به آن با موفقیت حذف شد.`, 'success');
+      },
+    });
   };
 
   const displayedProjects = useMemo(() => {
@@ -4434,18 +6017,18 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
 
       // 2. Exception specifically for Contract Management ("مدیریت قراردادها"):
       // When Employer PM or Employer Workshop Supervisor registered a contract/project,
-      // display it here in Contract Management for them even before System Admin assigns it!
+      // display ONLY their own organization's unallocated/registered contracts before System Admin assigns them.
       if (isEmployerPmorWS) {
         if (p.createdByUserId && currentUser?.id && String(p.createdByUserId) === String(currentUser.id)) {
           return true;
         }
-        if (p.createdByUsername && currentUser?.username && String(p.createdByUsername) === String(currentUser.username)) {
+        if (p.createdByUsername && currentUser?.username && String(p.createdByUsername).trim().toLowerCase() === String(currentUser.username).trim().toLowerCase()) {
           return true;
         }
         if (p.createdByOrgId && currentUser?.orgId && String(p.createdByOrgId) === String(currentUser.orgId)) {
           return true;
         }
-        if (p.status === 'REGISTERED') {
+        if (p.employerOrgId && currentUser?.orgId && String(p.employerOrgId) === String(currentUser.orgId)) {
           return true;
         }
       }
@@ -4505,51 +6088,165 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
     },
   ];
 
-  // Filtered projects for Registry & Dashboard
+  // Precompute metrics per displayed project once so filtering, sorting, table, and dashboard reuse O(1) values
+  const projectMetricsMap = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        fin: ReturnType<typeof getProjectFinancials>;
+        tm: ReturnType<typeof getProjectTimeAndEvmMetrics>;
+        expiringWarrantyCount: number;
+        depSummary: ProjectDependencySummary;
+      }
+    >();
+    displayedProjects.forEach(p => {
+      const fin = getProjectFinancials(p);
+      const tm = getProjectTimeAndEvmMetrics(p);
+      const expiringWarrantyCount = (p.warranties || []).filter(w => {
+        const st = getWarrantyStatusInfo(w);
+        return st.tone === 'warning' || st.tone === 'expired';
+      }).length;
+      const depSummary = getProjectDependencySummary(p.id);
+      map.set(p.id, { fin, tm, expiringWarrantyCount, depSummary });
+    });
+    return map;
+  }, [displayedProjects, externalProjectIndex]);
+
+  // Filtered & sorted projects for Registry & Dashboard
   const filteredProjects = useMemo(() => {
-    return displayedProjects.filter(p => {
+    const list = displayedProjects.filter(p => {
+      const isArchived = p.status === 'ARCHIVED';
+      if (archiveScope === 'ACTIVE' && isArchived) return false;
+      if (archiveScope === 'ARCHIVED' && !isArchived) return false;
+
       const q = searchQuery.trim().toLowerCase();
       const matchQuery = !q ||
         String(p.title || '').toLowerCase().includes(q) ||
         String(p.contractNumber || '').toLowerCase().includes(q) ||
         String(p.employerName || '').toLowerCase().includes(q) ||
         String(p.contractorName || '').toLowerCase().includes(q) ||
-        String(p.consultantName || '').toLowerCase().includes(q);
+        String(p.consultantName || '').toLowerCase().includes(q) ||
+        String(p.location || '').toLowerCase().includes(q);
       const matchType = filterContractType === 'ALL' || p.contractType === filterContractType;
-      const matchStatus = filterStatus === 'ALL' || p.status === filterStatus;
-      return matchQuery && matchType && matchStatus;
-    });
-  }, [displayedProjects, searchQuery, filterContractType, filterStatus]);
+      const matchStatus = archiveScope === 'ARCHIVED' || filterStatus === 'ALL' || p.status === filterStatus;
 
-  // Portfolio-wide Executive Aggregations
+      const meta = projectMetricsMap.get(p.id);
+      let matchRisk = true;
+      if (riskFilter === 'WARRANTIES') {
+        matchRisk = (meta?.expiringWarrantyCount || 0) > 0;
+      } else if (riskFilter === 'ARTICLE29') {
+        matchRisk = Boolean(meta?.fin.isOver25 || meta?.fin.isNear25);
+      } else if (riskFilter === 'WBS') {
+        matchRisk = Boolean(meta && meta.tm.wbsRowCount > 0 && !meta.tm.isWbsBalanced);
+      }
+
+      return matchQuery && matchType && matchStatus && matchRisk;
+    });
+
+    const sorted = [...list];
+    sorted.sort((a, b) => {
+      const ma = projectMetricsMap.get(a.id);
+      const mb = projectMetricsMap.get(b.id);
+      if (sortBy === 'BUDGET_DESC') {
+        const ba = convertToPortfolioCurrency(ma?.fin.currentCeiling || 0, a.currency, portfolioCurrency);
+        const bb = convertToPortfolioCurrency(mb?.fin.currentCeiling || 0, b.currency, portfolioCurrency);
+        return bb - ba;
+      }
+      if (sortBy === 'RISK_DESC') {
+        const ra = Math.max(ma?.fin.positivePct || 0, ma?.fin.negativePct || 0, (ma?.fin.newWorkPct || 0) * 2.5);
+        const rb = Math.max(mb?.fin.positivePct || 0, mb?.fin.negativePct || 0, (mb?.fin.newWorkPct || 0) * 2.5);
+        return rb - ra;
+      }
+      if (sortBy === 'SPI_ASC') {
+        return (ma?.tm.spi ?? 1) - (mb?.tm.spi ?? 1);
+      }
+      // NEWEST
+      return Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0);
+    });
+    return sorted;
+  }, [displayedProjects, archiveScope, searchQuery, filterContractType, filterStatus, riskFilter, sortBy, projectMetricsMap, portfolioCurrency]);
+
+  // Portfolio-wide Executive Aggregations (currency-normalized to portfolioCurrency)
   const portfolioMetrics = useMemo(() => {
     let totalInitial = 0;
     let totalRevisions = 0;
     let totalCeiling = 0;
     let totalCertified = 0;
+    let totalInProgressWork = 0;
     let totalBacklog = 0;
+    let totalRetentionHeld = 0;
+    let totalEarnedValue = 0;
     let activeCount = 0;
+    let archivedCount = 0;
     let totalWarranties = 0;
     let totalWarrantyValue = 0;
-    let expiringWarranties: { project: Project; warranty: ContractWarranty; info: ReturnType<typeof getWarrantyStatusInfo> }[] = [];
-    let highVariationProjects: { project: Project; fin: ReturnType<typeof getProjectFinancials> }[] = [];
-    let unbalancedWbsProjects: { project: Project; tm: ReturnType<typeof getProjectTimeAndEvmMetrics> }[] = [];
+    let hasMixedCurrencies = false;
+    const seenCurrencies = new Set<PortfolioCurrency>();
+
+    const expiringWarranties: { project: Project; warranty: ContractWarranty; info: ReturnType<typeof getWarrantyStatusInfo> }[] = [];
+    const highVariationProjects: { project: Project; fin: ReturnType<typeof getProjectFinancials> }[] = [];
+    const unbalancedWbsProjects: { project: Project; tm: ReturnType<typeof getProjectTimeAndEvmMetrics> }[] = [];
+    const guaranteeTrackingItems: { project: Project; guarantee: ContractGuaranteeRetentionStatus }[] = [];
+    const typeCounts: Record<string, { label: string; count: number; ceiling: number }> = {
+      'فهرست بهایی': { label: 'فهرست بهایی', count: 0, ceiling: 0 },
+      CBS: { label: 'ساختار شکست (CBS)', count: 0, ceiling: 0 },
+      LUMP_SUM: { label: 'سرجمع (مقطوع)', count: 0, ceiling: 0 },
+      COST_PLUS: { label: 'مدیریت پیمان', count: 0, ceiling: 0 },
+    };
 
     let weightedPlanSum = 0;
     let weightedActSum = 0;
     let weightBaseSum = 0;
 
     displayedProjects.forEach(p => {
-      const fin = getProjectFinancials(p);
-      const tm = getProjectTimeAndEvmMetrics(p);
-      totalInitial += fin.initialBudget;
-      totalRevisions += fin.revisionsDelta;
-      totalCeiling += fin.currentCeiling;
-      totalCertified += fin.certifiedWork;
-      totalBacklog += fin.remainingBacklog;
-      if (p.status === 'ACTIVE' || p.status === 'REGISTERED') activeCount++;
+      const meta = projectMetricsMap.get(p.id);
+      const fin = meta?.fin || getProjectFinancials(p);
+      const tm = meta?.tm || getProjectTimeAndEvmMetrics(p);
+      const unit = normalizeCurrencyUnit(p.currency);
+      seenCurrencies.add(unit);
 
-      const wBase = fin.currentCeiling > 0 ? fin.currentCeiling : 1;
+      const convInitial = convertToPortfolioCurrency(fin.initialBudget, p.currency, portfolioCurrency);
+      const convRevs = convertToPortfolioCurrency(fin.revisionsDelta, p.currency, portfolioCurrency);
+      const convCeiling = convertToPortfolioCurrency(fin.currentCeiling, p.currency, portfolioCurrency);
+      const convCertified = convertToPortfolioCurrency(fin.certifiedWork, p.currency, portfolioCurrency);
+      const convInProgress = convertToPortfolioCurrency(fin.inProgressWork || 0, p.currency, portfolioCurrency);
+      const convBacklog = convertToPortfolioCurrency(fin.remainingBacklog, p.currency, portfolioCurrency);
+
+      totalInitial += convInitial;
+      totalRevisions += convRevs;
+      totalCeiling += convCeiling;
+      totalCertified += convCertified;
+      totalInProgressWork += convInProgress;
+      totalBacklog += convBacklog;
+
+      const evm = computeContractEvmSnapshot(fin, tm.plannedProgress, tm.actualProgress);
+      totalEarnedValue += convertToPortfolioCurrency(evm.earnedValue, p.currency, portfolioCurrency);
+
+      const guarantee = computeGuaranteeAndRetentionStatus(p, fin);
+      if (p.status !== 'ARCHIVED') {
+        totalRetentionHeld += convertToPortfolioCurrency(
+          guarantee.currentlyHeldRetention,
+          p.currency,
+          portfolioCurrency
+        );
+        if (
+          guarantee.tempDeliveryDate ||
+          guarantee.finalDeliveryDate ||
+          guarantee.totalRetentionDeducted > 0 ||
+          p.status === 'COMPLETED'
+        ) {
+          guaranteeTrackingItems.push({ project: p, guarantee });
+        }
+      }
+
+      if (p.status === 'ACTIVE' || p.status === 'REGISTERED') activeCount++;
+      if (p.status === 'ARCHIVED') archivedCount++;
+
+      const typeKey = typeCounts[p.contractType || 'فهرست بهایی'] ? (p.contractType || 'فهرست بهایی') : 'فهرست بهایی';
+      typeCounts[typeKey].count += 1;
+      typeCounts[typeKey].ceiling += convCeiling;
+
+      const wBase = convCeiling > 0 ? convCeiling : 1;
       weightedPlanSum += tm.plannedProgress * wBase;
       weightedActSum += tm.actualProgress * wBase;
       weightBaseSum += wBase;
@@ -4564,7 +6261,7 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
       (p.warranties || []).forEach(w => {
         if (w.status === 'ACTIVE' || w.status === 'EXTENDED') {
           totalWarranties++;
-          totalWarrantyValue += Number(w.amount || 0);
+          totalWarrantyValue += convertToPortfolioCurrency(Number(w.amount || 0), p.currency, portfolioCurrency);
         }
         const info = getWarrantyStatusInfo(w);
         if (info.tone === 'warning' || info.tone === 'expired') {
@@ -4573,6205 +6270,231 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
       });
     });
 
+    hasMixedCurrencies = seenCurrencies.size > 1;
     const avgPlanned = weightBaseSum > 0 ? Number((weightedPlanSum / weightBaseSum).toFixed(1)) : 0;
     const avgActual = weightBaseSum > 0 ? Number((weightedActSum / weightBaseSum).toFixed(1)) : 0;
     const portfolioSpi = avgPlanned > 0 ? Number((avgActual / avgPlanned).toFixed(2)) : 1.0;
+    const portfolioCpi =
+      totalCertified > 0 && totalEarnedValue > 0
+        ? Number(Math.min(9.99, totalEarnedValue / totalCertified).toFixed(2))
+        : null;
+
+    const guaranteePhaseRank: Record<ContractGuaranteeRetentionStatus['phase'], number> = {
+      GUARANTEE_MATURED_PENDING_FINAL: 0,
+      GUARANTEE_ENDING_SOON: 1,
+      TEMP_DELIVERED_WARRANTY_ACTIVE: 2,
+      IN_EXECUTION: 3,
+      FINAL_DELIVERED_CLOSED: 4,
+    };
+    guaranteeTrackingItems.sort(
+      (a, b) => guaranteePhaseRank[a.guarantee.phase] - guaranteePhaseRank[b.guarantee.phase]
+    );
 
     return {
       totalInitial,
       totalRevisions,
       totalCeiling,
       totalCertified,
+      totalInProgressWork,
       totalBacklog,
+      totalRetentionHeld,
       activeCount,
+      nonArchivedCount: displayedProjects.length - archivedCount,
+      archivedCount,
       totalWarranties,
       totalWarrantyValue,
+      hasMixedCurrencies,
       expiringWarranties,
       highVariationProjects,
       unbalancedWbsProjects,
+      guaranteeTrackingItems,
+      typeDistribution: Object.entries(typeCounts)
+        .map(([key, val]) => ({ key, ...val }))
+        .filter(item => item.count > 0),
       avgPlanned,
       avgActual,
-      portfolioSpi
+      portfolioSpi,
+      portfolioCpi,
     };
-  }, [displayedProjects]);
+  }, [displayedProjects, projectMetricsMap, portfolioCurrency]);
 
   return (
     <div className="theme-adaptive-module space-y-6 pb-12 text-right text-stone-900 dark:text-slate-100" dir="rtl">
       
-      {/* 1. EXECUTIVE COMMAND HEADER */}
-      <div className="bg-white dark:bg-slate-900 p-6 md:p-8 rounded-[2.25rem] border border-stone-200/80 dark:border-slate-800 shadow-sm relative overflow-hidden">
-        <div className="absolute top-0 left-0 w-44 h-44 bg-amber-500/5 rounded-br-[6rem] -translate-x-10 -translate-y-10 pointer-events-none"></div>
-        
-        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-6 relative z-10">
-          <div className="flex items-start sm:items-center gap-4">
-            <div className="w-14 h-14 bg-gradient-to-br from-amber-500 to-amber-600 text-stone-950 rounded-2xl flex items-center justify-center shadow-lg shadow-amber-500/20 border border-amber-400/30 shrink-0">
-              <Building2 size={28} strokeWidth={2.4} />
-            </div>
-            <div>
-              <div className="flex items-center gap-2.5 flex-wrap">
-                <h2 className="text-xl md:text-2xl font-black text-stone-900 dark:text-white tracking-tight">
-                  مدیریت جامع قراردادها و پیمان‌ها
-                </h2>
-                <span className="px-2.5 py-0.5 bg-amber-500/10 text-amber-700 dark:text-amber-400 border border-amber-500/20 rounded-lg text-[10px] font-black">
-                  PMO & Contract Control
-                </span>
-              </div>
-              <p className="text-stone-500 dark:text-slate-400 text-xs font-bold mt-1.5 leading-relaxed">
-                یکپارچه‌سازی شناسنامه پیمان، کنترل سقف قانونی ۲۵٪ (ماده ۲۹)، ساختار شکست WBS/CBS، رادار تضامین و بیمه‌نامه‌ها و شاخص‌های ارزش کسب‌شده (EVM)
-              </p>
-            </div>
-          </div>
+      <ContractsPortfolioView
+        displayedProjects={displayedProjects}
+        filteredProjects={filteredProjects}
+        projectMetricsMap={projectMetricsMap}
+        portfolioMetrics={portfolioMetrics}
+        mainViewTab={mainViewTab}
+        setMainViewTab={setMainViewTab}
+        archiveScope={archiveScope}
+        setArchiveScope={setArchiveScope}
+        portfolioCurrency={portfolioCurrency}
+        setPortfolioCurrency={setPortfolioCurrency}
+        searchQuery={searchQuery}
+        setSearchQuery={setSearchQuery}
+        filterContractType={filterContractType}
+        setFilterContractType={setFilterContractType}
+        filterStatus={filterStatus}
+        setFilterStatus={setFilterStatus}
+        riskFilter={riskFilter}
+        setRiskFilter={setRiskFilter}
+        sortBy={sortBy}
+        setSortBy={setSortBy}
+        canCreate={canCreate}
+        canAssignProjectOrgs={canAssignProjectOrgs}
+        isSystemAdmin={isSystemAdmin}
+        pendingApprovalCount={pendingApprovalProjects.length}
+        pendingChangeRequestCount={pendingChangeRequests.length}
+        pendingRequestByProjectId={pendingRequestByProjectId}
+        onQuickApproveContract={(proj) => handleApproveNewContract(proj)}
+        onOpenContract360={(proj) => setDrawer360ProjectId(proj.id)}
+        showMyRequestsTab={!isSystemAdmin && (canCreate || mySubmittedContracts.length > 0 || myChangeRequests.length > 0)}
+        myRequestsCount={myOpenRequestsCount}
+        myRequestsViewContent={
+          !isSystemAdmin ? (
+            <MyContractRequestsPanel
+              mySubmittedContracts={mySubmittedContracts}
+              myChangeRequests={myChangeRequests}
+              getContractTypeLabel={getContractTypeLabel}
+              onEditRejectedOrPendingContract={(proj) => handleOpenModal(proj)}
+              onOpenContract360={(proj) => setDrawer360ProjectId(proj.id)}
+              projectsById={projectsByIdMap}
+            />
+          ) : null
+        }
+        governanceViewContent={
+          isSystemAdmin ? (
+            <ContractGovernancePanel
+              projects={projects}
+              pendingContracts={pendingApprovalProjects}
+              changeRequests={changeRequests}
+              auditRecords={auditRecords}
+              getContractTypeLabel={getContractTypeLabel}
+              onApproveNewContract={handleApproveNewContract}
+              onRejectNewContract={handleRejectNewContract}
+              onApproveChangeRequest={handleApproveChangeRequest}
+              onRejectChangeRequest={handleRejectChangeRequest}
+              onPreviewProjectDatasheet={(proj) => handlePrintProjectContractSummary(proj)}
+            />
+          ) : null
+        }
+        normalizeCurrencyUnit={normalizeCurrencyUnit}
+        getContractTypeLabel={getContractTypeLabel}
+        getContractStatusMeta={getContractStatusMeta}
+        getWarrantyStatusInfo={getWarrantyStatusInfo}
+        resolveParticipatingOrgs={(proj) => SystemAdminService.resolveProjectParticipatingOrgs(proj)}
+        onCreateNew={() => handleOpenModal(null)}
+        onEditProject={(proj) => handleOpenModal(proj)}
+        onPrintProject={(proj) => handlePrintProjectContractSummary(proj)}
+        onAssignOrgs={(proj) => handleOpenOrgAssignModal(proj)}
+        onRequestArchiveToggle={(proj) => handleRequestArchiveToggle(proj)}
+        onRequestDelete={(proj) => handleOpenDeleteModal(proj)}
+        onExportExcel={() => handleExportProjectsExcel(filteredProjects)}
+        onExportSingleContractBackup={(proj) => handleExportSingleContractBackup(proj)}
+        onExportAllContractsBackup={() => handleExportAllContractsBackup()}
+        onOpenImportBackupModal={() => handleRequestOpenImportBackupModal()}
+      />
 
-          <div className="flex flex-wrap items-center gap-3">
-            {/* View Mode Switcher */}
-            <div className="flex bg-stone-100 dark:bg-slate-800 p-1 rounded-2xl border border-stone-200/70 dark:border-slate-700">
-              <button
-                type="button"
-                onClick={() => setMainViewTab('registry')}
-                className={`px-4 py-2 rounded-xl text-xs font-black flex items-center gap-2 transition-all cursor-pointer ${
-                  mainViewTab === 'registry'
-                    ? 'bg-stone-900 dark:bg-amber-500 text-white dark:text-stone-950 shadow-sm'
-                    : 'text-stone-600 dark:text-slate-400 hover:text-stone-900 dark:hover:text-white'
-                }`}
-              >
-                <BookOpen size={15} />
-                <span>دفتر ثبت قراردادها ({displayedProjects.length.toLocaleString('fa-IR')})</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setMainViewTab('dashboard')}
-                className={`px-4 py-2 rounded-xl text-xs font-black flex items-center gap-2 transition-all cursor-pointer ${
-                  mainViewTab === 'dashboard'
-                    ? 'bg-stone-900 dark:bg-amber-500 text-white dark:text-stone-950 shadow-sm'
-                    : 'text-stone-600 dark:text-slate-400 hover:text-stone-900 dark:hover:text-white'
-                }`}
-              >
-                <TrendingUp size={15} />
-                <span>داشبورد تحلیلی و رادار پیمان‌ها</span>
-              </button>
-            </div>
-
-
-            {canCreate && (
-              <button 
-                type="button"
-                onClick={() => handleOpenModal(null)} 
-                className="flex items-center justify-center gap-2 bg-amber-500 hover:bg-amber-600 text-stone-950 px-5 py-2.5 rounded-2xl shadow-lg shadow-amber-500/20 hover:scale-[1.01] active:scale-95 transition-all font-black text-xs cursor-pointer"
-              >
-                <Plus size={18} strokeWidth={2.8} />
-                <span>ثبت قرارداد جدید</span>
-              </button>
-            )}
-          </div>
-        </div>
-
-        {/* 2. 4-PERSPECTIVE EXECUTIVE KPI STRIP */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 mt-6 pt-6 border-t border-stone-100 dark:border-slate-800">
-          {/* Card 1: Contract & Budget Ceiling */}
-          <div className="p-4 rounded-2xl bg-[#faf8f4] dark:bg-slate-800/70 border border-stone-200/70 dark:border-slate-700/80 flex flex-col justify-between">
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-[11px] font-black text-stone-500 dark:text-slate-400">سقف کل پیمان‌های جاری (Current Ceiling)</span>
-              <span className="p-2 rounded-xl bg-amber-500/10 text-amber-600 dark:text-amber-400"><DollarSign size={16} /></span>
-            </div>
-            <div className="text-lg font-black font-mono text-stone-900 dark:text-white tabular-nums">
-              {portfolioMetrics.totalCeiling.toLocaleString('fa-IR')} <span className="text-[10px] font-sans text-stone-500">تومان</span>
-            </div>
-            <div className="flex items-center justify-between mt-2.5 pt-2 border-t border-stone-200/60 dark:border-slate-700 text-[10px] font-bold text-stone-500 dark:text-slate-400">
-              <span>مبلغ اولیه: {portfolioMetrics.totalInitial.toLocaleString('fa-IR')}</span>
-              <span className="text-emerald-600 dark:text-emerald-400 font-black">{portfolioMetrics.activeCount.toLocaleString('fa-IR')} پیمان فعال</span>
-            </div>
-          </div>
-
-          {/* Card 2: Technical Office & Article 29 / Certified Work */}
-          <div className="p-4 rounded-2xl bg-[#faf8f4] dark:bg-slate-800/70 border border-stone-200/70 dark:border-slate-700/80 flex flex-col justify-between">
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-[11px] font-black text-stone-500 dark:text-slate-400">کارکرد تاییدشده و تراز ماده ۲۹</span>
-              <span className="p-2 rounded-xl bg-blue-500/10 text-blue-600 dark:text-blue-400"><Scale size={16} /></span>
-            </div>
-            <div className="text-lg font-black font-mono text-blue-700 dark:text-blue-400 tabular-nums">
-              {portfolioMetrics.totalCertified.toLocaleString('fa-IR')} <span className="text-[10px] font-sans text-stone-500">تومان کارکرد</span>
-            </div>
-            <div className="flex items-center justify-between mt-2.5 pt-2 border-t border-stone-200/60 dark:border-slate-700 text-[10px] font-bold text-stone-500 dark:text-slate-400">
-              <span>مانده تعهدات: {portfolioMetrics.totalBacklog.toLocaleString('fa-IR')}</span>
-              <span className={portfolioMetrics.totalRevisions >= 0 ? 'text-amber-600 font-black' : 'text-rose-600 font-black'}>
-                الحاقیه‌ها: {portfolioMetrics.totalRevisions >= 0 ? '+' : ''}{portfolioMetrics.totalRevisions.toLocaleString('fa-IR')}
-              </span>
-            </div>
-          </div>
-
-          {/* Card 3: PMO Schedule & EVM (SPI) */}
-          <div className="p-4 rounded-2xl bg-[#faf8f4] dark:bg-slate-800/70 border border-stone-200/70 dark:border-slate-700/80 flex flex-col justify-between">
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-[11px] font-black text-stone-500 dark:text-slate-400">پیشرفت وزنی پرتفوی و شاخص SPI</span>
-              <span className="p-2 rounded-xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"><Activity size={16} /></span>
-            </div>
-            <div className="flex items-baseline justify-between">
-              <div className="text-lg font-black font-mono text-stone-900 dark:text-white tabular-nums">
-                واقعی: {portfolioMetrics.avgActual}٪ <span className="text-xs text-stone-400 font-normal">/ برنامه: {portfolioMetrics.avgPlanned}٪</span>
-              </div>
-              <span className={`px-2 py-0.5 rounded-lg text-[10px] font-mono font-black ${
-                portfolioMetrics.portfolioSpi >= 0.95
-                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
-                  : portfolioMetrics.portfolioSpi >= 0.8
-                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
-                    : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
-              }`}>
-                SPI: {portfolioMetrics.portfolioSpi}
-              </span>
-            </div>
-            <div className="w-full bg-stone-200 dark:bg-slate-700 h-2 rounded-full overflow-hidden mt-2.5">
-              <div
-                className="bg-emerald-500 h-full rounded-full transition-all duration-500"
-                style={{ width: `${Math.min(100, portfolioMetrics.avgActual)}%` }}
-              />
-            </div>
-          </div>
-
-          {/* Card 4: Warranties & Insurance Risk Radar */}
-          <div className="p-4 rounded-2xl bg-[#faf8f4] dark:bg-slate-800/70 border border-stone-200/70 dark:border-slate-700/80 flex flex-col justify-between">
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-[11px] font-black text-stone-500 dark:text-slate-400">رادار تضامین بانکی و بیمه‌نامه‌ها</span>
-              <span className="p-2 rounded-xl bg-purple-500/10 text-purple-600 dark:text-purple-400"><ShieldCheck size={16} /></span>
-            </div>
-            <div className="text-lg font-black font-mono text-stone-900 dark:text-white tabular-nums">
-              {portfolioMetrics.totalWarranties.toLocaleString('fa-IR')} <span className="text-xs font-sans text-stone-500">سند معتبر فعال</span>
-            </div>
-            <div className="flex items-center justify-between mt-2.5 pt-2 border-t border-stone-200/60 dark:border-slate-700 text-[10px] font-bold">
-              <span className="text-stone-500 dark:text-slate-400">ارزش: {portfolioMetrics.totalWarrantyValue.toLocaleString('fa-IR')}</span>
-              {portfolioMetrics.expiringWarranties.length > 0 ? (
-                <span className="text-rose-600 dark:text-rose-400 font-black flex items-center gap-1">
-                  <AlertTriangle size={12} /> {portfolioMetrics.expiringWarranties.length.toLocaleString('fa-IR')} هشدار سررسید
-                </span>
-              ) : (
-                <span className="text-emerald-600 dark:text-emerald-400 font-black">بدون ریسک انقضا</span>
-              )}
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* 3. SMART CONTRACTUAL & LEGAL EARLY-WARNING BANNER */}
-      {(portfolioMetrics.expiringWarranties.length > 0 || portfolioMetrics.highVariationProjects.length > 0 || portfolioMetrics.unbalancedWbsProjects.length > 0) && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 animate-fadeIn">
-          {portfolioMetrics.expiringWarranties.length > 0 && (
-            <div className="p-4 rounded-2xl bg-rose-50/90 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/60 flex items-start gap-3">
-              <AlertTriangle size={20} className="text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
-              <div className="text-xs space-y-1">
-                <span className="font-black text-rose-900 dark:text-rose-200 block">
-                  هشدار سررسید تضامین و بیمه‌نامه‌ها ({portfolioMetrics.expiringWarranties.length.toLocaleString('fa-IR')} مورد)
-                </span>
-                <p className="text-[11px] font-bold text-rose-700 dark:text-rose-300 leading-relaxed">
-                  {portfolioMetrics.expiringWarranties.slice(0, 2).map(x => `${x.project.title} (شماره ${x.warranty.referenceNumber}: ${x.info.label})`).join(' | ')}
-                </p>
-              </div>
-            </div>
-          )}
-
-          {portfolioMetrics.highVariationProjects.length > 0 && (
-            <div className="p-4 rounded-2xl bg-amber-50/90 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 flex items-start gap-3">
-              <Scale size={20} className="text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-              <div className="text-xs space-y-1">
-                <span className="font-black text-amber-900 dark:text-amber-200 block">
-                  کنترل سقف مجاز ۲۵٪ ماده ۲۹ شرایط عمومی پیمان ({portfolioMetrics.highVariationProjects.length.toLocaleString('fa-IR')} پیمان)
-                </span>
-                <p className="text-[11px] font-bold text-amber-800 dark:text-amber-300 leading-relaxed">
-                  {portfolioMetrics.highVariationProjects.slice(0, 2).map(x => `${x.project.title} (افزایش: ${x.fin.positivePct}٪)`).join(' | ')}
-                </p>
-              </div>
-            </div>
-          )}
-
-          {portfolioMetrics.unbalancedWbsProjects.length > 0 && (
-            <div className="p-4 rounded-2xl bg-blue-50/90 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800/60 flex items-start gap-3">
-              <FolderKanban size={20} className="text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
-              <div className="text-xs space-y-1">
-                <span className="font-black text-blue-900 dark:text-blue-200 block">
-                  عدم تراز ۱۰۰٪ اوزان ساختار شکست WBS ({portfolioMetrics.unbalancedWbsProjects.length.toLocaleString('fa-IR')} پیمان)
-                </span>
-                <p className="text-[11px] font-bold text-blue-800 dark:text-blue-300 leading-relaxed">
-                  جهت دقت محاسبات EVM و نمودار S، وارد ویرایش پیمان شده و دکمه «نرمال‌سازی خودکار اوزان به ۱۰۰٪» را بزنید.
-                </p>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* 4. SEARCH & FILTER BAR */}
-      <div className="bg-white dark:bg-slate-900 p-4 rounded-3xl border border-stone-200/70 dark:border-slate-800 shadow-sm flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
-        <div className="relative flex-1">
-          <Search size={17} className="absolute right-3.5 top-3 text-stone-400" />
-          <input
-            type="text"
-            placeholder="جستجو بر اساس شماره قرارداد، عنوان پروژه، کارفرما، پیمانکار یا مشاور..."
-            value={searchQuery}
-            onChange={e => setSearchQuery(e.target.value)}
-            className="w-full pr-10 pl-4 py-2.5 bg-[#faf8f4] dark:bg-slate-800 border border-stone-200/70 dark:border-slate-700 rounded-2xl text-xs font-bold text-stone-800 dark:text-slate-100 outline-none focus:border-amber-500"
-          />
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="flex items-center gap-1.5 bg-[#faf8f4] dark:bg-slate-800 px-3 py-2 rounded-2xl border border-stone-200/70 dark:border-slate-700">
-            <Filter size={14} className="text-stone-400" />
-            <span className="text-[10px] font-black text-stone-500 dark:text-slate-400">الگوی پیمان:</span>
-            <select
-              value={filterContractType}
-              onChange={e => setFilterContractType(e.target.value)}
-              className="bg-transparent text-xs font-black text-stone-800 dark:text-slate-100 outline-none cursor-pointer"
-            >
-              <option value="ALL">همه الگوها</option>
-              <option value="فهرست بهایی">فهرست بهایی</option>
-              <option value="CBS">CBS (ساختار شکست)</option>
-              <option value="LUMP_SUM">سرجمع (Lump Sum)</option>
-              <option value="COST_PLUS">مدیریت پیمان (Cost-Plus)</option>
-            </select>
-          </div>
-
-          <div className="flex items-center gap-1.5 bg-[#faf8f4] dark:bg-slate-800 px-3 py-2 rounded-2xl border border-stone-200/70 dark:border-slate-700">
-            <span className="text-[10px] font-black text-stone-500 dark:text-slate-400">وضعیت:</span>
-            <select
-              value={filterStatus}
-              onChange={e => setFilterStatus(e.target.value)}
-              className="bg-transparent text-xs font-black text-stone-800 dark:text-slate-100 outline-none cursor-pointer"
-            >
-              <option value="ALL">همه وضعیت‌ها</option>
-              <option value="REGISTERED">ثبت شده</option>
-              <option value="ACTIVE">فعال و در حال اجرا</option>
-              <option value="PENDING">در حال تعلیق</option>
-              <option value="COMPLETED">تحویل / تکمیل شده</option>
-              <option value="ARCHIVED">بایگانی شده</option>
-            </select>
-          </div>
-        </div>
-      </div>
-
-      {/* 5A. CONTRACT REGISTRY TABLE VIEW */}
-      {mainViewTab === 'registry' && (
-        <div className="bg-white dark:bg-slate-900 rounded-[2rem] border border-stone-200/70 dark:border-slate-800 shadow-sm overflow-hidden text-right">
-          {filteredProjects.length === 0 ? (
-            <div className="p-10 md:p-14 text-center space-y-5">
-              <div className="w-16 h-16 rounded-3xl bg-amber-500/10 border border-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto">
-                <FileText size={32} />
-              </div>
-              <div className="max-w-xl mx-auto space-y-2">
-                <h3 className="text-base font-black text-stone-900 dark:text-white">
-                  {displayedProjects.length === 0 ? 'هنوز هیچ قرارداد یا پیمانی در سامانه ثبت نشده است' : 'قراردادی با فیلترهای انتخابی یافت نشد'}
-                </h3>
-                <p className="text-xs font-bold text-stone-500 dark:text-slate-400 leading-relaxed">
-                  در این بخش می‌توانید قراردادهای فهرست‌بهایی، ساختار شکست هزینه (CBS)، مقطوع (Lump Sum) و مدیریت پیمان را به همراه نقاط عطف زمانی، تضامین بانکی، بیمه‌نامه‌های کارگاهی، الحاقیه‌های ماده ۲۹ و ساختار شکست WBS/CBS تعریف و مدیریت نمایید.
-                </p>
-              </div>
-              {canCreate && displayedProjects.length === 0 && (
-                <button
-                  type="button"
-                  onClick={() => setIsSmartWizardOpen(true)}
-                  className="inline-flex items-center gap-2 px-6 py-3 bg-amber-500 hover:bg-amber-600 text-stone-950 rounded-2xl text-xs font-black shadow-lg shadow-amber-500/20 transition-all cursor-pointer"
-                >
-                  <Plus size={18} />
-                  <span>ثبت اولین قرارداد در سامانه</span>
-                </button>
-              )}
-            </div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-right border-collapse min-w-[1150px]">
-                <thead>
-                  <tr className="bg-[#faf8f4] dark:bg-slate-800/90 border-b border-stone-200/70 dark:border-slate-700 text-[11px] font-black text-stone-500 dark:text-slate-400">
-                    <th className="p-4">شماره و عنوان رسمی پیمان</th>
-                    <th className="p-4">الگو و سلامت ساختار شکست</th>
-                    <th className="p-4">ارکان پیمان (کارفرما / مشاور / پیمانکار)</th>
-                    <th className="p-4">مبلغ اولیه، سقف جاری و تراز ماده ۲۹</th>
-                    <th className="p-4">پیشرفت فیزیکی، زمانی و SPI</th>
-                    <th className="p-4 text-center">تضامین و بیمه‌نامه‌ها</th>
-                    <th className="p-4 text-center">وضعیت</th>
-                    <th className="p-4 text-center">عملیات مدیریتی</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-stone-100 dark:divide-slate-800 text-xs">
-                  {filteredProjects.map((p) => {
-                    const fin = getProjectFinancials(p);
-                    const tm = getProjectTimeAndEvmMetrics(p);
-                    const warranties = p.warranties || [];
-                    const expiringCount = warranties.filter(w => {
-                      const st = getWarrantyStatusInfo(w);
-                      return st.tone === 'warning' || st.tone === 'expired';
-                    }).length;
-
-                    return (
-                      <tr key={p.id} className="hover:bg-[#faf8f4]/70 dark:hover:bg-slate-800/50 transition-colors group">
-                        {/* Col 1: Contract Number & Title */}
-                        <td className="p-4 align-top">
-                          <div className="flex items-center gap-2">
-                            <span className="font-mono font-black text-xs text-amber-700 dark:text-amber-400 bg-amber-500/10 border border-amber-500/20 px-2.5 py-0.5 rounded-lg">
-                              {p.contractNumber || `PRJ-${p.id.toUpperCase().substring(0, 4)}`}
-                            </span>
-                            {p.projectType && (
-                              <span className="text-[10px] font-black text-stone-500 dark:text-slate-400 bg-stone-100 dark:bg-slate-800 px-2 py-0.5 rounded-md">
-                                {p.projectType}
-                              </span>
-                            )}
-                          </div>
-                          <span className="text-xs text-stone-900 dark:text-white font-black block mt-1.5 leading-snug max-w-[240px]">
-                            {p.title}
-                          </span>
-                          {p.location && (
-                            <span className="text-[10px] text-stone-400 dark:text-slate-500 font-bold flex items-center gap-1 mt-1">
-                              <MapPin size={11} /> {p.location}
-                            </span>
-                          )}
-                        </td>
-
-                        {/* Col 2: Contract Type & WBS Health */}
-                        <td className="p-4 align-top space-y-1.5">
-                          <span className={`px-3 py-1 text-[10px] font-black rounded-lg inline-block ${
-                            p.contractType === 'CBS' ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 border border-amber-200 dark:border-amber-800' :
-                            p.contractType === 'LUMP_SUM' ? 'bg-stone-900 text-white dark:bg-slate-700' :
-                            p.contractType === 'COST_PLUS' ? 'bg-stone-100 text-stone-700 dark:bg-slate-800 dark:text-slate-300 border border-stone-200 dark:border-slate-700' :
-                            'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60'
-                          }`}>
-                            {p.contractType === 'CBS' ? 'CBS (ساختار شکست)' :
-                             p.contractType === 'LUMP_SUM' ? 'سرجمع (Lump Sum)' :
-                             p.contractType === 'COST_PLUS' ? 'مدیریت پیمان (Cost-Plus)' :
-                             'فهرست بهایی'}
-                          </span>
-                          <div className="text-[10px] font-bold text-stone-500 dark:text-slate-400">
-                            {tm.wbsRowCount > 0 ? (
-                              <span className={tm.isWbsBalanced ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
-                                {tm.wbsRowCount.toLocaleString('fa-IR')} ردیف WBS (وزن: {tm.wbsTotalWeight}٪)
-                              </span>
-                            ) : (
-                              <span className="text-stone-400">فاقد جدول زمان‌بندی WBS</span>
-                            )}
-                          </div>
-                        </td>
-
-                        {/* Col 3: Stakeholders */}
-                        <td className="p-4 align-top space-y-1 text-[11px] font-bold">
-                          {(() => {
-                            const linked = SystemAdminService.resolveProjectParticipatingOrgs(p);
-                            return (
-                              <>
-                                <div className="text-stone-700 dark:text-slate-200 flex items-center gap-1">
-                                  <span className="text-stone-400 text-[10px]">کارفرما: </span>
-                                  <span>{p.employerName || linked.employerOrg?.name || '—'}</span>
-                                  {linked.employerOrg && (
-                                    <span title={`متصل به سازمان: ${linked.employerOrg.name}`} className="inline-flex shrink-0">
-                                      <CheckCircle2 size={12} className="text-emerald-600" />
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="text-stone-700 dark:text-slate-200 flex items-center gap-1">
-                                  <span className="text-stone-400 text-[10px]">پیمانکار: </span>
-                                  <span>{p.contractorName || linked.contractorOrg?.name || '—'}</span>
-                                  {linked.contractorOrg && (
-                                    <span title={`متصل به سازمان: ${linked.contractorOrg.name}`} className="inline-flex shrink-0">
-                                      <CheckCircle2 size={12} className="text-emerald-600" />
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="text-stone-500 dark:text-slate-400 text-[10px] flex items-center gap-1">
-                                  <span>مشاور: </span>
-                                  <span>{p.consultantName || linked.consultantOrg?.name || '—'}</span>
-                                  {linked.consultantOrg && (
-                                    <span title={`متصل به سازمان: ${linked.consultantOrg.name}`} className="inline-flex shrink-0">
-                                      <CheckCircle2 size={12} className="text-emerald-600" />
-                                    </span>
-                                  )}
-                                </div>
-                              </>
-                            );
-                          })()}
-                        </td>
-
-                        {/* Col 4: Financials & Legal 25% */}
-                        <td className="p-4 align-top space-y-1.5">
-                          <div className="font-mono font-black text-stone-900 dark:text-white text-xs tabular-nums">
-                            {fin.currentCeiling.toLocaleString('fa-IR')} <span className="text-[10px] font-sans text-stone-400">{p.currency || 'تومان'}</span>
-                          </div>
-                          <div className="text-[10px] font-bold text-stone-500 dark:text-slate-400">
-                            اولیه: {fin.initialBudget.toLocaleString('fa-IR')}
-                            {fin.revisionsDelta !== 0 && (
-                              <span className={`mr-1.5 font-mono font-black ${fin.revisionsDelta > 0 ? 'text-amber-600' : 'text-rose-600'}`}>
-                                ({fin.revisionsDelta > 0 ? '+' : ''}{fin.positivePct > 0 ? `${fin.positivePct}٪` : `-${fin.negativePct}٪`})
-                              </span>
-                            )}
-                          </div>
-                          {/* Legal 25% Bar */}
-                          <div className="space-y-0.5 pt-0.5">
-                            <div className="flex justify-between text-[9px] font-bold text-stone-400">
-                              <span>ماده ۲۹ (سقف ۲۵٪):</span>
-                              <span className={fin.isOver25 ? 'text-rose-600 font-black' : fin.isNear25 ? 'text-amber-600 font-black' : 'text-emerald-600 font-black'}>
-                                {fin.positivePct}٪ از ۲۵٪
-                              </span>
-                            </div>
-                            <div className="w-36 bg-stone-200 dark:bg-slate-700 h-1.5 rounded-full overflow-hidden">
-                              <div
-                                className={`h-full rounded-full ${fin.isOver25 ? 'bg-rose-500' : fin.isNear25 ? 'bg-amber-500' : 'bg-emerald-500'}`}
-                                style={{ width: `${Math.min(100, (fin.positivePct / 25) * 100)}%` }}
-                              />
-                            </div>
-                          </div>
-                        </td>
-
-                        {/* Col 5: Progress, Time & SPI */}
-                        <td className="p-4 align-top space-y-1.5">
-                          <div className="flex items-center justify-between gap-2 max-w-[160px]">
-                            <span className="text-[10px] font-black text-stone-700 dark:text-slate-200 font-mono">
-                              واقعی: {tm.actualProgress}٪ <span className="text-stone-400 font-normal">/ برنامه: {tm.plannedProgress}٪</span>
-                            </span>
-                            <span className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-black ${
-                              tm.spi >= 0.95 ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300' :
-                              tm.spi >= 0.8 ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300' :
-                              'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
-                            }`}>
-                              SPI {tm.spi}
-                            </span>
-                          </div>
-                          <div className="w-36 bg-stone-200 dark:bg-slate-700 h-1.5 rounded-full overflow-hidden">
-                            <div className="bg-amber-500 h-full rounded-full" style={{ width: `${Math.min(100, tm.actualProgress)}%` }} />
-                          </div>
-                          <div className="text-[10px] font-bold text-stone-400 font-mono">
-                            {tm.startDate || '—'} الی {tm.currentEndDate || '—'}
-                            {tm.extensionDays > 0 && <span className="text-amber-600 mr-1">(+{tm.extensionDays} روز)</span>}
-                          </div>
-                        </td>
-
-                        {/* Col 6: Warranties & Insurances */}
-                        <td className="p-4 align-top text-center space-y-1">
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-stone-100 dark:bg-slate-800 text-stone-700 dark:text-slate-200 text-[10px] font-black">
-                            <ShieldCheck size={13} className="text-amber-600" />
-                            {warranties.length.toLocaleString('fa-IR')} سند
-                          </span>
-                          {expiringCount > 0 && (
-                            <span className="block text-[9px] font-black text-rose-600 dark:text-rose-400">
-                              ⚠️ {expiringCount.toLocaleString('fa-IR')} نزدیک انقضا
-                            </span>
-                          )}
-                        </td>
-
-                        {/* Col 7: Status */}
-                        <td className="p-4 align-top text-center">
-                          <span className={`px-3 py-1 text-[10px] font-black rounded-full border inline-block ${
-                            p.status === 'REGISTERED'
-                              ? 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800'
-                              : p.status === 'ACTIVE' 
-                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800' 
-                                : p.status === 'PENDING'
-                                  ? 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800'
-                                  : p.status === 'COMPLETED'
-                                    ? 'bg-purple-50 text-purple-700 border-purple-200 dark:bg-purple-950/40 dark:text-purple-300 dark:border-purple-800'
-                                    : 'bg-stone-100 text-stone-500 border-stone-200 dark:bg-slate-800 dark:text-slate-400'
-                          }`}>
-                            {p.status === 'REGISTERED' ? 'ثبت اولیه' :
-                             p.status === 'ACTIVE' ? 'ابلاغ و فعال' :
-                             p.status === 'PENDING' ? 'تعلیق شده' :
-                             p.status === 'COMPLETED' ? 'تحویل / تکمیل' : 'بایگانی'}
-                          </span>
-                        </td>
-
-                        {/* Col 8: Actions */}
-                        <td className="p-4 align-top text-center">
-                          <div className="flex items-center justify-center gap-1.5 flex-wrap">
-                            <button
-                              type="button"
-                              onClick={() => handlePrintProjectContractSummary(p)}
-                              className="p-2 text-stone-500 hover:text-amber-700 hover:bg-amber-50 dark:hover:bg-slate-800 rounded-xl transition-all border border-stone-200/70 dark:border-slate-700 cursor-pointer"
-                              title="چاپ شناسنامه رسمی و خلاصه مدیریتی پیمان (A4)"
-                            >
-                              <Printer size={15} />
-                            </button>
-                            {canAssignProjectOrgs && (
-                              <button
-                                type="button"
-                                onClick={() => handleOpenOrgAssignModal(p)}
-                                className="px-2.5 py-2 bg-amber-500/15 hover:bg-amber-500 text-amber-900 dark:text-amber-300 hover:text-stone-950 rounded-xl transition-all text-[11px] font-black flex items-center gap-1 border border-amber-400/40 cursor-pointer"
-                                title="تخصیص سازمان‌های کارفرما، مشاور و پیمانکار و اعطای دسترسی خودکار به مدیران پروژه آن‌ها"
-                              >
-                                <Building2 size={14} />
-                                <span>تخصیص سازمان‌ها</span>
-                              </button>
-                            )}
-                            {canCreate && (
-                              <>
-                                <button 
-                                  type="button"
-                                  onClick={() => handleOpenModal(p)} 
-                                  className="px-3 py-2 bg-stone-900 dark:bg-amber-500 hover:bg-amber-600 text-white dark:text-stone-950 rounded-xl transition-all text-[11px] font-black flex items-center gap-1.5 shadow-sm cursor-pointer" 
-                                  title="مدیریت جامع، ویرایش مشخصات، تضامین، الحاقیه‌ها و WBS پیمان"
-                                >
-                                  <Edit3 size={14}/>
-                                  <span>مدیریت پیمان</span>
-                                </button>
-                                <button 
-                                  type="button"
-                                  onClick={() => { setProjectToDelete(p.id); setIsDeleteModalOpen(true); }} 
-                                  className="p-2 text-rose-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-xl transition-all border border-transparent hover:border-rose-200 cursor-pointer" 
-                                  title="حذف قرارداد"
-                                >
-                                  <Trash2 size={15}/>
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* 5B. ANALYTICAL DASHBOARD & PMO RADAR VIEW */}
-      {mainViewTab === 'dashboard' && (
-        <div className="space-y-6 animate-fadeIn">
-          {/* Grid of Contract Financial & Legal 25% Cards */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-            {filteredProjects.map(p => {
-              const fin = getProjectFinancials(p);
-              const tm = getProjectTimeAndEvmMetrics(p);
-              const cur = p.currency || 'تومان';
-              return (
-                <div key={p.id} className="bg-white dark:bg-slate-900 p-6 rounded-3xl border border-stone-200/80 dark:border-slate-800 shadow-sm space-y-4">
-                  <div className="flex items-start justify-between gap-3 border-b border-stone-100 dark:border-slate-800 pb-4">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono font-black text-xs px-2.5 py-0.5 rounded-lg bg-amber-500/10 text-amber-700 dark:text-amber-400 border border-amber-500/20">
-                          {p.contractNumber || `PRJ-${p.id}`}
-                        </span>
-                        <span className="text-[10px] font-black px-2 py-0.5 rounded-md bg-stone-100 dark:bg-slate-800 text-stone-600 dark:text-slate-300">
-                          {p.contractType}
-                        </span>
-                      </div>
-                      <h4 className="text-sm font-black text-stone-900 dark:text-white mt-1.5">{p.title}</h4>
-                      <p className="text-[11px] font-bold text-stone-400 mt-0.5">
-                        کارفرما: {p.employerName || '—'} | پیمانکار: {p.contractorName || '—'}
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => handlePrintProjectContractSummary(p)}
-                        className="p-2 rounded-xl bg-stone-100 dark:bg-slate-800 hover:bg-amber-100 text-stone-600 dark:text-slate-300 cursor-pointer"
-                        title="چاپ شناسنامه رسمی پیمان"
-                      >
-                        <Printer size={15} />
-                      </button>
-                      {canAssignProjectOrgs && (
-                        <button
-                          type="button"
-                          onClick={() => handleOpenOrgAssignModal(p)}
-                          className="px-2.5 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500 text-amber-900 dark:text-amber-300 hover:text-stone-950 text-[11px] font-black flex items-center gap-1 border border-amber-400/40 cursor-pointer"
-                          title="تخصیص سازمان‌های طرف قرارداد"
-                        >
-                          <Building2 size={13} />
-                          <span>سازمان‌ها</span>
-                        </button>
-                      )}
-                      {canCreate && (
-                        <button
-                          type="button"
-                          onClick={() => handleOpenModal(p)}
-                          className="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-stone-950 text-[11px] font-black cursor-pointer"
-                        >
-                          پرونده پیمان
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Financial & Deductions Grid */}
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
-                    <div className="p-3 rounded-2xl bg-[#faf8f4] dark:bg-slate-800/60 border border-stone-200/60 dark:border-slate-700">
-                      <span className="text-[10px] text-stone-400 font-bold block">مبلغ اولیه پیمان</span>
-                      <span className="font-mono font-black text-stone-800 dark:text-slate-100 text-xs mt-1 block">{fin.initialBudget.toLocaleString('fa-IR')}</span>
-                    </div>
-                    <div className="p-3 rounded-2xl bg-[#faf8f4] dark:bg-slate-800/60 border border-stone-200/60 dark:border-slate-700">
-                      <span className="text-[10px] text-stone-400 font-bold block">سقف جاری (با الحاقیه)</span>
-                      <span className="font-mono font-black text-amber-700 dark:text-amber-400 text-xs mt-1 block">{fin.currentCeiling.toLocaleString('fa-IR')}</span>
-                    </div>
-                    <div className="p-3 rounded-2xl bg-[#faf8f4] dark:bg-slate-800/60 border border-stone-200/60 dark:border-slate-700">
-                      <span className="text-[10px] text-stone-400 font-bold block">کارکرد تاییدشده</span>
-                      <span className="font-mono font-black text-emerald-700 dark:text-emerald-400 text-xs mt-1 block">{fin.certifiedWork.toLocaleString('fa-IR')}</span>
-                    </div>
-                    <div className="p-3 rounded-2xl bg-[#faf8f4] dark:bg-slate-800/60 border border-stone-200/60 dark:border-slate-700">
-                      <span className="text-[10px] text-stone-400 font-bold block">مانده تعهدات پیمان</span>
-                      <span className="font-mono font-black text-blue-700 dark:text-blue-400 text-xs mt-1 block">{fin.remainingBacklog.toLocaleString('fa-IR')}</span>
-                    </div>
-                  </div>
-
-                  {/* Article 29 (±25%) & EVM Bars */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                    <div className="p-3 rounded-2xl bg-stone-50 dark:bg-slate-800/40 border border-stone-200/50 dark:border-slate-700/60 space-y-1.5">
-                      <div className="flex justify-between text-[10px] font-black">
-                        <span className="text-stone-600 dark:text-slate-300">تراز ماده ۲۹ (سقف ۲۵٪ تغییر مقادیر)</span>
-                        <span className={fin.isOver25 ? 'text-rose-600' : 'text-emerald-600'}>
-                          افزایش: {fin.positivePct}٪ | کاهش: {fin.negativePct}٪
-                        </span>
-                      </div>
-                      <div className="w-full bg-stone-200 dark:bg-slate-700 h-2 rounded-full overflow-hidden">
-                        <div
-                          className={`h-full rounded-full ${fin.isOver25 ? 'bg-rose-500' : fin.isNear25 ? 'bg-amber-500' : 'bg-emerald-500'}`}
-                          style={{ width: `${Math.min(100, (fin.positivePct / 25) * 100)}%` }}
-                        />
-                      </div>
-                      <div className="text-[9px] font-bold text-stone-400 flex justify-between">
-                        <span>حداکثر مجاز (+۲۵٪): {fin.maxCeiling25.toLocaleString('fa-IR')} {cur}</span>
-                      </div>
-                    </div>
-
-                    <div className="p-3 rounded-2xl bg-stone-50 dark:bg-slate-800/40 border border-stone-200/50 dark:border-slate-700/60 space-y-1.5">
-                      <div className="flex justify-between text-[10px] font-black">
-                        <span className="text-stone-600 dark:text-slate-300">پیشرفت فیزیکی و زمانی (SPI: {tm.spi})</span>
-                        <span className="text-amber-600 font-mono">واقعی {tm.actualProgress}٪ / برنامه {tm.plannedProgress}٪</span>
-                      </div>
-                      <div className="w-full bg-stone-200 dark:bg-slate-700 h-2 rounded-full overflow-hidden">
-                        <div className="bg-amber-500 h-full rounded-full" style={{ width: `${Math.min(100, tm.actualProgress)}%` }} />
-                      </div>
-                      <div className="text-[9px] font-bold text-stone-400 flex justify-between">
-                        <span>زمان سپری‌شده: {tm.elapsedPct}٪ ({tm.elapsedDays} از {tm.totalDuration} روز)</span>
-                        <span>پایان جاری: {tm.currentEndDate}</span>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          {/* All Active Warranties & Insurances Radar Table */}
-          <div className="bg-white dark:bg-slate-900 p-6 rounded-3xl border border-stone-200/80 dark:border-slate-800 shadow-sm space-y-4">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <ShieldCheck size={20} className="text-amber-600" />
-                <h3 className="text-sm font-black text-stone-900 dark:text-white">
-                  رادار یکپارچه تضامین بانکی و بیمه‌نامه‌های کارگاهی (CAR و اشخاص ثالث)
-                </h3>
-              </div>
-              <span className="text-xs font-black text-stone-500">
-                مجموع اسناد فعال: {portfolioMetrics.totalWarranties.toLocaleString('fa-IR')} سند
-              </span>
-            </div>
-
-            <div className="overflow-x-auto">
-              <table className="w-full text-right text-xs border-collapse">
-                <thead>
-                  <tr className="bg-[#faf8f4] dark:bg-slate-800 text-stone-500 dark:text-slate-400 font-black border-b border-stone-200/70 dark:border-slate-700">
-                    <th className="p-3">پروژه / پیمان</th>
-                    <th className="p-3">نوع تضمین / بیمه‌نامه</th>
-                    <th className="p-3">شماره سند</th>
-                    <th className="p-3">بانک / شرکت بیمه‌گر</th>
-                    <th className="p-3">مبلغ تضمین</th>
-                    <th className="p-3 text-center">تاریخ انقضا</th>
-                    <th className="p-3 text-center">وضعیت اعتبار و شمارش معکوس</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-stone-100 dark:divide-slate-800 font-bold">
-                  {displayedProjects.flatMap(p => (p.warranties || []).map(w => ({ p, w }))).length === 0 ? (
-                    <tr>
-                      <td colSpan={7} className="p-6 text-center text-stone-400">
-                        هیچ ضمانت‌نامه یا بیمه‌نامه‌ای در قراردادها ثبت نشده است.
-                      </td>
-                    </tr>
-                  ) : (
-                    displayedProjects.flatMap(p => (p.warranties || []).map(w => {
-                      const info = getWarrantyStatusInfo(w);
-                      return (
-                        <tr key={`${p.id}_${w.id}`} className="hover:bg-stone-50/60 dark:hover:bg-slate-800/40">
-                          <td className="p-3 font-black text-stone-900 dark:text-white">{p.title}</td>
-                          <td className="p-3 text-stone-700 dark:text-slate-300">
-                            {w.type === 'PERFORMANCE_BOND' ? 'ضمانت‌نامه حسن انجام تعهدات' :
-                             w.type === 'ADVANCE_PAYMENT' ? 'ضمانت‌نامه پیش‌پرداخت' :
-                             w.type === 'INSURANCE_CAR' ? 'بیمه تمام‌خطر پیمانکاران (CAR)' :
-                             w.type === 'THIRD_PARTY_INSURANCE' ? 'بیمه مسئولیت مدنی و اشخاص ثالث' :
-                             w.type === 'BID_BOND' ? 'ضمانت‌نامه شرکت در مناقصه' : 'ضمانت‌نامه استرداد کسورات'}
-                          </td>
-                          <td className="p-3 font-mono text-stone-600 dark:text-slate-400">{w.referenceNumber}</td>
-                          <td className="p-3 text-stone-600 dark:text-slate-400">{w.issuerBank}</td>
-                          <td className="p-3 font-mono font-black text-amber-700 dark:text-amber-400">{Number(w.amount || 0).toLocaleString('fa-IR')} {p.currency || 'تومان'}</td>
-                          <td className="p-3 text-center font-mono">{w.expiryDate}</td>
-                          <td className="p-3 text-center">
-                            <span className={`px-2.5 py-1 rounded-full text-[10px] font-black ${
-                              info.tone === 'valid' ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' :
-                              info.tone === 'warning' ? 'bg-amber-50 text-amber-700 border border-amber-200' :
-                              info.tone === 'expired' ? 'bg-rose-50 text-rose-700 border border-rose-200' :
-                              'bg-stone-100 text-stone-500'
-                            }`}>
-                              {info.label}
-                            </span>
-                          </td>
-                        </tr>
-                      );
-                    }))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 6. COMPREHENSIVE CONTRACT CREATION & WORKSPACE MODAL */}
-      {isModalOpen && (() => {
-        const modalFin = getProjectFinancials(formData);
-        const modalTm = getProjectTimeAndEvmMetrics(formData);
-        const lifecycleStatuses: { id: Project['status']; label: string }[] = [
-          { id: 'REGISTERED', label: '۱. ثبت اولیه و برآورد' },
-          { id: 'ACTIVE', label: '۲. ابلاغ و در حال اجرا' },
-          { id: 'PENDING', label: '۳. تعلیق / رسیدگی' },
-          { id: 'COMPLETED', label: '۴. تحویل موقت / قطعی' },
-          { id: 'ARCHIVED', label: '۵. اختتام و بایگانی' }
-        ];
-
+      {drawer360ProjectId && (() => {
+        const activeDrawerProj = projects.find((p) => String(p.id) === String(drawer360ProjectId));
+        if (!activeDrawerProj) return null;
+        const rowMetrics = projectMetricsMap.get(activeDrawerProj.id);
+        const fin = rowMetrics?.fin || getProjectFinancials(activeDrawerProj);
+        const tm = rowMetrics?.tm || getProjectTimeAndEvmMetrics(activeDrawerProj);
         return (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center p-3 md:p-5 bg-stone-900/65 backdrop-blur-md animate-fadeIn">
-          <div className="bg-white dark:bg-slate-900 w-full max-w-6xl rounded-3xl shadow-2xl flex flex-col max-h-[92vh] text-right border border-stone-200/70 dark:border-slate-800 overflow-hidden">
-            
-            {/* Modal Top Header + Sticky Live Financial/Time Ribbon */}
-            <div className="p-5 border-b border-stone-200/80 dark:border-slate-800 bg-[#faf8f4] dark:bg-slate-850 space-y-4 shrink-0">
-              <div className="flex flex-wrap justify-between items-center gap-4">
-                <div className="flex items-center gap-3">
-                  <div className="w-11 h-11 rounded-2xl bg-amber-500 text-stone-950 flex items-center justify-center font-black shadow-md shadow-amber-500/20">
-                    <FileText size={22} />
-                  </div>
-                  <div>
-                    <h3 className="text-base md:text-lg font-black text-stone-900 dark:text-white">
-                      {editingProject ? `پرونده جامع و ویرایش پیمان: ${formData.title || ''}` : 'تعریف و ثبت قرارداد جدید (مبتنی بر استانداردهای پیمان و PMO)'}
-                    </h3>
-                    <p className="text-[11px] font-bold text-stone-500 dark:text-slate-400 mt-0.5">
-                      شماره پیمان: <span className="font-mono text-amber-700 dark:text-amber-400">{formData.contractNumber || 'در حال ثبت'}</span> | الگوی پیمان: <span className="text-stone-800 dark:text-slate-200">{formData.contractType}</span>
-                    </p>
-                  </div>
-                </div>
-
-                {/* Interactive Lifecycle Stepper Pills */}
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {lifecycleStatuses.map(st => (
-                    <button
-                      key={st.id}
-                      type="button"
-                      onClick={() => setFormData({ ...formData, status: st.id })}
-                      className={`px-3 py-1.5 rounded-xl text-[10px] font-black transition-all cursor-pointer ${
-                        formData.status === st.id
-                          ? 'bg-stone-900 dark:bg-amber-500 text-white dark:text-stone-950 shadow-sm'
-                          : 'bg-white dark:bg-slate-800 text-stone-500 dark:text-slate-400 border border-stone-200/70 dark:border-slate-700 hover:border-amber-400'
-                      }`}
-                    >
-                      {st.label}
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    onClick={() => setIsModalOpen(false)}
-                    className="p-2 text-stone-400 hover:bg-stone-200 dark:hover:bg-slate-800 rounded-full transition-all mr-1 cursor-pointer"
-                  >
-                    <X size={20}/>
-                  </button>
-                </div>
-              </div>
-
-              {/* Live Executive Summary Bar inside Modal */}
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 pt-1">
-                <div className="px-3.5 py-2 rounded-xl bg-white dark:bg-slate-800 border border-stone-200/70 dark:border-slate-700">
-                  <span className="text-[9px] font-bold text-stone-400 block">مبلغ اولیه پیمان</span>
-                  <span className="text-xs font-mono font-black text-stone-800 dark:text-white">{modalFin.initialBudget.toLocaleString('fa-IR')} {formData.currency || 'تومان'}</span>
-                </div>
-                <div className="px-3.5 py-2 rounded-xl bg-white dark:bg-slate-800 border border-stone-200/70 dark:border-slate-700">
-                  <span className="text-[9px] font-bold text-stone-400 block">تغییرات ماده ۲۹ (سقف ۲۵٪)</span>
-                  <span className={`text-xs font-mono font-black ${modalFin.isOver25 ? 'text-rose-600' : 'text-amber-600'}`}>
-                    {modalFin.revisionsDelta >= 0 ? '+' : ''}{modalFin.revisionsDelta.toLocaleString('fa-IR')} ({modalFin.positivePct}٪)
-                  </span>
-                </div>
-                <div className="px-3.5 py-2 rounded-xl bg-white dark:bg-slate-800 border border-stone-200/70 dark:border-slate-700">
-                  <span className="text-[9px] font-bold text-stone-400 block">سقف مبلغ جاری پیمان</span>
-                  <span className="text-xs font-mono font-black text-emerald-700 dark:text-emerald-400">{modalFin.currentCeiling.toLocaleString('fa-IR')} {formData.currency || 'تومان'}</span>
-                </div>
-                <div className="px-3.5 py-2 rounded-xl bg-white dark:bg-slate-800 border border-stone-200/70 dark:border-slate-700">
-                  <span className="text-[9px] font-bold text-stone-400 block">مدت کل و پایان جاری</span>
-                  <span className="text-xs font-mono font-black text-stone-800 dark:text-white">{modalTm.totalDuration} روز ({modalTm.currentEndDate || '—'})</span>
-                </div>
-                <div className="px-3.5 py-2 rounded-xl bg-white dark:bg-slate-800 border border-stone-200/70 dark:border-slate-700">
-                  <span className="text-[9px] font-bold text-stone-400 block">تراز وزنی WBS / تضامین</span>
-                  <span className="text-xs font-mono font-black text-blue-700 dark:text-blue-400">
-                    وزن: {modalTm.wbsTotalWeight}٪ | {(formData.warranties || []).length} تضمین
-                  </span>
-                </div>
-              </div>
-
-              {/* Cross-Module Readiness & Synchronization Radar (PMO / Technical Office / Finance) */}
-              <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-xl bg-stone-100/90 dark:bg-slate-800/80 border border-stone-200/70 dark:border-slate-700 text-[10px] font-bold">
-                <div className="flex flex-wrap items-center gap-3">
-                  <span className="font-black text-stone-700 dark:text-slate-200 flex items-center gap-1">
-                    <Sparkles size={13} className="text-amber-600" />
-                    هماهنگی با سایر بخش‌ها:
-                  </span>
-                  <span className={`px-2 py-0.5 rounded-lg font-black ${
-                    modalTm.wbsRowCount > 0 && modalTm.isWbsBalanced
-                      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
-                      : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
-                  }`}>
-                    کنترل پروژه (WBS): {modalTm.wbsRowCount > 0 ? `${modalTm.wbsRowCount.toLocaleString('fa-IR')} ردیف (${modalTm.isWbsBalanced ? 'تراز ۱۰۰٪' : `وزن: ${modalTm.wbsTotalWeight}٪`})` : 'بدون ردیف'}
-                  </span>
-                  <span className={`px-2 py-0.5 rounded-lg font-black ${
-                    (modalTm.wbsRowCount > 0 || (formData.priceLists || []).length > 0)
-                      ? 'bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-300'
-                      : 'bg-stone-200 text-stone-600 dark:bg-slate-700 dark:text-slate-300'
-                  }`}>
-                    دفتر فنی و صورت‌وضعیت: {formData.contractType === 'فهرست بهایی'
-                      ? `${modalTm.wbsRowCount.toLocaleString('fa-IR')} ردیف برآورد · ${(formData.priceLists || []).length.toLocaleString('fa-IR')} فهرست بها`
-                      : formData.contractType === 'LUMP_SUM'
-                        ? `${modalTm.wbsRowCount.toLocaleString('fa-IR')} بسته مقطوع · ${(formData.priceLists || []).length.toLocaleString('fa-IR')} فهرست بها`
-                        : formData.contractType === 'COST_PLUS'
-                          ? `${modalTm.wbsRowCount.toLocaleString('fa-IR')} ردیف هزینه هدف · کارمزد ${formData.costPlusTerms?.baseManagementFeePercent ?? 12}٪`
-                          : `${modalTm.wbsRowCount.toLocaleString('fa-IR')} گره ساختار شکست CBS`}
-                  </span>
-                  <span className={`px-2 py-0.5 rounded-lg font-black ${
-                    modalFin.initialBudget > 0
-                      ? 'bg-purple-100 text-purple-800 dark:bg-purple-950/60 dark:text-purple-300'
-                      : 'bg-stone-200 text-stone-600'
-                  }`}>
-                    مالی و کسورات: پیش‌پرداخت {modalFin.advancePct}٪ · حسن انجام کار {modalFin.retentionPct}٪ · بیمه {modalFin.insurancePct}٪
-                  </span>
-                </div>
-                {modalTm.wbsRowCount > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const normalized = normalizeHierarchicalItems(formData.wbsScheduleMapping || []);
-                      syncUnifiedWbsCbsAndEstimates(normalized, { persistStores: true });
-                      setWbsUploadSuccessMsg('همگام‌سازی جامع انجام شد: ساختار شکست، برآورد دفتر فنی، گره‌های CBS و برنامه زمان‌بندی کنترل پروژه به صورت یکپارچه تراز و ثبت شدند.');
-                    }}
-                    className="px-2.5 py-1 bg-stone-900 dark:bg-amber-500 text-white dark:text-stone-950 rounded-lg text-[10px] font-black hover:opacity-90 transition-all cursor-pointer flex items-center gap-1"
-                    title="تراز ۱۰۰٪ اوزان و همگام‌سازی فوری با دفتر فنی و کنترل پروژه"
-                  >
-                    <RefreshCw size={11} />
-                    <span>همگام‌سازی با دفتر فنی و کنترل پروژه</span>
-                  </button>
-                )}
-              </div>
-            </div>
-            
-            <div className="flex flex-1 min-h-0">
-              <nav className="w-64 border-l border-stone-100 dark:border-slate-800 p-4 space-y-1.5 bg-[#faf8f4]/60 dark:bg-slate-900 overflow-y-auto shrink-0">
-                {modalTabs.map(tab => (
-                  <button 
-                    key={tab.id} 
-                    type="button"
-                    onClick={() => {
-                      setActiveModalTab(tab.id as any);
-                      setCbsUploadSuccessMsg(null);
-                      setWbsUploadSuccessMsg(null);
-                    }} 
-                    className={`w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-2xl text-xs font-black transition-all text-right cursor-pointer ${
-                      activeModalTab === tab.id
-                        ? 'bg-stone-900 dark:bg-amber-500 text-white dark:text-stone-950 shadow-md'
-                        : 'text-stone-600 dark:text-slate-400 hover:bg-stone-100 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    {tab.icon} <span className="truncate">{tab.label}</span>
-                  </button>
-                ))}
-              </nav>
-
-              <form onSubmit={handleSubmit} className="flex-1 p-6 md:p-8 overflow-y-auto space-y-6">
-                {/* TAB 1: GENERAL INFO & CONTRACTUAL MILESTONES */}
-                {activeModalTab === 'info' && (
-                  <div className="space-y-6 animate-fadeIn text-right" dir="rtl">
-                    {formData.contractType === 'CBS' ? (
-                      <div className="p-4 bg-amber-50 border border-amber-100 rounded-3xl text-right">
-                        <span className="text-xs font-black text-amber-800 block mb-1">🛠️ پیکربندی مدیریت پروژه بر اساس ساختار شکست هزینه (CBS)</span>
-                        <p className="text-[10px] text-stone-500 font-bold leading-relaxed">این پروژه با پیمان ساختار شکست هزینه (CBS) مدیریت می‌شود. این متدولوژی برای ابرپروژه‌های مهندسی، تدارک و ساخت (EPC)، صنعتی، نفت و گاز، فولادی و زیرساختی بسیار مناسب بوده و تمرکز آن بر پیشرفت فیزیکی مبتنی بر وزن مالی فعالیت‌هاست.</p>
-                      </div>
-                    ) : formData.contractType === 'LUMP_SUM' ? (
-                      <div className="p-4 bg-stone-900 text-white border border-stone-900 rounded-3xl text-right">
-                        <span className="text-xs font-black text-amber-400 block mb-1">🛠️ پیکربندی مدیریت پروژه بر اساس قرارداد سرجمع (Lump Sum)</span>
-                        <p className="text-[10px] text-stone-300 font-bold leading-relaxed">این پروژه با قرارداد سرجمع (Lump Sum / مقطوع) مدیریت می‌شود. در این نوع پیمان، مبلغ نهایی برای انجام کل کارها ثابت بوده و پرداخت‌ها بر اساس پیشرفت فیزیکی ساختار شکست کار (WBS) یا مایلستون‌های مصوب انجام می‌شود.</p>
-                      </div>
-                    ) : formData.contractType === 'COST_PLUS' ? (
-                      <div className="p-4 bg-[#efe8db] border border-[#e5ded0] rounded-3xl text-right">
-                        <span className="text-xs font-black text-stone-800 block mb-1">🛠️ پیکربندی مدیریت پروژه بر اساس پیمان مدیریت پیمان (Cost-Plus)</span>
-                        <p className="text-[10px] text-stone-600 font-bold leading-relaxed">این پروژه با الگوی مدیریت پیمان (Cost-Plus / هزینه به علاوه کارمزد) مدیریت می‌شود. در این قراردادها هزینه‌های واقعی خرید مصالح و اجرا ردیابی شده و درصد مدیریت مصوب پیمانکار (حق‌العمل) به صورت شفاف محاسبه و پرداخت می‌گردد.</p>
-                      </div>
-                    ) : (
-                      <div className="p-4 bg-emerald-50 border border-emerald-100 rounded-3xl text-right">
-                        <span className="text-xs font-black text-emerald-800 block mb-1">🛠️ پیکربندی مدیریت پروژه بر اساس قرارداد فهرست بهایی</span>
-                        <p className="text-[10px] text-stone-500 font-bold leading-relaxed">این پروژه با پیمان فهرست بهایی سازمان برنامه و بودجه مدیریت می‌شود و برای متره، برآورد مقادیر، صورت‌وضعیت‌نویسی بر پایه ردیف‌ها و فصول فهارس بهای ابلاغی و ارتباط مستقیم با دفتر فنی ایده‌آل می‌باشد.</p>
-                      </div>
-                    )}
-
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                      <div className="md:col-span-2">
-                        <label className="text-[10px] font-black text-stone-500 block mb-1">عنوان رسمی قرارداد / پروژه *</label>
-                        <input required placeholder="مثال: احداث مجتمع اداری تجاری سپهر" value={formData.title} onChange={e => setFormData({...formData, title: e.target.value})} className="w-full p-3.5 bg-[#faf8f4] border border-stone-200/80 rounded-2xl text-xs font-bold text-stone-800 outline-none focus:border-amber-500"/>
-                      </div>
-                      <div>
-                        <label className="text-[10px] font-black text-stone-500 block mb-1">شماره رسمی قرارداد پیمان *</label>
-                        <input required placeholder="مثال: 1403/CON/104" value={formData.contractNumber} onChange={e => setFormData({...formData, contractNumber: e.target.value})} className="w-full p-3.5 bg-[#faf8f4] border border-stone-200/80 rounded-2xl text-xs font-mono font-black text-stone-800 outline-none focus:border-amber-500"/>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                      <div>
-                        <label className="text-[10px] font-black text-stone-500 block mb-1">ساختار محاسباتی (الگوی پیمان)</label>
-                        <select
-                          value={formData.contractType || 'فهرست بهایی'}
-                          onChange={e => {
-                            const nextType = e.target.value as any;
-                            setFormData({ ...formData, contractType: nextType });
-                            setUnifiedViewMode('BOQ_CBS');
-                          }}
-                          className="w-full p-3.5 bg-[#faf8f4] border border-stone-200/80 rounded-2xl text-xs font-bold text-stone-700 outline-none focus:border-amber-500"
-                        >
-                          <option value="فهرست بهایی">فهرست بهایی (فهرست بها پایه)</option>
-                          <option value="CBS">ساختار شکست هزینه (CBS)</option>
-                          <option value="LUMP_SUM">سرجمع (Lump Sum / مقطوع)</option>
-                          <option value="COST_PLUS">مدیریت پیمان (Cost-Plus)</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="text-[10px] font-black text-stone-500 block mb-1">حوزه تخصصی / کاربری پروژه</label>
-                        <select
-                          value={formData.projectType || 'EPC'}
-                          onChange={e => setFormData({...formData, projectType: e.target.value})}
-                          className="w-full p-3.5 bg-[#faf8f4] border border-stone-200/80 rounded-2xl text-xs font-bold text-stone-700 outline-none focus:border-amber-500"
-                        >
-                          <option value="EPC">طرح و ساخت (EPC)</option>
-                          <option value="Industrial">پروژه صنعتی / کارخانجات</option>
-                          <option value="Oil & Gas">صنایع نفت، گاز و پتروشیمی</option>
-                          <option value="Steel Plant">احداث کارخانه فولاد و صنایع سنگین</option>
-                          <option value="Infrastructure">پروژه‌های زیرساختی و عمرانی</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="text-[10px] font-black text-stone-500 block mb-1">واحد پول مرجع پیمان</label>
-                        <select
-                          value={formData.currency || 'تومان'}
-                          onChange={e => setFormData({...formData, currency: e.target.value})}
-                          className="w-full p-3.5 bg-[#faf8f4] border border-stone-200/80 rounded-2xl text-xs font-bold text-stone-700 outline-none"
-                        >
-                          <option value="تومان">تومان ایران (IRT)</option>
-                          <option value="ریال">ریال ایران (IRR)</option>
-                          <option value="USD">دلار آمریکا ($)</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    {/* CONTRACTUAL MILESTONES TIMELINE BOX */}
-                    <div className="p-5 rounded-3xl bg-[#faf8f4] border border-stone-200/80 space-y-4">
-                      <div className="flex items-center justify-between border-b border-stone-200/70 pb-3">
-                        <span className="text-xs font-black text-stone-800 flex items-center gap-2">
-                          <Calendar size={17} className="text-amber-600" />
-                          <span>نقاط عطف زمانی پیمان (Contractual Milestones & Guarantee Period)</span>
-                        </span>
-                        <span className="text-[11px] font-mono font-black text-amber-700 bg-amber-100/70 px-3 py-1 rounded-xl">
-                          مدت اولیه: {modalTm.initialDuration} روز | پایان جاری با تمدید: {modalTm.currentEndDate || '—'}
-                        </span>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4">
-                        <div>
-                          <label className="text-[10px] font-black text-stone-500 block mb-1">۱. تاریخ ابلاغ قرارداد</label>
-                          <ShamsiDatePicker
-                            placeholder="1403/01/10"
-                            value={formData.issueDate || ''}
-                            onChange={val => setFormData({ ...formData, issueDate: val })}
-                            inputClassName="!p-3 !bg-white !border-stone-200 !rounded-xl !text-xs !font-bold !text-stone-800 !text-center"
-                          />
-                        </div>
-                        <div>
-                          <label className="text-[10px] font-black text-stone-500 block mb-1">۲. تاریخ تحویل زمین / کارگاه</label>
-                          <ShamsiDatePicker
-                            placeholder="1403/01/20"
-                            value={formData.siteDeliveryDate || ''}
-                            onChange={val => setFormData({ ...formData, siteDeliveryDate: val })}
-                            inputClassName="!p-3 !bg-white !border-stone-200 !rounded-xl !text-xs !font-bold !text-stone-800 !text-center"
-                          />
-                        </div>
-                        <div>
-                          <label className="text-[10px] font-black text-stone-500 block mb-1">۳. تاریخ شروع واقعی پیمان</label>
-                          <ShamsiDatePicker
-                            placeholder="1403/01/25"
-                            value={formData.startDate || ''}
-                            onChange={val => setFormData({ ...formData, startDate: val })}
-                            inputClassName="!p-3 !bg-white !border-stone-200 !rounded-xl !text-xs !font-bold !text-stone-800 !text-center"
-                          />
-                        </div>
-                        <div>
-                          <label className="text-[10px] font-black text-stone-500 block mb-1">۴. تاریخ پایان اولیه پیمان</label>
-                          <ShamsiDatePicker
-                            placeholder="1404/01/25"
-                            value={formData.endDate || ''}
-                            onChange={val => setFormData({ ...formData, endDate: val })}
-                            inputClassName="!p-3 !bg-white !border-stone-200 !rounded-xl !text-xs !font-bold !text-stone-800 !text-center"
-                          />
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
-                        <div>
-                          <label className="text-[10px] font-black text-stone-500 block mb-1">۵. تاریخ تحویل موقت (در صورت انجام)</label>
-                          <ShamsiDatePicker
-                            placeholder="انتخاب تاریخ تحویل موقت"
-                            value={formData.tempDeliveryDate || ''}
-                            onChange={val => setFormData({ ...formData, tempDeliveryDate: val })}
-                            inputClassName="!p-3 !bg-white !border-stone-200 !rounded-xl !text-xs !font-bold !text-stone-800 !text-center"
-                          />
-                        </div>
-                        <div>
-                          <label className="text-[10px] font-black text-stone-500 block mb-1">۶. دوره تضمین و رفع نقص (ماه)</label>
-                          <input
-                            type="number"
-                            placeholder="مثال: 12"
-                            value={formData.guaranteePeriodMonths !== undefined ? formData.guaranteePeriodMonths : 12}
-                            onChange={e => setFormData({ ...formData, guaranteePeriodMonths: Number(e.target.value) })}
-                            className="w-full p-3 bg-white border border-stone-200 rounded-xl text-xs font-mono font-black text-stone-800 text-center"
-                          />
-                        </div>
-                        <div>
-                          <label className="text-[10px] font-black text-stone-500 block mb-1">۷. تاریخ تحویل قطعی (پایان دوره تضمین)</label>
-                          <ShamsiDatePicker
-                            placeholder="انتخاب تاریخ تحویل قطعی"
-                            value={formData.finalDeliveryDate || ''}
-                            onChange={val => setFormData({ ...formData, finalDeliveryDate: val })}
-                            inputClassName="!p-3 !bg-white !border-stone-200 !rounded-xl !text-xs !font-bold !text-stone-800 !text-center"
-                          />
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      <div>
-                        <label className="text-[10px] font-black text-stone-500 block mb-1">محل و موقعیت جغرافیایی اجرای پروژه</label>
-                        <div className="relative">
-                          <input placeholder="مثال: تهران - کیلومتر ۱۵ جاده مخصوص کرج" value={formData.location || ''} onChange={e => setFormData({...formData, location: e.target.value})} className="w-full p-3.5 pr-10 bg-[#faf8f4] border border-stone-200/80 rounded-2xl text-xs font-bold text-stone-800 outline-none"/>
-                          <MapPin size={16} className="absolute right-3.5 top-4 text-stone-400" />
-                        </div>
-                      </div>
-                      <div>
-                        <label className="text-[10px] font-black text-stone-500 block mb-1">واحد اندازه‌گیری مرجع (UOM)</label>
-                        <input placeholder="مثال: دستگاه / مترمکعب / مترمربع" value={formData.uom || ''} onChange={e => setFormData({...formData, uom: e.target.value})} className="w-full p-3.5 bg-[#faf8f4] border border-stone-200/80 rounded-2xl text-xs font-bold text-stone-900"/>
-                      </div>
-                    </div>
-
-                    <div className="p-5 rounded-3xl bg-amber-50/50 border border-amber-200/60 text-right space-y-2" dir="rtl">
-                      <div className="flex items-center justify-between gap-4">
-                        <div className="space-y-1 flex-1">
-                          <label className="text-xs font-black text-amber-900 flex items-center gap-2">
-                            🛡️ مجوز استثنایی ثبت اسناد فنی توسط مشاور و کارفرما
-                          </label>
-                          <p className="text-[10px] text-stone-700 font-bold max-w-2xl leading-relaxed">
-                            به صورت پیش‌فرض، ثبت اولیه ریزمتره، صورت‌جلسات و صورت‌وضعیت‌ها بر عهده پیمانکار است. با فعال‌سازی این کلید، مهندسین مشاور و کارفرما نیز مجاز به ثبت مستقیم اسناد فنی خواهند بود.
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setFormData({ ...formData, allowConsultantEmployerCreation: !formData.allowConsultantEmployerCreation })}
-                          className={`w-14 h-8 flex items-center rounded-full p-1 transition-all duration-300 outline-none shrink-0 cursor-pointer ${formData.allowConsultantEmployerCreation ? 'bg-amber-600 justify-end' : 'bg-stone-300 justify-start'}`}
-                        >
-                          <span className="bg-white w-6 h-6 rounded-full shadow-md"></span>
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* TAB 2: STAKEHOLDERS, BUDGET & LEGAL DEDUCTIONS */}
-                {activeModalTab === 'stakeholders_finance' && (
-                  <div className="space-y-6 animate-fadeIn text-right" dir="rtl">
-                    <div className="p-4 bg-[#faf8f4] border border-stone-200/80 rounded-3xl text-right">
-                      <span className="text-xs font-black text-stone-800 block mb-1">👥 ارکان پیمان، مبالغ پایه و کسورات قانونی صورت‌وضعیت‌ها</span>
-                      <p className="text-[10px] text-stone-500 font-bold leading-relaxed">
-                        مشخصات کارفرما، مشاور و پیمانکار، مبلغ اولیه پیمان و ضرایب کسورات قانونی (پیش‌پرداخت، استهلاک پیش‌پرداخت، ۱۰٪ سپرده حسن انجام کار، حق بیمه ماده ۳۸ و مالیات بر ارزش افزوده) را دقیقاً مطابق شرایط خصوصی پیمان تنظیم نمایید.
-                      </p>
-                    </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                      <div>
-                        <label className="text-[10px] font-black text-stone-500 block mb-1">نام سازمان کارفرما (Employer) *</label>
-                        <input required placeholder="مثال: شرکت مهندسی آب و فاضلاب" value={formData.employerName || ''} onChange={e => setFormData({...formData, employerName: e.target.value})} className="w-full p-3.5 bg-[#faf8f4] border border-stone-200/80 rounded-2xl text-xs font-bold text-stone-900"/>
-                      </div>
-                      <div>
-                        <label className="text-[10px] font-black text-stone-500 block mb-1">نام مهندسین مشاور (Consultant)</label>
-                        <input placeholder="مثال: مهندسین مشاور سازه و آب" value={formData.consultantName || ''} onChange={e => setFormData({...formData, consultantName: e.target.value})} className="w-full p-3.5 bg-[#faf8f4] border border-stone-200/80 rounded-2xl text-xs font-bold text-stone-900"/>
-                      </div>
-                      <div>
-                        <label className="text-[10px] font-black text-stone-500 block mb-1">نام شرکت پیمانکار (Contractor) *</label>
-                        <input required placeholder="مثال: شرکت ساختمانی و تاسیساتی البرز" value={formData.contractorName || ''} onChange={e => setFormData({...formData, contractorName: e.target.value})} className="w-full p-3.5 bg-[#faf8f4] border border-stone-200/80 rounded-2xl text-xs font-bold text-stone-900"/>
-                      </div>
-                    </div>
-
-                    {/* Contract Amounts */}
-                    <div className="p-5 bg-[#faf8f4] border border-stone-200/80 rounded-3xl space-y-4">
-                      <h4 className="text-xs font-black text-stone-800 flex items-center gap-2">
-                        <DollarSign size={16} className="text-amber-600" />
-                        <span>مبالغ پایه و سقف بودجه مصوب پیمان</span>
-                      </h4>
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                        <div>
-                          <label className="text-[10px] font-black text-stone-600 block mb-1">مبلغ اولیه کل پیمان (Initial Contract Amount) *</label>
-                          <div className="relative">
-                            <input
-                              type="text"
-                              required
-                              placeholder="مثال: 50,000,000,000"
-                              value={formData.initialBudget ? new Intl.NumberFormat('en-US').format(formData.initialBudget) : ''}
-                              onChange={e => {
-                                const clean = e.target.value.replace(/,/g, '');
-                                const val = clean === '' ? 0 : Number(clean);
-                                if (!isNaN(val)) {
-                                  setFormData({
-                                    ...formData,
-                                    initialBudget: val,
-                                    baseBudget: formData.baseBudget || val
-                                  });
-                                }
-                              }}
-                              className="w-full p-3.5 pl-16 bg-white border border-stone-200 rounded-2xl text-sm font-mono font-black text-stone-900 text-left ltr"
-                            />
-                            <div className="absolute left-4 top-3.5 text-xs font-bold text-amber-600">{formData.currency || 'تومان'}</div>
-                          </div>
-                        </div>
-
-                        <div>
-                          <label className="text-[10px] font-black text-stone-600 block mb-1">برآورد اولیه کارفرما / بودجه مصوب مبنا (BAC)</label>
-                          <div className="relative">
-                            <input
-                              type="text"
-                              placeholder="مثال: 48,000,000,000"
-                              value={formData.baseBudget ? new Intl.NumberFormat('en-US').format(formData.baseBudget) : ''}
-                              onChange={e => {
-                                const clean = e.target.value.replace(/,/g, '');
-                                const val = clean === '' ? 0 : Number(clean);
-                                if (!isNaN(val)) {
-                                  setFormData({ ...formData, baseBudget: val });
-                                }
-                              }}
-                              className="w-full p-3.5 pl-16 bg-white border border-stone-200 rounded-2xl text-sm font-mono font-black text-stone-900 text-left ltr"
-                            />
-                            <div className="absolute left-4 top-3.5 text-xs font-bold text-stone-400">{formData.currency || 'تومان'}</div>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Legal Deductions & Terms */}
-                    <div className="p-5 bg-white border border-stone-200/80 rounded-3xl space-y-4 shadow-xs">
-                      <div className="flex items-center justify-between border-b border-stone-100 pb-3">
-                        <h4 className="text-xs font-black text-stone-800 flex items-center gap-2">
-                          <Scale size={16} className="text-amber-600" />
-                          <span>ضرایب کسورات قانونی، پیش‌پرداخت، بیمه و مالیات بر ارزش افزوده</span>
-                        </h4>
-                        <label className="flex items-center gap-2 text-xs font-black text-stone-700 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={!!formData.isTaxExempt}
-                            onChange={e => setFormData({ ...formData, isTaxExempt: e.target.checked })}
-                            className="rounded border-stone-300 text-amber-600 focus:ring-amber-500"
-                          />
-                          <span>پروژه معاف از مالیات و ارزش افزوده است</span>
-                        </label>
-                      </div>
-
-                      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
-                        <div>
-                          <label className="text-[10px] font-black text-stone-500 block mb-1">پیش‌پرداخت (٪)</label>
-                          <input
-                            type="number"
-                            step="0.5"
-                            value={formData.advancePaymentPercent !== undefined ? formData.advancePaymentPercent : 20}
-                            onChange={e => setFormData({ ...formData, advancePaymentPercent: Number(e.target.value) })}
-                            className="w-full p-3 bg-[#faf8f4] border border-stone-200 rounded-xl text-xs font-mono font-black text-center"
-                          />
-                        </div>
-                        <div>
-                          <label className="text-[10px] font-black text-stone-500 block mb-1">استهلاک پیش‌پرداخت (٪)</label>
-                          <input
-                            type="number"
-                            step="0.5"
-                            value={formData.advanceRetentionPercent !== undefined ? formData.advanceRetentionPercent : 20}
-                            onChange={e => setFormData({ ...formData, advanceRetentionPercent: Number(e.target.value) })}
-                            className="w-full p-3 bg-[#faf8f4] border border-stone-200 rounded-xl text-xs font-mono font-black text-center"
-                          />
-                        </div>
-                        <div>
-                          <label className="text-[10px] font-black text-stone-500 block mb-1">سپرده حسن انجام کار (٪)</label>
-                          <input
-                            type="number"
-                            step="0.5"
-                            value={formData.performanceBondPercent !== undefined ? formData.performanceBondPercent : 10}
-                            onChange={e => setFormData({ ...formData, performanceBondPercent: Number(e.target.value), goodPerformanceRetentionPercent: Number(e.target.value) })}
-                            className="w-full p-3 bg-[#faf8f4] border border-stone-200 rounded-xl text-xs font-mono font-black text-center"
-                          />
-                        </div>
-                        <div>
-                          <label className="text-[10px] font-black text-stone-500 block mb-1">حق بیمه پیمان (٪)</label>
-                          <input
-                            type="number"
-                            step="0.1"
-                            value={formData.insurancePercent !== undefined ? formData.insurancePercent : 5}
-                            onChange={e => setFormData({ ...formData, insurancePercent: Number(e.target.value) })}
-                            className="w-full p-3 bg-[#faf8f4] border border-stone-200 rounded-xl text-xs font-mono font-black text-center"
-                          />
-                        </div>
-                        <div>
-                          <label className="text-[10px] font-black text-stone-500 block mb-1">ارزش افزوده و مالیات (٪)</label>
-                          <input
-                            type="number"
-                            step="0.5"
-                            disabled={!!formData.isTaxExempt}
-                            value={formData.isTaxExempt ? 0 : (formData.taxPercent !== undefined ? formData.taxPercent : 10)}
-                            onChange={e => setFormData({ ...formData, taxPercent: Number(e.target.value) })}
-                            className="w-full p-3 bg-[#faf8f4] border border-stone-200 rounded-xl text-xs font-mono font-black text-center disabled:opacity-50"
-                          />
-                        </div>
-                      </div>
-
-                      {/* Live Deductions Simulation Preview */}
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2">
-                        <div className="p-3 rounded-2xl bg-amber-50/60 border border-amber-200/60">
-                          <span className="text-[9px] font-bold text-amber-800 block">مبلغ کل پیش‌پرداخت ({modalFin.advancePct}٪)</span>
-                          <span className="text-xs font-mono font-black text-amber-950 mt-0.5 block">{modalFin.advanceAmount.toLocaleString('fa-IR')} {formData.currency || 'تومان'}</span>
-                        </div>
-                        <div className="p-3 rounded-2xl bg-stone-50 border border-stone-200/60">
-                          <span className="text-[9px] font-bold text-stone-500 block">کل سپرده حسن انجام کار ({modalFin.retentionPct}٪)</span>
-                          <span className="text-xs font-mono font-black text-stone-800 mt-0.5 block">{modalFin.retentionAmount.toLocaleString('fa-IR')} {formData.currency || 'تومان'}</span>
-                        </div>
-                        <div className="p-3 rounded-2xl bg-stone-50 border border-stone-200/60">
-                          <span className="text-[9px] font-bold text-stone-500 block">کسور بیمه پیمان ({modalFin.insurancePct}٪)</span>
-                          <span className="text-xs font-mono font-black text-stone-800 mt-0.5 block">{modalFin.insuranceAmount.toLocaleString('fa-IR')} {formData.currency || 'تومان'}</span>
-                        </div>
-                        <div className="p-3 rounded-2xl bg-emerald-50/60 border border-emerald-200/60">
-                          <span className="text-[9px] font-bold text-emerald-800 block">مالیات و ارزش افزوده ({modalFin.taxPct}٪)</span>
-                          <span className="text-xs font-mono font-black text-emerald-950 mt-0.5 block">{modalFin.taxAmount.toLocaleString('fa-IR')} {formData.currency || 'تومان'}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                      <div>
-                        <label className="text-[10px] font-black text-stone-500 block mb-1">شاخص مبنای تعدیل قرارداد (دوره مبنا)</label>
-                        <input placeholder="مثال: سه ماهه چهارم ۱۴۰۲" value={formData.priceIndexPeriod || ''} onChange={e => setFormData({...formData, priceIndexPeriod: e.target.value})} className="w-full p-3 bg-[#faf8f4] border border-stone-200 rounded-xl text-xs font-bold text-stone-900 text-center"/>
-                      </div>
-                      <div>
-                        <label className="text-[10px] font-black text-stone-500 block mb-1">دوره ارسال صورت‌وضعیت‌ها</label>
-                        <select
-                          value={formData.billingPeriod || 'ماهانه'}
-                          onChange={e => setFormData({ ...formData, billingPeriod: e.target.value })}
-                          className="w-full p-3 bg-[#faf8f4] border border-stone-200 rounded-xl text-xs font-bold text-stone-900"
-                        >
-                          <option value="ماهانه">ماهانه (طبق ماده ۳۷ شرایط عمومی پیمان)</option>
-                          <option value="دو ماه یکبار">دو ماه یک‌بار</option>
-                          <option value="مایلستونی (مرحله‌ای)">مایلستونی / مرحله‌ای (EPC)</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="text-[10px] font-black text-stone-500 block mb-1">وضعیت تعدیل‌پذیری پیمان</label>
-                        <select
-                          value={formData.adjustmentPeriod || 'مشمول تعدیل طبق بخشنامه'}
-                          onChange={e => setFormData({ ...formData, adjustmentPeriod: e.target.value })}
-                          className="w-full p-3 bg-[#faf8f4] border border-stone-200 rounded-xl text-xs font-bold text-stone-900"
-                        >
-                          <option value="مشمول تعدیل طبق بخشنامه">مشمول تعدیل آحادبها (طبق شاخص‌های سازمان برنامه)</option>
-                          <option value="فاقد تعدیل (مقطوع)">فاقد تعدیل (قیمت مقطوع)</option>
-                          <option value="تعدیل توافقی فرمولی">تعدیل توافقی (طبق فرمول شرایط خصوصی)</option>
-                        </select>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      <div>
-                        <label className="text-[10px] font-black text-stone-500 block mb-1">شرایط پرداخت و نحوه تسویه صورت‌وضعیت‌ها</label>
-                        <textarea
-                          rows={2}
-                          placeholder="شرح مهلت بررسی مشاور و کارفرما و نحوه پرداخت..."
-                          value={formData.paymentTerms || ''}
-                          onChange={e => setFormData({ ...formData, paymentTerms: e.target.value })}
-                          className="w-full p-3 bg-[#faf8f4] border border-stone-200 rounded-2xl text-xs font-bold text-stone-800 resize-none"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[10px] font-black text-stone-500 block mb-1">شروط ویژه و تعهدات اختصاصی شرایط خصوصی</label>
-                        <textarea
-                          rows={2}
-                          placeholder="جرایم تاخیر، پاداش تسریع، تعهدات تامین مصالح کارفرما..."
-                          value={formData.specialConditions || ''}
-                          onChange={e => setFormData({ ...formData, specialConditions: e.target.value })}
-                          className="w-full p-3 bg-[#faf8f4] border border-stone-200 rounded-2xl text-xs font-bold text-stone-800 resize-none"
-                        />
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* TAB 5: STANDARD SEPARATED UNIT-PRICE BOQ (5-A) & PMBOK/CPM WBS SCHEDULE (5-B) WORKBENCH */}
-                {activeModalTab === 'wbs_schedule' && (() => {
-                  const fullList = (formData.wbsScheduleMapping || []) as CbsMappingItem[];
-                  const hierarchy = analyzeWbsHierarchy(fullList);
-                  const mainCount = hierarchy.filter(h => h.isMainLevel).length;
-                  const subCount = fullList.length - mainCount;
-                  const totalW = calculateWbsMainWeightsSum(fullList);
-                  const isBalanced = Math.abs(totalW - 100) <= 0.2;
-                  const totalMainBudget = calculateWbsMainBudgetSum(fullList);
-                  const compoundMult = getCompoundContractCoefficient(formData);
-                  const totalWithCoeff = Math.round(totalMainBudget * compoundMult);
-                  const contractInit = Number(formData.initialBudget || 0);
-                  const critCount = fullList.filter(r => r.isCriticalPath).length;
-
-                  const isLumpSum = formData.contractType === 'LUMP_SUM';
-                  const isCostPlus = formData.contractType === 'COST_PLUS';
-                  const isUnitPriceContract = formData.contractType === 'فهرست بهایی';
-                  const costPlusSummary = isCostPlus ? getCostPlusSummary(formData) : null;
-
-                  // Dedicated Unit-Price BOQ Calculations (from uploadedEstimateItems)
-                  const boqItems = uploadedEstimateItems || [];
-                  const totalBoqBaseSum = boqItems.reduce(
-                    (s, it) => s + Math.round(Number(it.quantity || 0) * Number(it.unitPrice || 0)),
-                    0
-                  );
-                  const totalBoqWithCoeffSum = boqItems.reduce(
-                    (s, it) =>
-                      s +
-                      Math.round(
-                        Number(it.quantity || 0) *
-                          Number(it.unitPrice || 0) *
-                          getEstimateItemMultiplier(it, formData)
-                      ),
-                    0
-                  );
-                  const boqNormalCount = boqItems.filter(r => !r.itemType || r.itemType === 'NORMAL').length;
-                  const boqStarredCount = boqItems.filter(r => r.itemType === 'STARRED').length;
-                  const boqInvoiceCount = boqItems.filter(r => r.itemType === 'INVOICE').length;
-
-                  // Discipline breakdown for Unit-Price BOQ
-                  const boqDisciplineStats: Record<DisciplineKey, { count: number; baseSum: number; coeffSum: number }> = {
-                    CIVIL: { count: 0, baseSum: 0, coeffSum: 0 },
-                    MECHANICAL: { count: 0, baseSum: 0, coeffSum: 0 },
-                    ELECTRICAL: { count: 0, baseSum: 0, coeffSum: 0 },
-                    ROAD: { count: 0, baseSum: 0, coeffSum: 0 }
-                  };
-                  boqItems.forEach(it => {
-                    const d: DisciplineKey = (it.discipline as DisciplineKey) || 'CIVIL';
-                    const b = Math.round(Number(it.quantity || 0) * Number(it.unitPrice || 0));
-                    const c = Math.round(b * getEstimateItemMultiplier(it, formData));
-                    if (!boqDisciplineStats[d]) boqDisciplineStats[d] = { count: 0, baseSum: 0, coeffSum: 0 };
-                    boqDisciplineStats[d].count += 1;
-                    boqDisciplineStats[d].baseSum += b;
-                    boqDisciplineStats[d].coeffSum += c;
-                  });
-
-                  const filteredBoqRows = boqItems
-                    .map((item, idx) => ({ item, idx }))
-                    .filter(({ item }) => {
-                      const d = (item.discipline as DisciplineKey) || 'CIVIL';
-                      if (boqDisciplineFilter !== 'ALL' && d !== boqDisciplineFilter) return false;
-                      const rType = item.itemType || 'NORMAL';
-                      if (estimateTypeFilter !== 'ALL' && rType !== estimateTypeFilter) return false;
-                      const q = wbsSearchQuery.trim().toLowerCase();
-                      if (!q) return true;
-                      return (
-                        String(item.code || '').toLowerCase().includes(q) ||
-                        String(item.description || '').toLowerCase().includes(q) ||
-                        String(item.disciplineTitle || '').toLowerCase().includes(q)
-                      );
-                    });
-
-                  const BOQ_PAGE_SIZE = 50;
-                  const totalBoqPages = Math.max(1, Math.ceil(filteredBoqRows.length / BOQ_PAGE_SIZE));
-                  const safeBoqPage = Math.min(Math.max(1, boqPage), totalBoqPages);
-                  const paginatedBoqRows = filteredBoqRows.slice((safeBoqPage - 1) * BOQ_PAGE_SIZE, safeBoqPage * BOQ_PAGE_SIZE);
-
-                  const normalCount = fullList.filter(r => !r.itemType || r.itemType === 'NORMAL').length;
-                  const starredRows = fullList.filter(r => r.itemType === 'STARRED');
-                  const invoiceRows = fullList.filter(r => r.itemType === 'INVOICE');
-
-                  // Aggregate CBS Cost Categories across main levels
-                  const cbsCategoryMap: Record<string, { amount: number; weight: number; count: number }> = {};
-                  fullList.forEach((r, idx) => {
-                    const isMain = hierarchy[idx] ? hierarchy[idx].isMainLevel : true;
-                    if (!isMain) return;
-                    const cat = inferRowCostCategory(String(r.cbsCode || ''), String(r.description || ''), r.costCategory);
-                    if (!cbsCategoryMap[cat]) cbsCategoryMap[cat] = { amount: 0, weight: 0, count: 0 };
-                    cbsCategoryMap[cat].amount += Number(r.allocatedAmount || 0);
-                    cbsCategoryMap[cat].weight = Number((cbsCategoryMap[cat].weight + Number(r.weightPercent || 0)).toFixed(2));
-                    cbsCategoryMap[cat].count += 1;
-                  });
-                  const cbsCategoriesSummary = Object.entries(cbsCategoryMap).sort((a, b) => b[1].amount - a[1].amount);
-
-                  // Filter WBS rows
-                  const filteredRows = fullList
-                    .map((row, idx) => ({ row, idx, h: hierarchy[idx] }))
-                    .filter(({ row, h }) => {
-                      const isMain = h ? h.isMainLevel : true;
-                      if (wbsLevelFilter === 'MAIN' && !isMain) return false;
-                      if (wbsLevelFilter === 'SUB' && isMain) return false;
-
-                      const rType = row.itemType || 'NORMAL';
-                      if (estimateTypeFilter !== 'ALL' && rType !== estimateTypeFilter) return false;
-
-                      const q = wbsSearchQuery.trim().toLowerCase();
-                      if (!q) return true;
-                      return (
-                        String(row.cbsCode || '').toLowerCase().includes(q) ||
-                        String(row.description || '').toLowerCase().includes(q) ||
-                        String(row.costCategory || '').toLowerCase().includes(q) ||
-                        String(row.predecessorCodes || '').toLowerCase().includes(q)
-                      );
-                    });
-
-                  // Pagination (50 rows per page for zero lag)
-                  const WBS_PAGE_SIZE = 50;
-                  const totalWbsPages = Math.max(1, Math.ceil(filteredRows.length / WBS_PAGE_SIZE));
-                  const safeWbsPage = Math.min(Math.max(1, wbsPage), totalWbsPages);
-                  const paginatedRows = filteredRows.slice((safeWbsPage - 1) * WBS_PAGE_SIZE, safeWbsPage * WBS_PAGE_SIZE);
-
-                  // Calculate BOQ-to-WBS Mapping Coverage for Step 2 & Step 4
-                  const allMappedBoqCodesSet = new Set(
-                    fullList.flatMap(w => (w.mappedBoqCodes || []).map(c => String(c).trim()))
-                  );
-                  const mappedBoqItemsCount = boqItems.filter(it =>
-                    allMappedBoqCodesSet.has(String(it.code).trim())
-                  ).length;
-                  const boqCoveragePct =
-                    boqItems.length > 0 ? Math.round((mappedBoqItemsCount / boqItems.length) * 100) : 100;
-
-                  const selectWizardStep = (step: 1 | 2 | 3 | 4) => {
-                    setUnitPriceWizardStep(step);
-                    if (isUnitPriceContract) {
-                      if (step === 1) {
-                        setUnifiedViewMode('BOQ_CBS');
-                      } else if (step === 2 || step === 3) {
-                        setUnifiedViewMode('WBS_GANTT');
-                      } else {
-                        setUnifiedViewMode('ALL');
-                      }
-                    } else {
-                      if (step === 1 || step === 2) {
-                        setUnifiedViewMode('BOQ_CBS');
-                      } else if (step === 3) {
-                        setUnifiedViewMode('WBS_GANTT');
-                      } else {
-                        setUnifiedViewMode('ALL');
-                      }
-                    }
-                  };
-
-                  const wizardStepsMeta = isUnitPriceContract
-                    ? [
-                        {
-                          step: 1 as const,
-                          title: 'گام ۱: ورود برآورد فهرست‌بها (BOQ)',
-                          subtitle: 'مقادیر، بهای واحد، ستاره‌دار و فاکتوری',
-                          badge:
-                            boqItems.length > 0
-                              ? `✓ ${boqItems.length.toLocaleString('fa-IR')} ردیف ثبت شد`
-                              : 'در انتظار ورود برآورد',
-                          isDone: boqItems.length > 0,
-                          inputWhat:
-                            'فایل اکسل برآورد پیمان (تک‌شیتی یا چندشیتی به تفکیک دفترچه‌های ابنیه، مکانیک، برق و راه) را بارگذاری کنید یا ردیف‌های فهرست‌بها، ستاره‌دار ⭐ و فاکتوری 🧾 را وارد نمایید.',
-                          calcWhat:
-                            'سیستم ضریب موثر هر دفترچه/ردیف را اعمال کرده، «جمع کل برآورد پایه» و «جمع کل با ضرایب پیمان» را محاسبه می‌کند و ردیف‌ها را مستقیماً با بخش برآورد دفتر فنی همگام می‌سازد.'
-                        },
-                        {
-                          step: 2 as const,
-                          title: 'گام ۲: ساخت ساختار شکست (WBS) و نگاشت',
-                          subtitle: 'فازهای کارگاهی سیویل/مکانیک/برق یا فصول',
-                          badge:
-                            fullList.length > 0
-                              ? `✓ ${fullList.length.toLocaleString('fa-IR')} بسته کاری (پوشش ${boqCoveragePct.toLocaleString('fa-IR')}٪)`
-                              : 'انتخاب الگوی WBS',
-                          isDone: fullList.length > 0,
-                          inputWhat:
-                            'الگوی ساختار شکست پروژه را انتخاب کنید: ۱) WBS اجرایی کارگاهی (سیویل: خاکبرداری، بتن مگر، قالب‌بندی، آرماتوربندی، بتن‌ریزی | مکانیکال | الکتریکال) یا ۲) WBS بر اساس فصول فهرست‌بها، و با دکمه «🔗» آیتم‌های مرتبط با هر فعالیت را بررسی کنید.',
-                          calcWhat:
-                            'سیستم آیتم‌های برآورد گام ۱ را به بسته‌های کاری متصل کرده، «بودجه تخصیصی پایه (BAC)» و «وزن مالی (ریالی ٪)» هر فعالیت را از جمع آیتم‌های متصل محاسبه و به ۱۰۰٪ تراز می‌کند.'
-                        },
-                        {
-                          step: 3 as const,
-                          title: 'گام ۳: زمان‌بندی و محاسبه شبکه CPM',
-                          subtitle: 'پیش‌نیازها (FS/SS)، شناوری کل و مسیر بحرانی',
-                          badge:
-                            fullList.length > 0 && critCount > 0
-                              ? `✓ ${critCount.toLocaleString('fa-IR')} فعالیت بحرانی (TF=0)`
-                              : 'تنظیم پیش‌نیاز و CPM',
-                          isDone: fullList.length > 0 && critCount > 0,
-                          inputWhat:
-                            'برای هر بسته کاری، «کدهای پیش‌نیاز» (مانند 01.02FS یا 01.04SS+5d)، «مدت زمان (روز)» و «وزن فیزیکی/زمانی (٪)» را بررسی یا ویرایش کنید و دکمه «اجرای محاسبات شبکه CPM» را بزنید.',
-                          calcWhat:
-                            'موتور CPM محاسبات رو به جلو و رو به عقب (Forward & Backward Pass) را اجرا کرده و تاریخ‌های زودترین (ES/EF)، دیرترین (LS/LF)، شناوری کل (Total Float) و فعالیت‌های مسیر بحرانی (TF=0) را استخراج می‌کند.'
-                        },
-                        {
-                          step: 4 as const,
-                          title: 'گام ۴: کنترل نهایی سلامت و گانت‌چارت',
-                          subtitle: 'چک‌لیست ۴گانه، گانت و انتشار به کنترل پروژه',
-                          badge:
-                            boqItems.length > 0 && fullList.length > 0 && isBalanced
-                              ? '✓ آماده بهره‌برداری'
-                              : 'کنترل و تثبیت نهایی',
-                          isDone: boqItems.length > 0 && fullList.length > 0 && isBalanced,
-                          inputWhat:
-                            'چک‌لیست ۴گانه صحت‌سنجی مهندسی (تطابق بودجه، پوشش آیتم‌های BOQ، تراز ۱۰۰٪ اوزان بدون شمارش مضاعف، و مسیر بحرانی گانت) را بررسی و تأیید نهایی نمایید.',
-                          calcWhat:
-                            'سیستم صرفاً بسته‌های کاری اجرایی (Leaf Nodes) را به ماژول برنامه‌ریزی و کنترل پروژه (EVM) منتقل می‌کند تا جمع اوزان دقیقاً ۱۰۰٪ بماند و ارتباط زنده با ریزمتره‌های دفتر فنی برقرار گردد.'
-                        }
-                      ]
-                    : [
-                        {
-                          step: 1 as const,
-                          title: 'گام ۱: تعریف ساختار شکست و مراکز هزینه (WBS / CBS)',
-                          subtitle: 'سطوح اصلی، بسته‌های کاری فرعی و رشته',
-                          badge:
-                            fullList.length > 0
-                              ? `✓ ${fullList.length.toLocaleString('fa-IR')} ردیف (${subCount.toLocaleString('fa-IR')} بسته کاری)`
-                              : 'انتخاب الگوی ساختار شکست',
-                          isDone: fullList.length > 0,
-                          inputWhat:
-                            'الگوی اولیه ساختار شکست را انتخاب کنید: ۱) الگوی اجرایی کارگاهی (سیویل / مکانیکال / الکتریکال)، ۲) الگوی استاندارد مراکز هزینه (CBS / مراحل پرداخت)، یا ۳) بارگذاری فایل اکسل / تعریف دستی کدهای درختی (01 و 01.01) و شرح فعالیت‌ها.',
-                          calcWhat:
-                            'سیستم به صورت خودکار ساختار درختی سطوح اصلی خلاصه (Summary Tasks) و بسته‌های کاری اجرایی (Leaf Nodes) را تشخیص داده و تفکیک مراکز هزینه (ابنیه، سازه، مکانیک، برق و تجهیزات) را سازمان‌دهی می‌کند.'
-                        },
-                        {
-                          step: 2 as const,
-                          title: 'گام ۲: بودجه‌بندی بسته‌های کاری (BAC) و تراز اوزان (۱۰۰٪)',
-                          subtitle: isLumpSum
-                            ? 'مبالغ مقطوع، شرط Milestone و اوزان'
-                            : isCostPlus
-                              ? 'هزینه مستقیم هدف، ضریب مدیریت و اوزان'
-                              : 'مبلغ مصوب ردیف (BAC)، تجمیع والد و تراز ۱۰۰٪ اوزان',
-                          badge:
-                            totalMainBudget > 0 && isBalanced
-                              ? `✓ تراز ${totalW.toLocaleString('fa-IR')}٪`
-                              : 'ورود مبالغ و تراز اوزان',
-                          isDone: totalMainBudget > 0 && isBalanced,
-                          inputWhat: isLumpSum
-                            ? 'برای هر بسته کاری، شرط آزادسازی پرداخت (Milestone) و مبلغ مقطوع یا درصد وزنی آن را وارد نمایید.'
-                            : isCostPlus
-                              ? 'برای هر بسته کاری، هزینه مستقیم هدف (Target Cost) و درصد حق‌الزحمه مدیریت پیمان را وارد نمایید.'
-                              : 'برای هر بسته کاری اجرایی (Leaf Node)، «مبلغ مصوب ردیف (BAC)» یا «ضریب وزنی (٪)» را وارد نمایید یا سقف بودجه پیمان را بین بسته‌های کاری توزیع کنید.',
-                          calcWhat:
-                            'سیستم مبالغ و اوزان بسته‌های کاری فرعی را به صورت خودکار و قفل‌شده در سطوح اصلی تجمیع (Roll-up) کرده، «وزن مالی (ریالی ٪)» و «وزن فیزیکی (٪)» هر ردیف را به ۱۰۰٪ تراز می‌کند و با درخت CBS دفتر فنی همگام می‌سازد.'
-                        },
-                        {
-                          step: 3 as const,
-                          title: 'گام ۳: زمان‌بندی و محاسبه شبکه مسیر بحرانی (CPM)',
-                          subtitle: 'پیش‌نیازها (FS/SS)، شناوری کل و مسیر بحرانی',
-                          badge:
-                            fullList.length > 0 && critCount > 0
-                              ? `✓ ${critCount.toLocaleString('fa-IR')} فعالیت بحرانی (TF=0)`
-                              : 'تنظیم پیش‌نیاز و CPM',
-                          isDone: fullList.length > 0 && critCount > 0,
-                          inputWhat:
-                            'برای هر بسته کاری اجرایی، «کدهای پیش‌نیاز» (مانند 01FS یا 01.02SS+5d)، «مدت زمان (روز)» و تاریخ‌های مبنا را تنظیم کرده و دکمه «اجرای محاسبات شبکه CPM» را بزنید.',
-                          calcWhat:
-                            'موتور CPM محاسبات رو به جلو و رو به عقب (Forward & Backward Pass) را اجرا کرده و تاریخ‌های زودترین (ES/EF)، دیرترین (LS/LF)، شناوری کل (Total Float) و فعالیت‌های مسیر بحرانی (TF=0) را استخراج می‌کند.'
-                        },
-                        {
-                          step: 4 as const,
-                          title: 'گام ۴: کنترل نهایی سلامت و گانت‌چارت',
-                          subtitle: 'چک‌لیست ۴گانه، گانت و انتشار به دفتر فنی و کنترل پروژه',
-                          badge:
-                            fullList.length > 0 && isBalanced
-                              ? '✓ آماده بهره‌برداری'
-                              : 'کنترل و تثبیت نهایی',
-                          isDone: fullList.length > 0 && isBalanced,
-                          inputWhat:
-                            'چک‌لیست ۴گانه سلامت مهندسی (ساختار درختی WBS/CBS، تطابق مبالغ با سقف پیمان، تراز ۱۰۰٪ اوزان بدون جمع مضاعف، و شبکه مسیر بحرانی گانت) را بررسی و تأیید نهایی نمایید.',
-                          calcWhat:
-                            'سیستم صرفاً بسته‌های کاری اجرایی (Leaf Nodes) را به ماژول برنامه‌ریزی و کنترل پروژه (EVM) منتقل کرده و ساختار درختی CBS را مستقیماً به «ساختار شکست هزینه و صورت‌وضعیت‌های درصدی CBS در دفتر فنی» متصل می‌نماید.'
-                        }
-                      ];
-
-                  const activeStepInfo =
-                    wizardStepsMeta.find(s => s.step === unitPriceWizardStep) || wizardStepsMeta[0];
-
-                  return (
-                    <div className="space-y-5 animate-fadeIn text-right" dir="rtl">
-                      {/* 1. Clean Top Header Bar */}
-                      <div className="bg-white dark:bg-stone-900 p-4 sm:p-5 rounded-3xl border border-stone-200/80 dark:border-stone-700 shadow-sm flex flex-col gap-4">
-                        <div className="flex flex-wrap items-center justify-between gap-3">
-                          <div>
-                            <h4 className="text-sm font-black text-stone-900 dark:text-white flex items-center gap-2">
-                              <FolderKanban size={19} className="text-amber-600 dark:text-amber-400 shrink-0"/>
-                              <span>
-                                {isUnitPriceContract
-                                  ? '۵. فرآیند گام‌به‌گام برآورد فهرست‌بها (BOQ)، ساختار شکست کارگاهی (WBS) و شبکه زمان‌بندی (CPM)'
-                                  : isLumpSum
-                                    ? '۵. فرآیند گام‌به‌گام ساختار شکست مقطوع (WBS)، مراحل پرداخت (Milestones) و زمان‌بندی CPM'
-                                    : isCostPlus
-                                      ? '۵. فرآیند گام‌به‌گام ساختار شکست هزینه‌های هدف (Target Cost CBS)، ضریب مدیریت و زمان‌بندی CPM'
-                                      : '۵. فرآیند گام‌به‌گام ساختار شکست یکپارچه (WBS / CBS)، اوزان بودجه و شبکه زمان‌بندی (CPM)'}
-                              </span>
-                            </h4>
-                            <p className="text-[11px] text-stone-500 dark:text-stone-400 font-bold mt-1 leading-relaxed">
-                              {isUnitPriceContract
-                                ? 'برای جلوگیری از هرگونه خطا یا سردرگمی، اطلاعات برآورد و زمان‌بندی در ۴ گام استاندارد مهندسی از ورود ردیف‌های فهرست‌بها تا استخراج مسیر بحرانی (CPM) هدایت و محاسبه می‌شود.'
-                                : 'اطلاعات ساختار شکست، برآورد مبالغ، اوزان مالی/فیزیکی و برنامه زمان‌بندی در ۴ گام استاندارد مهندسی از تعریف درختواره WBS/CBS تا استخراج مسیر بحرانی (CPM) هدایت و محاسبه می‌شود.'}
-                            </p>
-                          </div>
-
-                          {/* Contextual Primary Actions in Top Right */}
-                          <div className="flex flex-wrap items-center gap-2">
-                            {isUnitPriceContract && unitPriceWizardStep === 1 ? (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => boqFileInputRef.current?.click()}
-                                  disabled={isUploadingEstimate}
-                                  className="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-stone-950 rounded-xl text-xs font-black flex items-center gap-1.5 transition-all shadow-sm cursor-pointer"
-                                >
-                                  {isUploadingEstimate ? <Loader2 size={15} className="animate-spin"/> : <Upload size={15}/>}
-                                  <span>بارگذاری اکسل برآورد فهرست‌بها (BOQ)</span>
-                                </button>
-
-                                <button
-                                  type="button"
-                                  onClick={() => exportUnitPriceBoqToExcel(uploadedEstimateItems, formData, true)}
-                                  className="px-3 py-2 bg-stone-100 dark:bg-stone-800 hover:bg-stone-200 text-stone-700 dark:text-stone-200 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer"
-                                >
-                                  <Download size={14}/>
-                                  <span>دانلود قالب استاندارد برآورد (BOQ)</span>
-                                </button>
-
-                                <button
-                                  type="button"
-                                  onClick={handleAddManualEstimateItem}
-                                  className="px-3 py-2 bg-stone-900 dark:bg-stone-700 hover:bg-stone-800 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer"
-                                >
-                                  <Plus size={14}/>
-                                  <span>افزودن ردیف فهرست‌بها</span>
-                                </button>
-
-                                {boqItems.length > 0 && (
-                                  <button
-                                    type="button"
-                                    onClick={() => exportUnitPriceBoqToExcel(uploadedEstimateItems, formData, false)}
-                                    className="px-3 py-2 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer"
-                                  >
-                                    <FileSpreadsheet size={14}/>
-                                    <span>خروجی اکسل برآورد (چند شیتی)</span>
-                                  </button>
-                                )}
-                              </>
-                            ) : (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => wbsFileInputRef.current?.click()}
-                                  disabled={isUploading}
-                                  className="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-stone-950 rounded-xl text-xs font-black flex items-center gap-1.5 transition-all shadow-sm cursor-pointer"
-                                >
-                                  {isUploading ? <Loader2 size={15} className="animate-spin"/> : <Upload size={15}/>}
-                                  <span>بارگذاری اکسل ساختار شکست (WBS/CPM)</span>
-                                </button>
-
-                                <button
-                                  type="button"
-                                  onClick={() => exportStandardWbsScheduleToExcel(fullList, formData, true)}
-                                  className="px-3 py-2 bg-stone-100 dark:bg-stone-800 hover:bg-stone-200 text-stone-700 dark:text-stone-200 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer"
-                                >
-                                  <Download size={14}/>
-                                  <span>دانلود قالب استاندارد (WBS/CPM)</span>
-                                </button>
-
-                                <button
-                                  type="button"
-                                  onClick={handleAddWbsRow}
-                                  className="px-3 py-2 bg-stone-900 dark:bg-stone-700 hover:bg-stone-800 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer"
-                                >
-                                  <Plus size={14}/>
-                                  <span>افزودن بسته کاری (WBS)</span>
-                                </button>
-
-                                {!isUnitPriceContract && (
-                                  <button
-                                    type="button"
-                                    onClick={handleLoadDefaultCBS}
-                                    className="px-3 py-2 bg-amber-50 dark:bg-stone-800 hover:bg-amber-100 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-stone-700 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer"
-                                  >
-                                    <Sparkles size={14}/>
-                                    <span>{isLumpSum ? 'ساخت مراحل پرداخت نمونه (Milestones)' : 'ساخت ساختار شکست نمونه'}</span>
-                                  </button>
-                                )}
-
-                                {fullList.length > 0 && (
-                                  <>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleRunCpmCalculation(true)}
-                                      className="px-3 py-2 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 rounded-xl text-xs font-black flex items-center gap-1.5 transition-all cursor-pointer"
-                                    >
-                                      <RefreshCw size={14}/>
-                                      <span>محاسبه شبکه و مسیر بحرانی (CPM)</span>
-                                    </button>
-
-                                    <button
-                                      type="button"
-                                      onClick={() => exportStandardWbsScheduleToExcel(fullList, formData, false)}
-                                      className="px-3 py-2 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer"
-                                    >
-                                      <FileSpreadsheet size={14}/>
-                                      <span>خروجی اکسل WBS/CPM</span>
-                                    </button>
-                                  </>
-                                )}
-                              </>
-                            )}
-                            <input type="file" ref={boqFileInputRef} onChange={handleUploadUnitPriceBoqExcel} className="hidden" accept=".xlsx, .xls"/>
-                            <input type="file" ref={wbsFileInputRef} onChange={handleUploadWbsScheduleExcel} className="hidden" accept=".xlsx, .xls"/>
-                          </div>
-                        </div>
-
-                        {/* =========================================================================
-                            4-STEP GUIDED WIZARD STEPPER FOR ALL CONTRACTS (فهرست‌بهایی و ساختار شکست)
-                           ========================================================================= */}
-                        <div className="space-y-3 pt-3 border-t border-stone-100 dark:border-stone-800">
-                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                            {wizardStepsMeta.map(st => {
-                              const isActive = unitPriceWizardStep === st.step;
-                              return (
-                                <button
-                                  key={st.step}
-                                  type="button"
-                                  onClick={() => selectWizardStep(st.step)}
-                                  className={`p-3 rounded-2xl border text-right transition-all cursor-pointer flex flex-col justify-between gap-2 ${
-                                    isActive
-                                      ? 'bg-indigo-600 text-white border-indigo-600 shadow-md ring-2 ring-indigo-300 dark:ring-indigo-800'
-                                      : st.isDone
-                                        ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/70 text-stone-800 dark:text-stone-200 hover:bg-emerald-100/70'
-                                        : 'bg-stone-50 dark:bg-stone-800/70 border-stone-200 dark:border-stone-700 text-stone-600 dark:text-stone-300 hover:bg-stone-100'
-                                  }`}
-                                >
-                                  <div className="flex items-center justify-between gap-2">
-                                    <span className={`text-xs font-black ${isActive ? 'text-white' : 'text-stone-900 dark:text-white'}`}>
-                                      {st.title}
-                                    </span>
-                                    <span
-                                      className={`w-6 h-6 rounded-full text-[11px] font-mono font-black flex items-center justify-center shrink-0 ${
-                                        isActive
-                                          ? 'bg-white text-indigo-700'
-                                          : st.isDone
-                                            ? 'bg-emerald-600 text-white'
-                                            : 'bg-stone-200 dark:bg-stone-700 text-stone-700 dark:text-stone-300'
-                                      }`}
-                                    >
-                                      {st.isDone && !isActive ? '✓' : st.step.toLocaleString('fa-IR')}
-                                    </span>
-                                  </div>
-                                  <div className="flex items-center justify-between gap-1 text-[10px]">
-                                    <span className={isActive ? 'text-indigo-100 font-bold' : 'text-stone-500 dark:text-stone-400 font-bold'}>
-                                      {st.subtitle}
-                                    </span>
-                                    <span
-                                      className={`px-2 py-0.5 rounded-md font-black ${
-                                        isActive
-                                          ? 'bg-indigo-800 text-amber-300'
-                                          : st.isDone
-                                            ? 'bg-emerald-100 dark:bg-emerald-900/60 text-emerald-800 dark:text-emerald-300'
-                                            : 'bg-stone-200/70 dark:bg-stone-700 text-stone-600 dark:text-stone-300'
-                                      }`}
-                                    >
-                                      {st.badge}
-                                    </span>
-                                  </div>
-                                </button>
-                              );
-                            })}
-                          </div>
-
-                          {/* Step Guidance Box: What to Enter vs What System Calculates */}
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 bg-indigo-50/50 dark:bg-indigo-950/25 p-3.5 rounded-2xl border border-indigo-200/70 dark:border-indigo-800/50">
-                            <div className="flex items-start gap-2.5">
-                              <span className="px-2 py-1 rounded-lg bg-indigo-600 text-white text-[10px] font-black shrink-0 mt-0.5">
-                                ۱. اقدام شما در گام {unitPriceWizardStep.toLocaleString('fa-IR')}
-                              </span>
-                              <p className="text-[11px] font-bold text-stone-700 dark:text-stone-200 leading-relaxed">
-                                {activeStepInfo.inputWhat}
-                              </p>
-                            </div>
-                            <div className="flex items-start gap-2.5 md:border-r md:border-indigo-200/60 dark:md:border-indigo-800/60 md:pr-3">
-                              <span className="px-2 py-1 rounded-lg bg-emerald-600 text-white text-[10px] font-black shrink-0 mt-0.5">
-                                ۲. محاسبه خودکار سیستم
-                              </span>
-                              <p className="text-[11px] font-bold text-stone-700 dark:text-stone-200 leading-relaxed">
-                                {activeStepInfo.calcWhat}
-                              </p>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-
-                      {(wbsUploadSuccessMsg || estimateUploadSuccessMsg || cbsUploadSuccessMsg) && (
-                        <div className="bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 p-3.5 rounded-2xl border border-emerald-200 dark:border-emerald-800/60 flex items-center justify-between gap-2 text-xs font-bold animate-fadeIn">
-                          <div className="flex items-center gap-2">
-                            <CheckCircle size={17} className="shrink-0" />
-                            <span>{wbsUploadSuccessMsg || estimateUploadSuccessMsg || cbsUploadSuccessMsg}</span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setWbsUploadSuccessMsg(null);
-                              setEstimateUploadSuccessMsg(null);
-                              setCbsUploadSuccessMsg(null);
-                            }}
-                            className="text-emerald-600 hover:text-emerald-900 px-2 font-black cursor-pointer"
-                          >
-                            ✕
-                          </button>
-                        </div>
-                      )}
-
-                      {/* =====================================================================
-                          STEP 1 FOR UNIT-PRICE CONTRACTS: DEDICATED MULTI-DISCIPLINE BOQ TABLE
-                         ===================================================================== */}
-                      {isUnitPriceContract && unitPriceWizardStep === 1 ? (
-                        <div className="space-y-4">
-                          {/* BOQ 3-Card Summary Strip */}
-                          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                            {/* Card 1: Base vs Coefficient Financial Summary */}
-                            <div className="bg-white dark:bg-stone-900 p-4 rounded-2xl border border-stone-200/80 dark:border-stone-700 shadow-sm flex flex-col justify-between gap-2">
-                              <div className="flex items-center justify-between">
-                                <span className="text-[11px] font-bold text-stone-500">جمع کل برآورد فهرست‌بها (پایه و با ضریب)</span>
-                                <span className="text-[10px] font-mono font-bold text-amber-700 dark:text-amber-400">
-                                  ضریب عمومی: {compoundMult}
-                                </span>
-                              </div>
-                              <div className="flex items-baseline justify-between gap-2 flex-wrap">
-                                <span className="text-sm font-mono font-black text-stone-900 dark:text-white">
-                                  پایه: {totalBoqBaseSum.toLocaleString('fa-IR')} <span className="text-[10px] font-sans text-stone-500">{formData.currency || 'تومان'}</span>
-                                </span>
-                                <span className="text-xs font-mono font-black text-emerald-700 dark:text-emerald-400">
-                                  با ضرایب دفترچه‌ها: {totalBoqWithCoeffSum.toLocaleString('fa-IR')}
-                                </span>
-                              </div>
-                              <div className="flex items-center gap-3 pt-1 border-t border-stone-100 dark:border-stone-800 text-[10px] font-black flex-wrap">
-                                <button
-                                  type="button"
-                                  onClick={() => handleApplyEstimateToInitialBudget(false)}
-                                  className="text-amber-700 dark:text-amber-400 hover:underline cursor-pointer"
-                                >
-                                  ثبت جمع پایه در بودجه مصوب (BAC)
-                                </button>
-                                <span className="text-stone-300">·</span>
-                                <button
-                                  type="button"
-                                  onClick={() => handleApplyEstimateToInitialBudget(true)}
-                                  className="text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
-                                >
-                                  ثبت جمع با ضریب در مبلغ اولیه پیمان
-                                </button>
-                              </div>
-                            </div>
-
-                            {/* Card 2: Multi-Discipline Composition */}
-                            <div className="bg-white dark:bg-stone-900 p-4 rounded-2xl border border-stone-200/80 dark:border-stone-700 shadow-sm flex flex-col justify-between gap-2">
-                              <div className="flex items-center justify-between">
-                                <span className="text-[11px] font-bold text-stone-500">تفکیک ردیف‌های برآورد دفتر فنی</span>
-                                <span className="text-[10px] font-black text-emerald-600">
-                                  ✓ همگام با بخش برآورد پیمان دفتر فنی
-                                </span>
-                              </div>
-                              <div className="text-xs font-black text-stone-900 dark:text-white">
-                                مجموع {boqItems.length.toLocaleString('fa-IR')} ردیف فهرست‌بها
-                              </div>
-                              <div className="pt-1 border-t border-stone-100 dark:border-stone-800 text-[10px] font-bold text-stone-500 flex items-center gap-2 flex-wrap">
-                                <span>پایه: {boqNormalCount.toLocaleString('fa-IR')}</span>
-                                <span>·</span>
-                                <span className="text-amber-700 dark:text-amber-400">ستاره‌دار ⭐: {boqStarredCount.toLocaleString('fa-IR')}</span>
-                                <span>·</span>
-                                <span className="text-blue-700 dark:text-blue-400">فاکتوری 🧾: {boqInvoiceCount.toLocaleString('fa-IR')}</span>
-                              </div>
-                            </div>
-
-                            {/* Card 3: Dual-Mode Operational & Chapter WBS Generator */}
-                            <div className="bg-indigo-50/60 dark:bg-indigo-950/30 p-4 rounded-2xl border border-indigo-200/80 dark:border-indigo-800/70 shadow-sm flex flex-col justify-between gap-2">
-                              <div className="flex items-center justify-between">
-                                <span className="text-[11px] font-black text-indigo-900 dark:text-indigo-200">
-                                  تولید هوشمند ساختار شکست کار (WBS اجرایی کارگاهی)
-                                </span>
-                                <span className="text-[10px] font-mono font-bold text-indigo-700 dark:text-indigo-300">
-                                  {fullList.length.toLocaleString('fa-IR')} بسته کاری
-                                </span>
-                              </div>
-                              <p className="text-[10px] text-indigo-800/90 dark:text-indigo-300 font-bold leading-relaxed">
-                                آیتم‌های فهرست‌بها، ستاره‌دار ⭐ و فاکتوری 🧾 را به فازهای اجرایی کارگاهی (سیویل: خاکبرداری، بتن مگر، آرماتوربندی، بتن‌ریزی | مکانیکال | الکتریکال) تخصیص دهید.
-                              </p>
-                              <div className="grid grid-cols-2 gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={handleGenerateOperationalWbsFromBoq}
-                                  className="py-1.5 px-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-[10px] font-black flex items-center justify-center gap-1 transition-all cursor-pointer"
-                                >
-                                  <Sparkles size={12}/>
-                                  <span>WBS اجرایی (سیویل/مکانیک/برق)</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={handleGenerateStandardWbsFromBoq}
-                                  className="py-1.5 px-2.5 bg-white dark:bg-stone-900 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-700 rounded-xl text-[10px] font-black flex items-center justify-center gap-1 transition-all cursor-pointer"
-                                >
-                                  <Layers size={12}/>
-                                  <span>WBS بر اساس فصول</span>
-                                </button>
-                              </div>
-                            </div>
-                          </div>
-
-                          {/* Discipline Filter Tabs & Search Bar */}
-                          <div className="bg-stone-50 dark:bg-stone-800/70 p-3 rounded-2xl border border-stone-200/80 dark:border-stone-700 flex flex-col gap-3">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                {([
-                                  { key: 'ALL', label: `همه دفترچه‌ها (${boqItems.length.toLocaleString('fa-IR')})` },
-                                  { key: 'CIVIL', label: `ابنیه و سیویل (${boqDisciplineStats.CIVIL.count.toLocaleString('fa-IR')})` },
-                                  { key: 'MECHANICAL', label: `تاسیسات مکانیکی (${boqDisciplineStats.MECHANICAL.count.toLocaleString('fa-IR')})` },
-                                  { key: 'ELECTRICAL', label: `تاسیسات برقی (${boqDisciplineStats.ELECTRICAL.count.toLocaleString('fa-IR')})` },
-                                  { key: 'ROAD', label: `راه و محوطه (${boqDisciplineStats.ROAD.count.toLocaleString('fa-IR')})` }
-                                ] as const).map(tab => (
-                                  <button
-                                    key={tab.key}
-                                    type="button"
-                                    onClick={() => {
-                                      setBoqDisciplineFilter(tab.key);
-                                      setBoqPage(1);
-                                    }}
-                                    className={`px-3 py-1.5 rounded-xl text-[11px] font-black transition-all cursor-pointer ${
-                                      boqDisciplineFilter === tab.key
-                                        ? 'bg-amber-500 text-stone-950 shadow-xs'
-                                        : 'bg-white dark:bg-stone-900 text-stone-600 dark:text-stone-300 border border-stone-200 dark:border-stone-700 hover:bg-stone-100'
-                                    }`}
-                                  >
-                                    {tab.label}
-                                  </button>
-                                ))}
-                              </div>
-
-                              <div className="flex flex-wrap items-center gap-2">
-                                <div className="relative">
-                                  <Search size={14} className="absolute right-2.5 top-2.5 text-stone-400" />
-                                  <input
-                                    type="text"
-                                    placeholder="جستجوی کد ۶ رقمی یا شرح آیتم..."
-                                    value={wbsSearchQuery}
-                                    onChange={e => {
-                                      setWbsSearchQuery(e.target.value);
-                                      setBoqPage(1);
-                                    }}
-                                    className="pr-8 pl-3 py-1.5 bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-xl text-xs font-bold outline-none focus:border-amber-500 w-56"
-                                  />
-                                </div>
-
-                                <select
-                                  value={estimateTypeFilter}
-                                  onChange={e => {
-                                    setEstimateTypeFilter(e.target.value as any);
-                                    setBoqPage(1);
-                                  }}
-                                  className="px-3 py-1.5 bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-xl text-xs font-bold text-stone-700 dark:text-stone-200"
-                                >
-                                  <option value="ALL">همه انواع ردیف</option>
-                                  <option value="NORMAL">پایه فهرست‌بها ({boqNormalCount.toLocaleString('fa-IR')})</option>
-                                  <option value="STARRED">ستاره‌دار ⭐ ({boqStarredCount.toLocaleString('fa-IR')})</option>
-                                  <option value="INVOICE">فاکتوری 🧾 ({boqInvoiceCount.toLocaleString('fa-IR')})</option>
-                                </select>
-                              </div>
-                            </div>
-                          </div>
-
-                          {/* Multi-Discipline Unit-Price BOQ Table */}
-                          {boqItems.length === 0 ? (
-                            <div className="bg-white dark:bg-stone-900 border border-dashed border-stone-300 dark:border-stone-700 rounded-3xl p-8 text-center space-y-3">
-                              <div className="w-12 h-12 rounded-2xl bg-amber-500/10 text-amber-600 flex items-center justify-center mx-auto">
-                                <FileSpreadsheet size={24} />
-                              </div>
-                              <h5 className="text-sm font-black text-stone-900 dark:text-white">
-                                هنوز ردیفی در جدول برآورد مقادیر و بهای واحد (BOQ) ثبت نشده است
-                              </h5>
-                              <p className="text-xs text-stone-500 dark:text-stone-400 font-bold max-w-xl mx-auto leading-relaxed">
-                                فایل اکسل برآورد پیمان (تک‌شیتی یا چندشیتی به تفکیک ابنیه، مکانیک و برق) را بارگذاری کنید، یا از بخش ۶ ردیف‌های فهرست‌بها را منتقل نمایید.
-                              </p>
-                              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                                <button
-                                  type="button"
-                                  onClick={() => boqFileInputRef.current?.click()}
-                                  className="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-stone-950 rounded-xl text-xs font-black flex items-center gap-1.5 cursor-pointer"
-                                >
-                                  <Upload size={14}/>
-                                  <span>بارگذاری فایل اکسل برآورد فهرست‌بها</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => exportUnitPriceBoqToExcel([], formData, true)}
-                                  className="px-4 py-2 bg-stone-100 dark:bg-stone-800 hover:bg-stone-200 text-stone-700 dark:text-stone-200 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                                >
-                                  <Download size={14}/>
-                                  <span>دانلود قالب نمونه چندرشته‌ای (اکسل)</span>
-                                </button>
-                              </div>
-                            </div>
-                          ) : (
-                            <>
-                              <div className="border border-stone-200 dark:border-stone-700 rounded-2xl overflow-x-auto overflow-y-auto max-h-[440px] bg-white dark:bg-stone-900 shadow-sm custom-scrollbar">
-                                <table className="w-full min-w-[1080px] text-right text-xs">
-                                  <thead className="bg-stone-100 dark:bg-stone-800 text-stone-700 dark:text-stone-300 font-black sticky top-0 border-b border-stone-200 dark:border-stone-700 z-10 text-[11px]">
-                                    <tr>
-                                      <th className="p-2.5 w-10 text-center">#</th>
-                                      <th className="p-2.5 w-32 text-center">دفترچه / رشته</th>
-                                      <th className="p-2.5 w-28 text-center font-mono">کد ردیف (۶ رقمی)</th>
-                                      <th className="p-2.5 w-20 text-center">فصل</th>
-                                      <th className="p-2.5 min-w-[220px]">شرح ردیف فهرست‌بها</th>
-                                      <th className="p-2.5 w-28 text-center">نوع ردیف</th>
-                                      <th className="p-2.5 w-24 text-center">ضریب موثر</th>
-                                      <th className="p-2.5 w-20 text-center">واحد</th>
-                                      <th className="p-2.5 w-24 text-center">مقدار برآورد</th>
-                                      <th className="p-2.5 w-28 text-center">بهای واحد پایه</th>
-                                      <th className="p-2.5 w-32 text-center">مبلغ کل پایه</th>
-                                      <th className="p-2.5 w-32 text-center">مبلغ کل با ضریب</th>
-                                      <th className="p-2.5 w-20 text-center">سهم مالی</th>
-                                      <th className="p-2.5 w-10 text-center">حذف</th>
-                                    </tr>
-                                  </thead>
-                                  <tbody className="divide-y divide-stone-100 dark:divide-stone-800 font-bold text-stone-700 dark:text-stone-300">
-                                    {paginatedBoqRows.map(({ item, idx }) => {
-                                      const disc: DisciplineKey = (item.discipline as DisciplineKey) || 'CIVIL';
-                                      const chCode = detectChapterCodeFromItemCode(item.code || '');
-                                      const rType = item.itemType || 'NORMAL';
-                                      const effMult = getEstimateItemMultiplier(item, formData);
-                                      const baseAmt = Math.round(Number(item.quantity || 0) * Number(item.unitPrice || 0));
-                                      const coeffAmt = Math.round(baseAmt * effMult);
-                                      const finShare = totalBoqWithCoeffSum > 0
-                                        ? Number(((coeffAmt / totalBoqWithCoeffSum) * 100).toFixed(2))
-                                        : 0;
-
-                                      return (
-                                        <tr key={item.id || idx} className="hover:bg-amber-50/25 dark:hover:bg-stone-800/50 transition-colors">
-                                          <td className="p-2 text-center text-stone-400 text-[11px] font-mono">{idx + 1}</td>
-                                          <td className="p-2">
-                                            <select
-                                              value={disc}
-                                              onChange={e => handleUpdateEstimateItem(idx, 'discipline', e.target.value)}
-                                              className="w-full px-2 py-1.5 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-lg text-[10px] font-black text-stone-800 dark:text-stone-200"
-                                            >
-                                              <option value="CIVIL">ابنیه و سیویل</option>
-                                              <option value="MECHANICAL">تاسیسات مکانیکی</option>
-                                              <option value="ELECTRICAL">تاسیسات برقی</option>
-                                              <option value="ROAD">راه و باند</option>
-                                            </select>
-                                          </td>
-                                          <td className="p-2">
-                                            <input
-                                              type="text"
-                                              value={item.code || ''}
-                                              onChange={e => handleUpdateEstimateItem(idx, 'code', e.target.value)}
-                                              className="w-full px-2 py-1.5 bg-amber-50/70 dark:bg-stone-800 border border-amber-300 dark:border-amber-700 rounded-lg font-mono font-black text-center text-xs text-amber-950 dark:text-amber-300"
-                                            />
-                                          </td>
-                                          <td className="p-2 text-center">
-                                            <span className="px-2 py-0.5 bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300 rounded-md text-[10px] font-mono font-black">
-                                              فصل {chCode}
-                                            </span>
-                                          </td>
-                                          <td className="p-2">
-                                            <input
-                                              type="text"
-                                              value={item.description || ''}
-                                              onChange={e => handleUpdateEstimateItem(idx, 'description', e.target.value)}
-                                              className="w-full px-2.5 py-1.5 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-lg font-bold text-stone-900 dark:text-white text-xs"
-                                            />
-                                          </td>
-                                          <td className="p-2">
-                                            <select
-                                              value={rType}
-                                              onChange={e => handleUpdateEstimateItem(idx, 'itemType', e.target.value)}
-                                              className={`w-full px-2 py-1.5 rounded-lg text-[10px] font-black border ${
-                                                rType === 'STARRED'
-                                                  ? 'bg-amber-100 text-amber-900 border-amber-300'
-                                                  : rType === 'INVOICE'
-                                                    ? 'bg-blue-100 text-blue-900 border-blue-300'
-                                                    : 'bg-stone-50 dark:bg-stone-800 text-stone-700 dark:text-stone-200 border-stone-200 dark:border-stone-700'
-                                              }`}
-                                            >
-                                              <option value="NORMAL">پایه فهرست‌بها</option>
-                                              <option value="STARRED">ستاره‌دار ⭐</option>
-                                              <option value="INVOICE">فاکتوری 🧾</option>
-                                            </select>
-                                          </td>
-                                          <td className="p-2">
-                                            {rType === 'STARRED' || rType === 'INVOICE' ? (
-                                              <input
-                                                type="number"
-                                                step="0.01"
-                                                title="ضریب مستقل ردیف ستاره‌دار یا فاکتوری"
-                                                value={item.independentCoefficient ?? effMult}
-                                                onChange={e => handleUpdateEstimateItem(idx, 'independentCoefficient', Number(e.target.value))}
-                                                className="w-full px-2 py-1.5 bg-amber-50 dark:bg-stone-800 border border-amber-300 rounded-lg font-mono font-black text-center text-xs text-amber-900 dark:text-amber-300"
-                                              />
-                                            ) : (
-                                              <div className="text-center font-mono text-[11px] font-black text-stone-600 dark:text-stone-400">
-                                                {effMult}
-                                              </div>
-                                            )}
-                                          </td>
-                                          <td className="p-2">
-                                            <input
-                                              type="text"
-                                              value={item.unit || ''}
-                                              onChange={e => handleUpdateEstimateItem(idx, 'unit', e.target.value)}
-                                              className="w-full px-2 py-1.5 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-lg text-center text-xs"
-                                            />
-                                          </td>
-                                          <td className="p-2">
-                                            <input
-                                              type="number"
-                                              step="any"
-                                              value={item.quantity ?? 1}
-                                              onChange={e => handleUpdateEstimateItem(idx, 'quantity', Number(e.target.value))}
-                                              className="w-full px-2 py-1.5 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-lg font-mono text-center text-xs"
-                                            />
-                                          </td>
-                                          <td className="p-2">
-                                            <input
-                                              type="number"
-                                              step="any"
-                                              value={item.unitPrice ?? 0}
-                                              onChange={e => handleUpdateEstimateItem(idx, 'unitPrice', Number(e.target.value))}
-                                              className="w-full px-2 py-1.5 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-lg font-mono text-center text-xs"
-                                            />
-                                          </td>
-                                          <td className="p-2 text-center font-mono font-bold text-stone-700 dark:text-stone-300 text-[11px]">
-                                            {baseAmt.toLocaleString('fa-IR')}
-                                          </td>
-                                          <td className="p-2 text-center font-mono font-black text-emerald-700 dark:text-emerald-400 text-[11px]">
-                                            {coeffAmt.toLocaleString('fa-IR')}
-                                          </td>
-                                          <td className="p-2 text-center font-mono font-black text-indigo-700 dark:text-indigo-300 text-[11px]">
-                                            {finShare}٪
-                                          </td>
-                                          <td className="p-2 text-center">
-                                            <button
-                                              type="button"
-                                              onClick={() => handleRemoveEstimateItem(idx)}
-                                              className="p-1.5 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg cursor-pointer"
-                                              title="حذف ردیف برآورد"
-                                            >
-                                              <Trash2 size={14} />
-                                            </button>
-                                          </td>
-                                        </tr>
-                                      );
-                                    })}
-                                  </tbody>
-                                </table>
-                              </div>
-
-                              {totalBoqPages > 1 && (
-                                <div className="flex flex-wrap items-center justify-between gap-2 bg-stone-50 dark:bg-stone-800/70 px-4 py-2.5 rounded-2xl border border-stone-200/80 dark:border-stone-700 text-xs font-bold">
-                                  <span className="text-stone-600 dark:text-stone-300">
-                                    نمایش ردیف‌های {((safeBoqPage - 1) * BOQ_PAGE_SIZE + 1).toLocaleString('fa-IR')} تا {Math.min(safeBoqPage * BOQ_PAGE_SIZE, filteredBoqRows.length).toLocaleString('fa-IR')} از مجموع {filteredBoqRows.length.toLocaleString('fa-IR')} ردیف برآورد
-                                  </span>
-                                  <div className="flex items-center gap-1.5">
-                                    <button
-                                      type="button"
-                                      disabled={safeBoqPage <= 1}
-                                      onClick={() => setBoqPage(p => Math.max(1, p - 1))}
-                                      className="px-3 py-1 bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-lg disabled:opacity-40 cursor-pointer"
-                                    >
-                                      صفحه قبل
-                                    </button>
-                                    <span className="px-3 py-1 font-mono font-black text-amber-700 dark:text-amber-400">
-                                      صفحه {safeBoqPage.toLocaleString('fa-IR')} از {totalBoqPages.toLocaleString('fa-IR')}
-                                    </span>
-                                    <button
-                                      type="button"
-                                      disabled={safeBoqPage >= totalBoqPages}
-                                      onClick={() => setBoqPage(p => Math.min(totalBoqPages, p + 1))}
-                                      className="px-3 py-1 bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-lg disabled:opacity-40 cursor-pointer"
-                                    >
-                                      صفحه بعد
-                                    </button>
-                                  </div>
-                                </div>
-                              )}
-                            </>
-                          )}
-
-                          {/* Step 1 Bottom Navigation Bar */}
-                          <div className="bg-indigo-950 text-white p-4 rounded-2xl flex flex-wrap items-center justify-between gap-3 shadow-md">
-                            <div className="space-y-0.5">
-                              <div className="text-xs font-black flex items-center gap-2">
-                                <span className="px-2 py-0.5 rounded bg-amber-400 text-stone-950 text-[10px] font-black">پایان گام ۱</span>
-                                <span>
-                                  جمع کل برآورد پایه: {totalBoqBaseSum.toLocaleString('fa-IR')} {formData.currency || 'تومان'} | با ضرایب پیمان: {totalBoqWithCoeffSum.toLocaleString('fa-IR')} {formData.currency || 'تومان'}
-                                </span>
-                              </div>
-                              <p className="text-[11px] text-indigo-200 font-bold">
-                                پس از اطمینان از صحت ردیف‌های فهرست‌بها، ستاره‌دار و فاکتوری، به گام ۲ بروید تا ساختار شکست کار (WBS) ساخته شود.
-                              </p>
-                            </div>
-                            <div className="flex flex-wrap items-center gap-2">
-                              {totalBoqWithCoeffSum > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() => handleApplyEstimateToInitialBudget(true)}
-                                  className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-black cursor-pointer transition-all"
-                                >
-                                  ✓ ثبت مبلغ برآورد در بودجه پیمان
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => selectWizardStep(2)}
-                                className="px-5 py-2.5 bg-amber-400 hover:bg-amber-300 text-stone-950 rounded-xl text-xs font-black flex items-center gap-1.5 cursor-pointer transition-all shadow-sm"
-                              >
-                                <span>تأیید برآورد و رفتن به گام ۲ (ساختار شکست کار WBS)</span>
-                                <span>⬅️</span>
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      ) : unitPriceWizardStep === 4 ? (
-                        /* =====================================================================
-                           STEP 4 FOR ALL CONTRACTS: 4-POINT HEALTH CHECKLIST, GANTT & FINAL SYNC
-                           ===================================================================== */
-                        <div className="space-y-4 animate-fadeIn">
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                            {/* Check 1: BOQ / CBS Structure & Contract Budget */}
-                            <div className="bg-white dark:bg-stone-900 p-4 rounded-2xl border border-emerald-200 dark:border-emerald-800/70 shadow-sm space-y-2">
-                              <div className="flex items-center justify-between">
-                                <span className="text-xs font-black text-stone-900 dark:text-white flex items-center gap-1.5">
-                                  <CheckCircle2 size={16} className="text-emerald-600" />
-                                  <span>
-                                    {isUnitPriceContract
-                                      ? '۱. کنترل برآورد مقادیر و بهای واحد (BOQ دفتر فنی)'
-                                      : '۱. کنترل ساختار درختی شکست کار و مراکز هزینه (WBS / CBS)'}
-                                  </span>
-                                </span>
-                                <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 text-[10px] font-black">
-                                  {isUnitPriceContract
-                                    ? boqItems.length > 0
-                                      ? 'تأیید شده ✓'
-                                      : 'فاقد ردیف برآورد'
-                                    : fullList.length > 0
-                                      ? 'تأیید شده ✓'
-                                      : 'فاقد ساختار شکست'}
-                                </span>
-                              </div>
-                              <p className="text-[11px] font-bold text-stone-600 dark:text-stone-300 leading-relaxed">
-                                {isUnitPriceContract
-                                  ? `مجموع ${boqItems.length.toLocaleString('fa-IR')} ردیف (فهرست‌بها: ${boqNormalCount.toLocaleString('fa-IR')} · ستاره‌دار ⭐: ${boqStarredCount.toLocaleString('fa-IR')} · فاکتوری 🧾: ${boqInvoiceCount.toLocaleString('fa-IR')}) با مبلغ پایه ${totalBoqBaseSum.toLocaleString('fa-IR')} و مبلغ با ضریب ${totalBoqWithCoeffSum.toLocaleString('fa-IR')} ${formData.currency || 'تومان'} ثبت و با دفتر فنی همگام شده است.`
-                                  : `ساختار شکست شامل ${fullList.length.toLocaleString('fa-IR')} ردیف (${mainCount.toLocaleString('fa-IR')} سطح اصلی خلاصه و ${subCount.toLocaleString('fa-IR')} بسته کاری اجرایی) به تفکیک مراکز هزینه تعریف و سازمان‌دهی شده است.`}
-                              </p>
-                            </div>
-
-                            {/* Check 2: BOQ-to-WBS Mapping OR CBS Cost Roll-up */}
-                            <div className="bg-white dark:bg-stone-900 p-4 rounded-2xl border border-indigo-200 dark:border-indigo-800/70 shadow-sm space-y-2">
-                              <div className="flex items-center justify-between">
-                                <span className="text-xs font-black text-stone-900 dark:text-white flex items-center gap-1.5">
-                                  <CheckCircle2 size={16} className="text-indigo-600" />
-                                  <span>
-                                    {isUnitPriceContract
-                                      ? '۲. کنترل نگاشت آیتم‌های برآورد به بسته‌های کاری (WBS)'
-                                      : '۲. کنترل تجمیع مبالغ بسته‌های کاری و تطابق با بودجه پیمان'}
-                                  </span>
-                                </span>
-                                <span className="px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-700 text-[10px] font-black">
-                                  {isUnitPriceContract
-                                    ? `پوشش: ${boqCoveragePct.toLocaleString('fa-IR')}٪`
-                                    : `${totalMainBudget.toLocaleString('fa-IR')} ${formData.currency || 'تومان'}`}
-                                </span>
-                              </div>
-                              <p className="text-[11px] font-bold text-stone-600 dark:text-stone-300 leading-relaxed">
-                                {isUnitPriceContract
-                                  ? `از مجموع ${boqItems.length.toLocaleString('fa-IR')} ردیف برآورد، ${mappedBoqItemsCount.toLocaleString('fa-IR')} ردیف به فعالیت‌های اجرایی WBS متصل شده است و جمع بودجه تخصیصی بسته‌های کاری معادل ${totalMainBudget.toLocaleString('fa-IR')} ${formData.currency || 'تومان'} می‌باشد.`
-                                  : `مبالغ بسته‌های کاری فرعی در سطوح اصلی تجمیع (Roll-up) شده و جمع کل بودجه مصوب ساختار شکست (BAC) معادل ${totalMainBudget.toLocaleString('fa-IR')} ${formData.currency || 'تومان'} محاسبه و با ساختار شکست هزینه (CBS) و صورت‌وضعیت‌های درصدی دفتر فنی همگام گردیده است.`}
-                              </p>
-                            </div>
-
-                            {/* Check 3: 100% Weight Balance & Zero Double Counting */}
-                            <div className="bg-white dark:bg-stone-900 p-4 rounded-2xl border border-amber-200 dark:border-amber-800/70 shadow-sm space-y-2">
-                              <div className="flex items-center justify-between">
-                                <span className="text-xs font-black text-stone-900 dark:text-white flex items-center gap-1.5">
-                                  <CheckCircle2 size={16} className={isBalanced ? 'text-emerald-600' : 'text-amber-600'} />
-                                  <span>۳. کنترل تراز ۱۰۰٪ اوزان و عدم شمارش مضاعف</span>
-                                </span>
-                                <span className={`px-2 py-0.5 rounded-md text-[10px] font-black ${isBalanced ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}`}>
-                                  جمع سطوح اصلی: {totalW.toLocaleString('fa-IR')}٪
-                                </span>
-                              </div>
-                              <p className="text-[11px] font-bold text-stone-600 dark:text-stone-300 leading-relaxed">
-                                ساختار شکست شامل {mainCount.toLocaleString('fa-IR')} سطح اصلی و {subCount.toLocaleString('fa-IR')} بسته کاری فرعی است؛ صرفاً بسته‌های کاری برگ (Leaf Nodes) به جدول برنامه‌ریزی و کنترل پروژه منتقل می‌شوند تا جمع کل دقیقاً ۱۰۰٪ باشد.
-                              </p>
-                            </div>
-
-                            {/* Check 4: CPM Critical Path & Float */}
-                            <div className="bg-white dark:bg-stone-900 p-4 rounded-2xl border border-rose-200 dark:border-rose-800/70 shadow-sm space-y-2">
-                              <div className="flex items-center justify-between">
-                                <span className="text-xs font-black text-stone-900 dark:text-white flex items-center gap-1.5">
-                                  <CheckCircle2 size={16} className="text-rose-600" />
-                                  <span>۴. کنترل شبکه تقدم و تاخر (CPM) و مسیر بحرانی</span>
-                                </span>
-                                <span className="px-2 py-0.5 rounded-md bg-rose-50 text-rose-700 text-[10px] font-black">
-                                  {critCount.toLocaleString('fa-IR')} فعالیت بحرانی (TF=0)
-                                </span>
-                              </div>
-                              <p className="text-[11px] font-bold text-stone-600 dark:text-stone-300 leading-relaxed">
-                                محاسبات رو به جلو و رو به عقب (ES/EF/LS/LF) و شناوری کل (Total Float) برای تمامی فعالیت‌ها انجام شده و مسیر بحرانی پروژه مشخص گردیده است.
-                              </p>
-                            </div>
-                          </div>
-
-                          {/* Visual CPM Gantt Preview in Step 4 */}
-                          <div className="bg-white dark:bg-stone-900 p-4 rounded-2xl border border-stone-200 dark:border-stone-700 shadow-sm space-y-3">
-                            <div className="flex flex-wrap justify-between items-center border-b border-stone-100 dark:border-stone-800 pb-2.5 gap-2">
-                              <span className="text-xs font-black text-stone-900 dark:text-white flex items-center gap-2">
-                                <Calendar size={16} className="text-amber-600"/>
-                                <span>نمای گرافیکی برنامه زمان‌بندی و مسیر بحرانی (CPM Gantt Preview)</span>
-                              </span>
-                              <div className="flex flex-wrap items-center gap-2">
-                                {isUnitPriceContract && (
-                                  <button
-                                    type="button"
-                                    onClick={() => exportUnitPriceBoqToExcel(uploadedEstimateItems, formData, false)}
-                                    className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-[11px] font-black flex items-center gap-1 cursor-pointer"
-                                  >
-                                    <FileSpreadsheet size={13}/>
-                                    <span>دانلود اکسل چندشیتی BOQ</span>
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() => exportStandardWbsScheduleToExcel(fullList, formData, false)}
-                                  className="px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-xl text-[11px] font-black flex items-center gap-1 cursor-pointer"
-                                >
-                                  <FileSpreadsheet size={13}/>
-                                  <span>دانلود اکسل ساختار شکست و برنامه زمان‌بندی (WBS/CPM)</span>
-                                </button>
-                              </div>
-                            </div>
-                            <div className="space-y-2 max-h-[300px] overflow-y-auto custom-scrollbar">
-                              {fullList.map((item, gIdx) => {
-                                const weight = item.weightPercent || 0;
-                                const isCrit = Boolean(item.isCriticalPath);
-                                return (
-                                  <div key={gIdx} className="space-y-1 p-2.5 rounded-xl bg-stone-50/70 dark:bg-stone-800/40 border border-stone-200/60 dark:border-stone-700">
-                                    <div className="flex justify-between text-[10px] font-black text-stone-700 dark:text-stone-300 gap-2">
-                                      <span className="font-mono text-stone-900 dark:text-amber-400 truncate flex items-center gap-1.5">
-                                        <span>{item.cbsCode} - {item.description}</span>
-                                        {item.predecessorCodes && (
-                                          <span className="px-1.5 py-0.5 rounded bg-stone-200 dark:bg-stone-700 text-stone-600 dark:text-stone-300 text-[9px]">
-                                            پیش‌نیاز: {item.predecessorCodes}
-                                          </span>
-                                        )}
-                                        {(item.mappedBoqCodes || []).length > 0 && (
-                                          <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[9px]">
-                                            {(item.mappedBoqCodes || []).length.toLocaleString('fa-IR')} آیتم BOQ
-                                          </span>
-                                        )}
-                                      </span>
-                                      <span className="text-stone-500 font-mono shrink-0">
-                                        {item.baselineStartDate || '1403/01/15'} تا {item.baselineEndDate || '1403/06/30'} · وزن فیزیکی: {weight}% · وزن مالی: {item.financialWeightPercent ?? weight}% · شناوری: {item.totalFloatDays ?? 0} روز
-                                      </span>
-                                    </div>
-                                    <div className="w-full bg-stone-200 dark:bg-stone-700 rounded-full h-2 overflow-hidden">
-                                      <div
-                                        className={`${isCrit ? 'bg-rose-500' : 'bg-amber-500'} h-full rounded-full`}
-                                        style={{ width: `${Math.min(100, Math.max(8, weight * 2))}%` }}
-                                      />
-                                    </div>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </div>
-
-                          {/* Step 4 Bottom Navigation Bar */}
-                          <div className="bg-emerald-950 text-white p-4 rounded-2xl flex flex-wrap items-center justify-between gap-3 shadow-md">
-                            <button
-                              type="button"
-                              onClick={() => selectWizardStep(3)}
-                              className="px-4 py-2 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-bold cursor-pointer"
-                            >
-                              ➡️ بازگشت به گام ۳ (ویرایش جدول زمان‌بندی CPM)
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (isUnitPriceContract) {
-                                  syncBoqEstimateItems(uploadedEstimateItems, { persistStores: true });
-                                }
-                                syncUnifiedWbsCbsAndEstimates(fullList, { persistStores: true });
-                                setWbsUploadSuccessMsg(
-                                  isUnitPriceContract
-                                    ? '✅ برآورد فهرست‌بها (BOQ) و برنامه زمان‌بندی مسیر بحرانی (WBS/CPM) با موفقیت تثبیت و به ماژول‌های «دفتر فنی» و «برنامه‌ریزی و کنترل پروژه» منتشر گردید.'
-                                    : '✅ ساختار شکست (WBS/CBS)، مبالغ و برنامه زمان‌بندی مسیر بحرانی (CPM) با موفقیت تثبیت و به ماژول‌های «دفتر فنی» و «برنامه‌ریزی و کنترل پروژه» منتشر گردید.'
-                                );
-                              }}
-                              className="px-5 py-2.5 bg-emerald-400 hover:bg-emerald-300 text-stone-950 rounded-xl text-xs font-black flex items-center gap-1.5 cursor-pointer shadow-sm"
-                            >
-                              <CheckCircle size={15} />
-                              <span>تثبیت نهایی و انتشار هم‌زمان به دفتر فنی و کنترل پروژه (EVM)</span>
-                            </button>
-                          </div>
-                        </div>
-                      ) : (
-                        /* =====================================================================
-                           STEPS 1, 2 & 3 FOR BREAKDOWN CONTRACTS (AND STEPS 2 & 3 FOR UNIT-PRICE)
-                           ===================================================================== */
-                        <>
-                          {/* Pattern Selection Cards: Shown in Step 2 for Unit-Price OR Step 1 for Breakdown Contracts */}
-                          {((isUnitPriceContract && unitPriceWizardStep === 2) ||
-                            (!isUnitPriceContract && unitPriceWizardStep === 1)) && (
-                            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 bg-indigo-50/40 dark:bg-indigo-950/20 p-3.5 rounded-2xl border border-indigo-200/80 dark:border-indigo-800/60">
-                              <div className="bg-white dark:bg-stone-900 p-3.5 rounded-xl border-2 border-indigo-500 shadow-xs flex flex-col justify-between gap-2">
-                                <div>
-                                  <div className="flex items-center justify-between">
-                                    <span className="text-xs font-black text-indigo-950 dark:text-indigo-200">
-                                      الگوی الف: ساختار شکست اجرایی کارگاهی (پیشنهادی)
-                                    </span>
-                                    <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 text-[9px] font-black">
-                                      سیویل / مکانیک / برق
-                                    </span>
-                                  </div>
-                                  <p className="text-[10px] text-stone-500 font-bold mt-1 leading-relaxed">
-                                    {isUnitPriceContract
-                                      ? 'ساختار شکست بر اساس فازهای ساخت (خاکبرداری، بتن مگر، قالب‌بندی، آرماتوربندی، بتن‌ریزی، نازک‌کاری، لوله‌کشی، موتورخانه و برق) و تخصیص خودکار آیتم‌های برآورد.'
-                                      : 'ایجاد خودکار درختواره استاندارد ۳ رشته‌ای (۱. ابنیه و سیویل شامل خاکبرداری، بتن مگر، قالب‌بندی، آرماتوربندی، بتن‌ریزی و نازک‌کاری | ۲. مکانیکال | ۳. الکتریکال).'}
-                                  </p>
-                                </div>
-                                <button
-                                  type="button"
-                                  onClick={handleGenerateOperationalWbsFromBoq}
-                                  className="w-full py-2 px-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer"
-                                >
-                                  <Sparkles size={14} />
-                                  <span>
-                                    {isUnitPriceContract
-                                      ? 'ساخت خودکار WBS اجرایی کارگاهی و نگاشت آیتم‌ها'
-                                      : 'ساخت خودکار ساختار شکست اجرایی (سیویل / مکانیک / برق)'}
-                                  </span>
-                                </button>
-                              </div>
-
-                              <div className="bg-white dark:bg-stone-900 p-3.5 rounded-xl border border-stone-200 dark:border-stone-700 shadow-xs flex flex-col justify-between gap-2">
-                                <div>
-                                  <div className="flex items-center justify-between">
-                                    <span className="text-xs font-black text-stone-800 dark:text-stone-200">
-                                      {isUnitPriceContract
-                                        ? 'الگوی ب: WBS بر اساس فصول فهرست‌بها'
-                                        : isLumpSum
-                                          ? 'الگوی ب: ساختار شکست مراحل پرداخت (Milestones)'
-                                          : 'الگوی ب: ساختار شکست نمونه مراکز هزینه (CBS)'}
-                                    </span>
-                                    <span className="px-2 py-0.5 rounded bg-stone-100 text-stone-600 text-[9px] font-black">
-                                      {isUnitPriceContract ? 'مبتنی بر فصول' : 'استاندارد پیمان'}
-                                    </span>
-                                  </div>
-                                  <p className="text-[10px] text-stone-500 font-bold mt-1 leading-relaxed">
-                                    {isUnitPriceContract
-                                      ? 'تجمیع ردیف‌های برآورد گام ۱ بر اساس دفترچه‌ها و فصول فهرست‌بها (فصل ۱، فصل ۲، ...) به عنوان بسته‌های کاری.'
-                                      : 'ایجاد ساختار شکست نمونه استاندارد بر اساس سرفصل‌های مراکز هزینه و مراحل تحویل پروژه به همراه توزیع اولیه بودجه.'}
-                                  </p>
-                                </div>
-                                {isUnitPriceContract ? (
-                                  <button
-                                    type="button"
-                                    onClick={handleGenerateStandardWbsFromBoq}
-                                    className="w-full py-2 px-3 bg-stone-100 hover:bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-xl text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer"
-                                  >
-                                    <Layers size={14} />
-                                    <span>ساخت خودکار WBS از فصول برآورد ({boqItems.length.toLocaleString('fa-IR')} ردیف)</span>
-                                  </button>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    onClick={handleLoadDefaultCBS}
-                                    className="w-full py-2 px-3 bg-stone-100 hover:bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-xl text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer"
-                                  >
-                                    <Layers size={14} />
-                                    <span>
-                                      {isLumpSum
-                                        ? 'ساخت خودکار مراحل پرداخت نمونه (Milestones)'
-                                        : 'ساخت خودکار ساختار شکست نمونه (CBS)'}
-                                    </span>
-                                  </button>
-                                )}
-                              </div>
-
-                              <div className="bg-white dark:bg-stone-900 p-3.5 rounded-xl border border-stone-200 dark:border-stone-700 shadow-xs flex flex-col justify-between gap-2">
-                                <div>
-                                  <div className="flex items-center justify-between">
-                                    <span className="text-xs font-black text-stone-800 dark:text-stone-200">
-                                      الگوی ج: اکسل مستقل (MSP / P6) یا دستی
-                                    </span>
-                                    <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[9px] font-black">
-                                      سفارشی
-                                    </span>
-                                  </div>
-                                  <p className="text-[10px] text-stone-500 font-bold mt-1 leading-relaxed">
-                                    {isUnitPriceContract
-                                      ? 'بارگذاری فایل اکسل ساختار شکست مستقل یا تعریف دستی بسته‌های کاری و اتصال تیکی آیتم‌ها با دکمه «🔗».'
-                                      : 'بارگذاری فایل اکسل ساختار شکست و زمان‌بندی (WBS/CBS) یا تعریف دستی سطوح اصلی و بسته‌های کاری فرعی.'}
-                                  </p>
-                                </div>
-                                <div className="grid grid-cols-2 gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => wbsFileInputRef.current?.click()}
-                                    className="py-2 px-2 bg-amber-500 hover:bg-amber-600 text-stone-950 rounded-xl text-[11px] font-black flex items-center justify-center gap-1 cursor-pointer"
-                                  >
-                                    <Upload size={13} />
-                                    <span>بارگذاری اکسل</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={handleAddWbsRow}
-                                    className="py-2 px-2 bg-stone-900 hover:bg-stone-800 text-white rounded-xl text-[11px] font-black flex items-center justify-center gap-1 cursor-pointer"
-                                  >
-                                    <Plus size={13} />
-                                    <span>افزودن ردیف</span>
-                                  </button>
-                                </div>
-                              </div>
-                            </div>
-                          )}
-
-                          {/* Step 2 Dedicated Financial Roll-Up & 100% Weighting Calculation Bar (for Breakdown Contracts) */}
-                          {!isUnitPriceContract && unitPriceWizardStep === 2 && fullList.length > 0 && (
-                            <div className="bg-amber-50/70 dark:bg-amber-950/25 p-3.5 rounded-2xl border border-amber-200 dark:border-amber-800/70 flex flex-wrap items-center justify-between gap-3">
-                              <div className="space-y-0.5">
-                                <div className="text-xs font-black text-amber-950 dark:text-amber-200 flex items-center gap-2">
-                                  <span>⚡ موتور تجمیع مبالغ ساختار شکست (CBS Roll-up) و تراز ۱۰۰٪ اوزان مالی و فیزیکی</span>
-                                  <span className={`px-2 py-0.5 rounded text-[10px] font-black ${isBalanced ? 'bg-emerald-600 text-white' : 'bg-amber-600 text-white'}`}>
-                                    جمع اوزان سطوح اصلی: {totalW.toLocaleString('fa-IR')}٪
-                                  </span>
-                                </div>
-                                <p className="text-[11px] text-amber-900 dark:text-amber-300 font-bold">
-                                  مبلغ مصوب (BAC) یا ضریب وزنی هر بسته کاری اجرایی (Leaf) را در جدول زیر وارد کنید؛ سطوح اصلی (والد) به صورت خودکار و قفل‌شده از جمع فرزندان محاسبه (Roll-up) می‌شوند.
-                                </p>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-2">
-                                {contractInit > 0 && (
-                                  <button
-                                    type="button"
-                                    onClick={handleScaleWbsToContractBudget}
-                                    className="px-3.5 py-2 bg-purple-600 hover:bg-purple-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 cursor-pointer shadow-xs"
-                                  >
-                                    <Scale size={14} />
-                                    <span>{isLumpSum ? 'توزیع مبلغ مقطوع پیمان بر اساس وزن' : 'توزیع و تراز خودکار مبالغ با سقف پیمان'}</span>
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={handleSyncPhysicalWithFinancialWeights}
-                                  className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-black cursor-pointer shadow-xs"
-                                >
-                                  محاسبه خودکار وزن فیزیکی از روی مبلغ (وزن فیزیکی = مالی)
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={handleNormalizeWbsWeights}
-                                  className="px-3 py-2 bg-white dark:bg-stone-900 hover:bg-blue-50 text-blue-700 border border-blue-200 rounded-xl text-xs font-black flex items-center gap-1 cursor-pointer"
-                                >
-                                  <RefreshCw size={13} />
-                                  <span>تراز ۱۰۰٪ اوزان</span>
-                                </button>
-                              </div>
-                            </div>
-                          )}
-
-                          {/* Step 3 Dedicated CPM Calculation Action Bar (for ALL Contracts) */}
-                          {unitPriceWizardStep === 3 && fullList.length > 0 && (
-                            <div className="bg-rose-50/70 dark:bg-rose-950/25 p-3.5 rounded-2xl border border-rose-200 dark:border-rose-800/70 flex flex-wrap items-center justify-between gap-3">
-                              <div className="space-y-0.5">
-                                <div className="text-xs font-black text-rose-950 dark:text-rose-200 flex items-center gap-2">
-                                  <span>⚡ موتور محاسبات شبکه تقدم و تاخر و مسیر بحرانی (CPM Network Engine)</span>
-                                  <span className="px-2 py-0.5 rounded bg-rose-600 text-white text-[10px] font-black">
-                                    {critCount.toLocaleString('fa-IR')} فعالیت بحرانی (TF=0)
-                                  </span>
-                                </div>
-                                <p className="text-[11px] text-rose-800 dark:text-rose-300 font-bold">
-                                  پس از تغییر هر پیش‌نیاز (FS/SS/FF+Lag) یا مدت زمان در جدول زیر، دکمه روبرو را بزنید تا تاریخ‌های شروع و پایان مبنا (ES/EF)، دیرترین زمان‌ها (LS/LF) و شناوری کل محاسبه شوند.
-                                </p>
-                              </div>
-                              <div className="flex flex-wrap items-center gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() => handleRunCpmCalculation(true)}
-                                  className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 cursor-pointer shadow-sm"
-                                >
-                                  <RefreshCw size={14} />
-                                  <span>اجرای محاسبات شبکه CPM و به‌روزرسانی تاریخ‌ها</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={handleSyncPhysicalWithFinancialWeights}
-                                  className="px-3 py-2 bg-white dark:bg-stone-900 hover:bg-amber-50 text-amber-800 border border-amber-300 rounded-xl text-xs font-black cursor-pointer"
-                                >
-                                  همسان‌سازی وزن فیزیکی با وزن مالی
-                                </button>
-                              </div>
-                            </div>
-                          )}
-
-                          {/* 2. Clean 3-Card Summary Strip (Only shown when rows exist) */}
-                          {fullList.length > 0 && (
-                            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                              {/* Summary Card 1: Contextual Financial Estimate & Contract Budget */}
-                              <div className="bg-white dark:bg-stone-900 p-4 rounded-2xl border border-stone-200/80 dark:border-stone-700 shadow-sm flex flex-col justify-between gap-2">
-                                <div className="flex items-center justify-between">
-                                  <span className="text-[11px] font-bold text-stone-500">
-                                    {isLumpSum
-                                      ? 'جمع مبالغ مقطوع بسته‌های کاری (سطوح اصلی)'
-                                      : isCostPlus
-                                        ? 'جمع هزینه‌های مستقیم هدف (سطوح اصلی)'
-                                        : 'جمع مالی بسته‌های کاری ساختار شکست (سطوح اصلی)'}
-                                  </span>
-                                  {isUnitPriceContract && (
-                                    <span className="text-[10px] font-mono font-bold text-amber-700 dark:text-amber-400">
-                                      ضریب پیمان: {compoundMult}
-                                    </span>
-                                  )}
-                                  {isCostPlus && costPlusSummary && (
-                                    <span className="text-[10px] font-mono font-bold text-indigo-700 dark:text-indigo-400">
-                                      حق‌الزحمه مدیریت: {costPlusSummary.effectiveFeePct}٪
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="flex items-baseline justify-between gap-2 flex-wrap">
-                                  <span className="text-sm font-mono font-black text-stone-900 dark:text-white">
-                                    {totalMainBudget.toLocaleString('fa-IR')} <span className="text-[10px] font-sans text-stone-500">{formData.currency || 'تومان'}</span>
-                                  </span>
-                                  {isUnitPriceContract && compoundMult !== 1 && (
-                                    <span className="text-xs font-mono font-black text-emerald-700 dark:text-emerald-400">
-                                      با ضریب: {totalWithCoeff.toLocaleString('fa-IR')}
-                                    </span>
-                                  )}
-                                  {isCostPlus && costPlusSummary && (
-                                    <span className="text-xs font-mono font-black text-emerald-700 dark:text-emerald-400">
-                                      با حق‌الزحمه: {costPlusSummary.totalEmployerCeiling.toLocaleString('fa-IR')}
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="flex items-center gap-3 pt-1 border-t border-stone-100 dark:border-stone-800 text-[10px] font-black flex-wrap">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleApplyEstimateToInitialBudget(false)}
-                                    className="text-amber-700 dark:text-amber-400 hover:underline cursor-pointer"
-                                  >
-                                    {isLumpSum ? 'ثبت به عنوان مبلغ مقطوع پیمان' : isCostPlus ? 'ثبت هزینه مستقیم در بودجه پایه' : 'ثبت به عنوان مبلغ پایه'}
-                                  </button>
-                                  {isUnitPriceContract ? (
-                                    <>
-                                      <span className="text-stone-300">·</span>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleApplyEstimateToInitialBudget(true)}
-                                        className="text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
-                                      >
-                                        ثبت با ضریب در مبلغ اولیه پیمان
-                                      </button>
-                                    </>
-                                  ) : isCostPlus && costPlusSummary ? (
-                                    <>
-                                      <span className="text-stone-300">·</span>
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setFormData(prev => ({
-                                            ...prev,
-                                            baseBudget: costPlusSummary.directCost,
-                                            initialBudget: costPlusSummary.totalEmployerCeiling
-                                          }));
-                                          setWbsUploadSuccessMsg(`سقف کل تعهد کارفرما (${costPlusSummary.totalEmployerCeiling.toLocaleString('fa-IR')} شامل هزینه مستقیم + حق‌الزحمه مدیریت پیمان) در مبلغ اولیه قرارداد ثبت شد.`);
-                                        }}
-                                        className="text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
-                                      >
-                                        ثبت جمع کل (با حق‌الزحمه) در مبلغ اولیه پیمان
-                                      </button>
-                                    </>
-                                  ) : contractInit > 0 ? (
-                                    <>
-                                      <span className="text-stone-300">·</span>
-                                      <button
-                                        type="button"
-                                        onClick={handleScaleWbsToContractBudget}
-                                        className="text-purple-700 dark:text-purple-400 hover:underline cursor-pointer"
-                                      >
-                                        {isLumpSum ? 'توزیع مبلغ مقطوع پیمان بر اساس وزن فیزیکی' : 'تراز خودکار با بودجه پیمان'}
-                                      </button>
-                                    </>
-                                  ) : null}
-                                </div>
-                              </div>
-
-                              {/* Summary Card 2: Physical vs Financial Weights (Main Levels) */}
-                              <div className="bg-white dark:bg-stone-900 p-4 rounded-2xl border border-stone-200/80 dark:border-stone-700 shadow-sm flex flex-col justify-between gap-2">
-                                <div className="flex items-center justify-between">
-                                  <span className="text-[11px] font-bold text-stone-500">مجموع اوزان فیزیکی (سطوح اصلی WBS)</span>
-                                  <span className={`text-[10px] font-black ${isBalanced ? 'text-emerald-600' : 'text-amber-600'}`}>
-                                    {isBalanced ? '✓ تراز کامل ۱۰۰٪ (بدون جمع مضاعف)' : 'نیازمند نرمال‌سازی'}
-                                  </span>
-                                </div>
-                                <div className="flex items-center justify-between gap-2 flex-wrap">
-                                  <span className={`text-base font-mono font-black ${isBalanced ? 'text-emerald-600' : 'text-amber-600'}`}>
-                                    {totalW.toLocaleString('fa-IR')}٪
-                                  </span>
-                                  <div className="flex items-center gap-1.5">
-                                    <button
-                                      type="button"
-                                      onClick={handleNormalizeWbsWeights}
-                                      className="px-2.5 py-1 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 text-blue-700 dark:text-blue-300 rounded-lg text-[10px] font-black flex items-center gap-1 cursor-pointer"
-                                    >
-                                      <RefreshCw size={11}/>
-                                      <span>تراز ۱۰۰٪</span>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={handleSyncPhysicalWithFinancialWeights}
-                                      className="px-2.5 py-1 bg-amber-50 dark:bg-amber-950/50 hover:bg-amber-100 text-amber-800 dark:text-amber-300 rounded-lg text-[10px] font-black cursor-pointer"
-                                      title="همسان‌سازی درصد وزن فیزیکی با وزن مالی (ریالی)"
-                                    >
-                                      وزن فیزیکی = مالی
-                                    </button>
-                                  </div>
-                                </div>
-                                <div className="pt-1 border-t border-stone-100 dark:border-stone-800 text-[10px] font-bold text-stone-400">
-                                  تنها بسته‌های کاری اجرایی (Leaf Nodes) به جدول کنترل پروژه منتقل می‌شوند تا جمع ۲۰۰٪ رخ ندهد.
-                                </div>
-                              </div>
-
-                              {/* Summary Card 3: CPM Network & Critical Path Summary */}
-                              <div className="bg-white dark:bg-stone-900 p-4 rounded-2xl border border-stone-200/80 dark:border-stone-700 shadow-sm flex flex-col justify-between gap-2">
-                                <div className="flex items-center justify-between">
-                                  <span className="text-[11px] font-bold text-stone-500">
-                                    شبکه تقدم و تاخر (CPM) و مسیر بحرانی
-                                  </span>
-                                  <span className="px-2 py-0.5 rounded-md bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 text-[10px] font-black">
-                                    {critCount.toLocaleString('fa-IR')} فعالیت بحرانی (TF=0)
-                                  </span>
-                                </div>
-                                <div className="text-xs font-black text-stone-900 dark:text-white flex items-center justify-between">
-                                  <span>{fullList.length.toLocaleString('fa-IR')} ردیف ({mainCount.toLocaleString('fa-IR')} سطح اصلی · {subCount.toLocaleString('fa-IR')} بسته کاری)</span>
-                                </div>
-                                <div className="pt-1 border-t border-stone-100 dark:border-stone-800 text-[10px] font-bold text-stone-500 flex items-center justify-between gap-2">
-                                  <span>روابط پشتیبانی‌شده: FS, SS, FF, SF + Lag</span>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleRunCpmCalculation(true)}
-                                    className="text-rose-600 dark:text-rose-400 font-black hover:underline cursor-pointer"
-                                  >
-                                    محاسبه مجدد CPM
-                                  </button>
-                                </div>
-                              </div>
-                            </div>
-                          )}
-
-                          {/* 3. Main Content: Either Clean Empty Notice OR Clean Filter Bar + Paginated WBS/CPM Table */}
-                          {fullList.length === 0 ? (
-                            <div className="bg-white dark:bg-stone-900 border border-dashed border-stone-300 dark:border-stone-700 rounded-3xl p-8 text-center space-y-3">
-                              <div className="w-11 h-11 rounded-2xl bg-amber-500/10 text-amber-600 flex items-center justify-center mx-auto">
-                                <Calendar size={24} />
-                              </div>
-                              <h5 className="text-sm font-black text-stone-900 dark:text-white">
-                                هنوز ساختار شکست کار (WBS) و برنامه زمان‌بندی ثبت نشده است
-                              </h5>
-                              <p className="text-xs text-stone-500 dark:text-stone-400 font-bold max-w-lg mx-auto leading-relaxed">
-                                {isUnitPriceContract
-                                  ? 'می‌توانید با یک کلیک ساختار شکست کار و شبکه CPM را به صورت استاندارد از روی فصول و دفترچه‌های برآورد (BOQ) تولید نمایید یا فایل اکسل زمان‌بندی را بارگذاری کنید.'
-                                  : 'می‌توانید از کارت‌های بالای صفحه، ساختار شکست اجرایی کارگاهی (سیویل/مکانیک/برق) یا الگوی نمونه استاندارد را با یک کلیک ایجاد کنید.'}
-                              </p>
-                              <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
-                                <button
-                                  type="button"
-                                  onClick={handleGenerateOperationalWbsFromBoq}
-                                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black inline-flex items-center gap-1.5 cursor-pointer shadow-sm"
-                                >
-                                  <Sparkles size={14}/>
-                                  <span>
-                                    ساخت WBS اجرایی کارگاهی (سیویل: خاکبرداری، بتن مگر، آرماتوربندی، بتن‌ریزی | مکانیکال | الکتریکال)
-                                  </span>
-                                </button>
-                                {isUnitPriceContract && boqItems.length > 0 ? (
-                                  <button
-                                    type="button"
-                                    onClick={handleGenerateStandardWbsFromBoq}
-                                    className="px-4 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-xl text-xs font-black inline-flex items-center gap-1.5 cursor-pointer"
-                                  >
-                                    <Layers size={14}/>
-                                    <span>تولید WBS بر اساس فصول فهرست‌بها ({boqItems.length.toLocaleString('fa-IR')} ردیف)</span>
-                                  </button>
-                                ) : !isUnitPriceContract ? (
-                                  <button
-                                    type="button"
-                                    onClick={handleLoadDefaultCBS}
-                                    className="px-4 py-2 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-black inline-flex items-center gap-1.5 cursor-pointer"
-                                  >
-                                    <Layers size={14}/>
-                                    <span>{isLumpSum ? 'ساخت مراحل پرداخت نمونه (Milestones)' : 'ساخت ساختار شکست نمونه استاندارد (CBS)'}</span>
-                                  </button>
-                                ) : null}
-                              </div>
-                            </div>
-                          ) : (
-                            <>
-                              {/* Clean Single-Row Filter & Search Bar */}
-                              <div className="bg-stone-50 dark:bg-stone-800/70 p-3 rounded-2xl border border-stone-200/80 dark:border-stone-700 flex flex-wrap items-center justify-between gap-2.5">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <div className="relative">
-                                    <Search size={14} className="absolute right-2.5 top-2.5 text-stone-400" />
-                                    <input
-                                      type="text"
-                                      placeholder="جستجوی کد WBS، شرح یا پیش‌نیاز..."
-                                      value={wbsSearchQuery}
-                                      onChange={e => {
-                                        setWbsSearchQuery(e.target.value);
-                                        setWbsPage(1);
-                                      }}
-                                      className="pr-8 pl-3 py-1.5 bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-xl text-xs font-bold outline-none focus:border-amber-500 w-56"
-                                    />
-                                  </div>
-
-                                  <select
-                                    value={wbsLevelFilter}
-                                    onChange={e => {
-                                      setWbsLevelFilter(e.target.value as any);
-                                      setWbsPage(1);
-                                    }}
-                                    className="px-3 py-1.5 bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-xl text-xs font-bold text-stone-700 dark:text-stone-200"
-                                  >
-                                    <option value="ALL">همه سطوح ({fullList.length.toLocaleString('fa-IR')})</option>
-                                    <option value="MAIN">فقط سطوح اصلی / خلاصه ({mainCount.toLocaleString('fa-IR')})</option>
-                                    <option value="SUB">فقط بسته‌های کاری فرعی ({subCount.toLocaleString('fa-IR')})</option>
-                                  </select>
-                                </div>
-
-                                <div className="flex items-center gap-2">
-                                  {contractInit > 0 && (
-                                    <button
-                                      type="button"
-                                      onClick={handleScaleWbsToContractBudget}
-                                      className="px-3 py-1.5 bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 rounded-xl text-[11px] font-bold flex items-center gap-1 cursor-pointer"
-                                      title="تراز خودکار مبالغ با سقف پیمان"
-                                    >
-                                      <Scale size={13} />
-                                      <span>{isLumpSum ? 'توزیع مبلغ مقطوع بر اساس وزن' : 'تراز با بودجه پیمان'}</span>
-                                    </button>
-                                  )}
-                                  <button
-                                    type="button"
-                                    onClick={handleClearWbsTable}
-                                    className="px-3 py-1.5 bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 rounded-xl text-[11px] font-bold flex items-center gap-1 cursor-pointer"
-                                  >
-                                    <Trash2 size={13} />
-                                    <span>پاکسازی</span>
-                                  </button>
-                                </div>
-                              </div>
-
-                              {/* Standard PMBOK / CPM WBS Schedule Table */}
-                              <div className="border border-stone-200 dark:border-stone-700 rounded-2xl overflow-x-auto overflow-y-auto max-h-[460px] bg-white dark:bg-stone-900 shadow-sm custom-scrollbar">
-                                <table className="w-full min-w-[1160px] text-right text-xs">
-                                  <thead className="bg-stone-100 dark:bg-stone-800 text-stone-700 dark:text-stone-300 font-black sticky top-0 border-b border-stone-200 dark:border-stone-700 z-10 text-[11px]">
-                                    <tr>
-                                      <th className="p-2.5 w-10 text-center">#</th>
-                                      <th className="p-2.5 w-28 text-center font-mono">
-                                        {formData.contractType === 'CBS' ? 'کد CBS و سطح' : 'کد WBS و سطح'}
-                                      </th>
-                                      <th className="p-2.5 min-w-[210px]">
-                                        {isLumpSum
-                                          ? 'شرح بسته کاری مقطوع / مرحله پرداخت (Milestone)'
-                                          : isCostPlus
-                                            ? 'شرح بسته کاری / سرفصل هزینه هدف (Target Cost)'
-                                            : formData.contractType === 'CBS'
-                                              ? 'شرح سرفصل / بسته کاری ساختار شکست هزینه (CBS)'
-                                              : 'شرح بسته کاری / فعالیت ساختار شکست (WBS)'}
-                                      </th>
-                                      {isLumpSum && (
-                                        <th className="p-2.5 w-40 text-center">شرط آزادسازی پرداخت (Milestone)</th>
-                                      )}
-                                      <th className="p-2.5 w-32 text-center">مرکز هزینه / رشته</th>
-                                      {isUnitPriceContract && (
-                                        <th className="p-2.5 w-36 text-center" title="کدهای ردیف‌های برآورد فهرست‌بها که به این بسته کاری متصل هستند">
-                                          کدهای برآورد مرتبط (BOQ)
-                                        </th>
-                                      )}
-                                      {isCostPlus && (
-                                        <th className="p-2.5 w-24 text-center">حق‌الزحمه مدیریت (٪)</th>
-                                      )}
-                                      <th className="p-2.5 w-36 text-center">
-                                        {isLumpSum
-                                          ? 'مبلغ مقطوع بسته'
-                                          : isCostPlus
-                                            ? 'هزینه مستقیم هدف (Cost)'
-                                            : formData.contractType === 'CBS'
-                                              ? 'مبلغ مصوب بسته (BAC)'
-                                              : 'مبلغ برآورد بسته'}
-                                      </th>
-                                      {isCostPlus && (
-                                        <th className="p-2.5 w-36 text-center bg-indigo-50/70 dark:bg-indigo-950/30 text-indigo-900 dark:text-indigo-300" title="هزینه مستقیم هدف + سهم حق‌الزحمه مدیریت پیمان">
-                                          سقف کل ردیف (با حق‌الزحمه)
-                                        </th>
-                                      )}
-                                      <th className="p-2.5 w-20 text-center" title="سهم ریالی از کل مبلغ مصوب پیمان">
-                                        وزن مالی (٪)
-                                      </th>
-                                      <th className="p-2.5 w-24 text-center" title="ضریب وزنی مبنای ثبت درصد پیشرفت در صورت‌وضعیت CBS و منحنی S">
-                                        وزن فیزیکی (٪)
-                                      </th>
-                                      <th className="p-2.5 w-32 text-center" title="مثال: 01FS+5d یا 01.01SS">
-                                        پیش‌نیازها (FS/SS/FF+Lag)
-                                      </th>
-                                      <th className="p-2.5 w-28 text-center">شروع مبنا (ES)</th>
-                                      <th className="p-2.5 w-28 text-center">پایان مبنا (EF)</th>
-                                      <th className="p-2.5 w-16 text-center">مدت</th>
-                                      <th className="p-2.5 w-32 text-center">شناوری کل و مسیر بحرانی</th>
-                                      <th className="p-2.5 w-20 text-center">عملیات</th>
-                                    </tr>
-                                  </thead>
-                                  <tbody className="divide-y divide-stone-100 dark:divide-stone-800 font-bold text-stone-700 dark:text-stone-300">
-                                    {paginatedRows.length > 0 ? paginatedRows.map(({ row, idx, h }) => {
-                                      const isMain = h ? h.isMainLevel : true;
-                                      const isSummary = h ? h.childIndices.length > 0 : false;
-                                      const lvl = h ? h.level : 1;
-                                      const rowCat = inferRowCostCategory(String(row.cbsCode || ''), String(row.description || ''), row.costCategory);
-                                      const rowFeePct = isCostPlus ? getRowCostPlusFeePercent(row, formData) : 0;
-                                      const finWeight = row.financialWeightPercent !== undefined ? row.financialWeightPercent : (row.weightPercent || 0);
-                                      const tf = row.totalFloatDays !== undefined ? row.totalFloatDays : 0;
-                                      const isCrit = Boolean(row.isCriticalPath);
-
-                                      return (
-                                        <tr key={idx} className={`${isMain ? 'bg-amber-50/20 dark:bg-stone-900' : 'bg-white dark:bg-stone-800/35'} hover:bg-amber-50/40 dark:hover:bg-stone-800/60 transition-colors`}>
-                                          <td className="p-2 text-center text-stone-400 text-[11px] font-mono">{idx + 1}</td>
-                                          <td className="p-2">
-                                            <div className="flex items-center gap-1">
-                                              <input
-                                                type="text"
-                                                value={row.cbsCode || ''}
-                                                onChange={e => handleUpdateWbsRow(idx, 'cbsCode', e.target.value)}
-                                                className={`w-full px-2 py-1 border rounded-lg font-mono font-black text-center text-xs ${
-                                                  isMain
-                                                    ? 'bg-amber-50/80 dark:bg-stone-800 border-amber-300 dark:border-amber-700 text-amber-950 dark:text-amber-300'
-                                                    : 'bg-stone-50 dark:bg-stone-800/60 border-stone-200 dark:border-stone-700 text-stone-700 dark:text-stone-300'
-                                                }`}
-                                              />
-                                              <span className={`text-[9px] px-1.5 py-0.5 rounded font-black shrink-0 ${
-                                                isSummary
-                                                  ? 'text-amber-900 bg-amber-200/80'
-                                                  : isMain
-                                                    ? 'text-amber-800 bg-amber-100/80'
-                                                    : 'text-indigo-700 bg-indigo-50'
-                                              }`} title={isSummary ? 'سرفصل خلاصه / والد (مبلغ و وزن از جمع فرزندان محاسبه می‌شود)' : `بسته کاری اجرایی برگ (سطح ${lvl})`}>
-                                                {isSummary ? 'والد Σ' : isMain ? 'سطح ۱' : `بسته کاری`}
-                                              </span>
-                                            </div>
-                                          </td>
-
-                                          <td className="p-2">
-                                            <input
-                                              type="text"
-                                              value={row.description || ''}
-                                              onChange={e => handleUpdateWbsRow(idx, 'description', e.target.value)}
-                                              className={`w-full px-2.5 py-1.5 border rounded-lg text-xs ${
-                                                isSummary
-                                                  ? 'bg-amber-50/40 dark:bg-stone-800 border-amber-200 dark:border-stone-700 font-black text-stone-900 dark:text-white'
-                                                  : 'bg-stone-50 dark:bg-stone-800 border-stone-200 dark:border-stone-700 font-bold text-stone-800 dark:text-stone-200'
-                                              }`}
-                                            />
-                                          </td>
-
-                                          {isLumpSum && (
-                                            <td className="p-2">
-                                              <select
-                                                value={row.milestoneCondition || 'پیشرفت فیزیکی مستمر'}
-                                                onChange={e => handleUpdateWbsRow(idx, 'milestoneCondition', e.target.value)}
-                                                className="w-full px-2 py-1.5 bg-amber-50/60 dark:bg-stone-800 border border-amber-200 dark:border-stone-700 rounded-lg text-[10px] font-bold text-stone-800 dark:text-stone-200"
-                                              >
-                                                <option value="پیشرفت فیزیکی مستمر">پیشرفت فیزیکی مستمر</option>
-                                                <option value="تأیید مدارک مهندسی">تأیید مدارک مهندسی</option>
-                                                <option value="تأمین و حمل به سایت">تأمین و حمل به سایت</option>
-                                                <option value="نصب و اجرای کامل">نصب و اجرای کامل</option>
-                                                <option value="تست، راه‌اندازی و تحویل">تست، راه‌اندازی و تحویل</option>
-                                              </select>
-                                            </td>
-                                          )}
-
-                                          <td className="p-2">
-                                            <select
-                                              value={rowCat}
-                                              onChange={e => handleUpdateWbsRow(idx, 'costCategory', e.target.value)}
-                                              className="w-full px-2 py-1.5 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-lg text-[10px] font-bold text-stone-700 dark:text-stone-200"
-                                            >
-                                              <option value="عمومی و تجهیز کارگاه">عمومی و تجهیز کارگاه</option>
-                                              <option value="عملیات خاکی و زیرسازی">عملیات خاکی و زیرسازی</option>
-                                              <option value="سازه و اسکلت">سازه و اسکلت</option>
-                                              <option value="ابنیه و سیویل">ابنیه و سیویل</option>
-                                              <option value="تاسیسات مکانیکی و پایپینگ">تاسیسات مکانیکی و پایپینگ</option>
-                                              <option value="تاسیسات برقی و ابزاردقیق">تاسیسات برقی و ابزاردقیق</option>
-                                              <option value="تامین تجهیزات و مصالح">تامین تجهیزات و مصالح</option>
-                                            </select>
-                                          </td>
-
-                                          {isUnitPriceContract && (
-                                            <td className="p-2">
-                                              <div className="flex flex-col gap-1">
-                                                <div className="flex items-center gap-1">
-                                                  <input
-                                                    type="text"
-                                                    placeholder="کد آیتم‌ها..."
-                                                    value={(row.mappedBoqCodes || []).join(', ')}
-                                                    onChange={e =>
-                                                      handleUpdateWbsRow(
-                                                        idx,
-                                                        'mappedBoqCodes',
-                                                        e.target.value
-                                                          .split(/[,،;\s]+/)
-                                                          .map(s => s.trim())
-                                                          .filter(Boolean)
-                                                      )
-                                                    }
-                                                    className="w-full px-2 py-1 bg-indigo-50/50 dark:bg-stone-800 border border-indigo-200 dark:border-stone-700 rounded-lg font-mono text-[10px] text-indigo-900 dark:text-indigo-300 text-center"
-                                                  />
-                                                  <button
-                                                    type="button"
-                                                    onClick={() => {
-                                                      setMappingModalWbsIdx(idx);
-                                                      setMappingModalSearch('');
-                                                      setMappingModalDiscFilter('ALL');
-                                                      setMappingModalTypeFilter('ALL');
-                                                    }}
-                                                    className="px-2 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[10px] font-black shrink-0 flex items-center gap-1 cursor-pointer shadow-xs"
-                                                    title="تخصیص و انتخاب تیکی ردیف‌های فهرست‌بها، ستاره‌دار ⭐ و فاکتوری 🧾 برای این فعالیت WBS"
-                                                  >
-                                                    <span>🔗</span>
-                                                    <span>{(row.mappedBoqCodes || []).length.toLocaleString('fa-IR')}</span>
-                                                  </button>
-                                                </div>
-                                              </div>
-                                            </td>
-                                          )}
-
-                                          {isCostPlus && (
-                                            <td className="p-2">
-                                              <input
-                                                type="number"
-                                                step="0.5"
-                                                value={rowFeePct}
-                                                onChange={e => handleUpdateWbsRow(idx, 'costPlusFeePercent', Number(e.target.value))}
-                                                className="w-full px-2 py-1.5 bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 rounded-lg font-mono font-black text-center text-xs text-indigo-800 dark:text-indigo-300"
-                                              />
-                                            </td>
-                                          )}
-
-                                          <td className="p-2">
-                                            {isSummary ? (
-                                              <div
-                                                className="w-full px-2 py-1.5 bg-amber-100/60 dark:bg-stone-800 border border-amber-300/80 dark:border-amber-800 rounded-lg font-mono font-black text-center text-[11px] text-amber-950 dark:text-amber-300 flex items-center justify-center gap-1 select-none"
-                                                title="مبلغ سرفصل والد به صورت خودکار از جمع مبالغ زیرمجموعه‌ها (Roll-up) محاسبه می‌شود"
-                                              >
-                                                <span>{(row.allocatedAmount || 0).toLocaleString('fa-IR')}</span>
-                                                <span className="text-[9px] text-amber-700 dark:text-amber-400">Σ</span>
-                                              </div>
-                                            ) : (
-                                              <input
-                                                type="number"
-                                                step="any"
-                                                value={row.allocatedAmount !== undefined ? row.allocatedAmount : 0}
-                                                onChange={e => handleUpdateWbsRow(idx, 'allocatedAmount', Number(e.target.value))}
-                                                className="w-full px-2 py-1.5 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-lg font-mono font-black text-center text-[11px] text-stone-900 dark:text-white"
-                                              />
-                                            )}
-                                          </td>
-
-                                          {isCostPlus && (
-                                            <td className="p-2 text-center bg-indigo-50/30 dark:bg-indigo-950/20">
-                                              <div
-                                                className="px-2 py-1.5 bg-indigo-100/70 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 rounded-lg font-mono font-black text-[11px] text-indigo-900 dark:text-indigo-200 select-none"
-                                                title={`هزینه مستقیم (${(row.allocatedAmount || 0).toLocaleString('fa-IR')}) + حق‌الزحمه مدیریت (${rowFeePct}٪)`}
-                                              >
-                                                {Math.round((row.allocatedAmount || 0) * (1 + rowFeePct / 100)).toLocaleString('fa-IR')}
-                                              </div>
-                                            </td>
-                                          )}
-
-                                          <td className="p-2 text-center font-mono text-[11px] font-bold text-stone-500 dark:text-stone-400">
-                                            {finWeight}٪
-                                          </td>
-
-                                          <td className="p-2">
-                                            {isSummary ? (
-                                              <div
-                                                className="w-full px-2 py-1.5 bg-emerald-100/70 dark:bg-emerald-950/50 border border-emerald-300 dark:border-emerald-800 rounded-lg font-mono font-black text-center text-xs text-emerald-900 dark:text-emerald-300 flex items-center justify-center gap-1 select-none"
-                                                title="وزن سرفصل والد به صورت خودکار از جمع اوزان زیرمجموعه‌ها (Roll-up) محاسبه می‌شود"
-                                              >
-                                                <span>{row.weightPercent !== undefined ? row.weightPercent : 0}٪</span>
-                                                <span className="text-[9px]">Σ</span>
-                                              </div>
-                                            ) : (
-                                              <input
-                                                type="number"
-                                                step="0.01"
-                                                value={row.weightPercent !== undefined ? row.weightPercent : 0}
-                                                onChange={e => handleUpdateWbsRow(idx, 'weightPercent', Number(e.target.value))}
-                                                className={`w-full px-2 py-1.5 border rounded-lg font-mono font-black text-center text-xs ${
-                                                  isMain
-                                                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-300'
-                                                    : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
-                                                }`}
-                                              />
-                                            )}
-                                          </td>
-
-                                          <td className="p-2">
-                                            <input
-                                              type="text"
-                                              placeholder="مثال: 01FS+5d"
-                                              value={row.predecessorCodes || ''}
-                                              onChange={e => handleUpdateWbsRow(idx, 'predecessorCodes', e.target.value)}
-                                              disabled={isSummary}
-                                              className="w-full px-2 py-1.5 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-lg font-mono text-[11px] text-center dir-ltr disabled:opacity-40"
-                                            />
-                                          </td>
-
-                                          <td className="p-2 min-w-[135px]">
-                                            <ShamsiDatePicker
-                                              placeholder="1403/01/15"
-                                              value={row.baselineStartDate || ''}
-                                              onChange={val => handleUpdateWbsRow(idx, 'baselineStartDate', val)}
-                                              showClearButton={false}
-                                              inputClassName="!px-2 !py-1.5 !pr-7 !pl-2 !bg-stone-50 dark:!bg-stone-800 !border !border-stone-200 dark:!border-stone-700 !rounded-lg font-mono text-center !text-xs dir-ltr"
-                                            />
-                                          </td>
-
-                                          <td className="p-2 min-w-[135px]">
-                                            <ShamsiDatePicker
-                                              placeholder="1403/06/30"
-                                              value={row.baselineEndDate || ''}
-                                              onChange={val => handleUpdateWbsRow(idx, 'baselineEndDate', val)}
-                                              showClearButton={false}
-                                              inputClassName="!px-2 !py-1.5 !pr-7 !pl-2 !bg-stone-50 dark:!bg-stone-800 !border !border-stone-200 dark:!border-stone-700 !rounded-lg font-mono text-center !text-xs dir-ltr"
-                                            />
-                                          </td>
-
-                                          <td className="p-2">
-                                            <input
-                                              type="number"
-                                              min={1}
-                                              value={row.durationDays || 30}
-                                              onChange={e => handleUpdateWbsRow(idx, 'durationDays', Number(e.target.value))}
-                                              className="w-full px-1.5 py-1.5 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-lg font-mono text-center text-xs"
-                                            />
-                                          </td>
-
-                                          <td className="p-2 text-center">
-                                            <div
-                                              className="flex flex-col items-center gap-0.5"
-                                              title={`LS: ${row.lateStartDate || row.baselineStartDate || '-'} | LF: ${row.lateFinishDate || row.baselineEndDate || '-'}`}
-                                            >
-                                              {isCrit ? (
-                                                <span className="px-2 py-0.5 bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-800 rounded-md text-[10px] font-black">
-                                                  بحرانی (TF: 0)
-                                                </span>
-                                              ) : (
-                                                <span className="px-2 py-0.5 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 rounded-md text-[10px] font-mono font-bold">
-                                                  شناوری: {tf} روز
-                                                </span>
-                                              )}
-                                            </div>
-                                          </td>
-
-                                          <td className="p-2 text-center">
-                                            <div className="flex items-center justify-center gap-1">
-                                              <button
-                                                type="button"
-                                                onClick={() => handleAddChildWbsRow(idx)}
-                                                className="p-1.5 text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded-lg cursor-pointer"
-                                                title={`افزودن بسته کاری زیرمجموعه برای کد ${row.cbsCode}`}
-                                              >
-                                                <Plus size={14} />
-                                              </button>
-                                              <button
-                                                type="button"
-                                                onClick={() => handleRemoveWbsRow(idx)}
-                                                className="p-1.5 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg cursor-pointer"
-                                                title="حذف بسته کاری"
-                                              >
-                                                <Trash2 size={14} />
-                                              </button>
-                                            </div>
-                                          </td>
-                                        </tr>
-                                      );
-                                    }) : (
-                                      <tr>
-                                        <td colSpan={15} className="p-8 text-center text-stone-400 text-xs italic">
-                                          هیچ ردیفی با فیلترهای انتخاب‌شده مطابقت ندارد.
-                                        </td>
-                                      </tr>
-                                    )}
-                                  </tbody>
-                                </table>
-                              </div>
-
-                              {/* Fast Pagination Bar (Shown when > 50 rows) */}
-                              {totalWbsPages > 1 && (
-                                <div className="flex flex-wrap items-center justify-between gap-2 bg-stone-50 dark:bg-stone-800/70 px-4 py-2.5 rounded-2xl border border-stone-200/80 dark:border-stone-700 text-xs font-bold">
-                                  <span className="text-stone-600 dark:text-stone-300">
-                                    نمایش ردیف‌های {((safeWbsPage - 1) * WBS_PAGE_SIZE + 1).toLocaleString('fa-IR')} تا {Math.min(safeWbsPage * WBS_PAGE_SIZE, filteredRows.length).toLocaleString('fa-IR')} از مجموع {filteredRows.length.toLocaleString('fa-IR')} ردیف
-                                  </span>
-                                  <div className="flex items-center gap-1.5">
-                                    <button
-                                      type="button"
-                                      disabled={safeWbsPage <= 1}
-                                      onClick={() => setWbsPage(p => Math.max(1, p - 1))}
-                                      className="px-3 py-1 bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-lg disabled:opacity-40 cursor-pointer"
-                                    >
-                                      صفحه قبل
-                                    </button>
-                                    <span className="px-3 py-1 font-mono font-black text-amber-700 dark:text-amber-400">
-                                      صفحه {safeWbsPage.toLocaleString('fa-IR')} از {totalWbsPages.toLocaleString('fa-IR')}
-                                    </span>
-                                    <button
-                                      type="button"
-                                      disabled={safeWbsPage >= totalWbsPages}
-                                      onClick={() => setWbsPage(p => Math.min(totalWbsPages, p + 1))}
-                                      className="px-3 py-1 bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-lg disabled:opacity-40 cursor-pointer"
-                                    >
-                                      صفحه بعد
-                                    </button>
-                                  </div>
-                                </div>
-                              )}
-
-                              {/* Bottom Visual Summary: CPM Gantt & Critical Path Preview */}
-                              <div className="bg-white dark:bg-stone-900 p-4 rounded-2xl border border-stone-200 dark:border-stone-700 shadow-sm space-y-3">
-                                <div className="flex justify-between items-center border-b border-stone-100 dark:border-stone-800 pb-2">
-                                  <span className="text-xs font-black text-stone-900 dark:text-white flex items-center gap-2">
-                                    <Calendar size={16} className="text-amber-600"/>
-                                    <span>پیش‌نمایش گانت و مسیر بحرانی (CPM Critical Path) بسته‌های کاری</span>
-                                  </span>
-                                  <div className="flex items-center gap-3 text-[10px] font-bold">
-                                    <span className="flex items-center gap-1 text-rose-600">
-                                      <span className="w-2.5 h-2.5 rounded-sm bg-rose-500 inline-block"/> مسیر بحرانی (TF=0)
-                                    </span>
-                                    <span className="flex items-center gap-1 text-amber-600">
-                                      <span className="w-2.5 h-2.5 rounded-sm bg-amber-500 inline-block"/> غیربحرانی (دارای شناوری)
-                                    </span>
-                                  </div>
-                                </div>
-                                <div className="space-y-2 max-h-[220px] overflow-y-auto custom-scrollbar">
-                                  {fullList
-                                    .slice(0, 35)
-                                    .map((item, gIdx) => {
-                                      const weight = item.weightPercent || 0;
-                                      const isCrit = Boolean(item.isCriticalPath);
-                                      return (
-                                        <div key={gIdx} className="space-y-1 p-2.5 rounded-xl bg-stone-50/70 dark:bg-stone-800/40 border border-stone-200/60 dark:border-stone-700">
-                                          <div className="flex justify-between text-[10px] font-black text-stone-700 dark:text-stone-300 gap-2">
-                                            <span className="font-mono text-stone-900 dark:text-amber-400 truncate flex items-center gap-1.5">
-                                              <span>{item.cbsCode} - {item.description}</span>
-                                              {item.predecessorCodes && (
-                                                <span className="px-1.5 py-0.5 rounded bg-stone-200 dark:bg-stone-700 text-stone-600 dark:text-stone-300 text-[9px]">
-                                                  پیش‌نیاز: {item.predecessorCodes}
-                                                </span>
-                                              )}
-                                            </span>
-                                            <span className="text-stone-500 font-mono shrink-0">
-                                              {item.baselineStartDate || '1403/01/15'} تا {item.baselineEndDate || '1403/06/30'} · وزن: {weight}% · شناوری: {item.totalFloatDays ?? 0} روز
-                                            </span>
-                                          </div>
-                                          <div className="w-full bg-stone-200 dark:bg-stone-700 rounded-full h-2 overflow-hidden">
-                                            <div
-                                              className={`${isCrit ? 'bg-rose-500' : 'bg-amber-500'} h-full rounded-full`}
-                                              style={{ width: `${Math.min(100, Math.max(8, weight * 2))}%` }}
-                                            />
-                                          </div>
-                                        </div>
-                                      );
-                                    })}
-                                </div>
-                              </div>
-                            </>
-                          )}
-
-                          {/* Guided Wizard Bottom Navigation Footer (Steps 1, 2 & 3 for Breakdown Contracts; Steps 2 & 3 for Unit-Price Contracts) */}
-                          {(unitPriceWizardStep === 1 || unitPriceWizardStep === 2 || unitPriceWizardStep === 3) && (
-                            <div className="bg-indigo-950 text-white p-4 rounded-2xl flex flex-wrap items-center justify-between gap-3 shadow-md">
-                              {unitPriceWizardStep > 1 ? (
-                                <button
-                                  type="button"
-                                  onClick={() => selectWizardStep(unitPriceWizardStep === 3 ? 2 : 1)}
-                                  className="px-4 py-2 bg-white/10 hover:bg-white/20 text-white rounded-xl text-xs font-bold cursor-pointer"
-                                >
-                                  {unitPriceWizardStep === 2
-                                    ? isUnitPriceContract
-                                      ? '➡️ بازگشت به گام ۱ (جدول برآورد فهرست‌بها BOQ)'
-                                      : '➡️ بازگشت به گام ۱ (تعریف ساختار شکست و مراکز هزینه)'
-                                    : isUnitPriceContract
-                                      ? '➡️ بازگشت به گام ۲ (ساختار شکست و نگاشت آیتم‌ها)'
-                                      : '➡️ بازگشت به گام ۲ (برآورد مبالغ و تراز اوزان)'}
-                                </button>
-                              ) : (
-                                <div className="flex items-center gap-2 text-xs font-black">
-                                  <span className="px-2 py-0.5 rounded bg-amber-400 text-stone-950 text-[10px]">
-                                    پایان گام ۱
-                                  </span>
-                                  <span>
-                                    {fullList.length.toLocaleString('fa-IR')} ردیف ساختار شکست ({mainCount.toLocaleString('fa-IR')} سطح اصلی · {subCount.toLocaleString('fa-IR')} بسته کاری فرعی)
-                                  </span>
-                                </div>
-                              )}
-
-                              <div className="text-[11px] font-bold text-indigo-200">
-                                {unitPriceWizardStep === 1
-                                  ? 'پس از تعریف درختواره ساختار شکست و مراکز هزینه، به گام ۲ بروید تا مبالغ و اوزان محاسبه شوند.'
-                                  : unitPriceWizardStep === 2
-                                    ? isUnitPriceContract
-                                      ? `پوشش نگاشت آیتم‌ها: ${mappedBoqItemsCount.toLocaleString('fa-IR')} از ${boqItems.length.toLocaleString('fa-IR')} ردیف برآورد (${boqCoveragePct.toLocaleString('fa-IR')}٪)`
-                                      : `جمع مبالغ بسته‌های کاری: ${totalMainBudget.toLocaleString('fa-IR')} ${formData.currency || 'تومان'} | جمع اوزان سطوح اصلی: ${totalW.toLocaleString('fa-IR')}٪`
-                                    : `مسیر بحرانی: ${critCount.toLocaleString('fa-IR')} فعالیت بحرانی (Total Float = 0) | جمع اوزان سطوح اصلی: ${totalW.toLocaleString('fa-IR')}٪`}
-                              </div>
-
-                              {unitPriceWizardStep === 1 ? (
-                                <button
-                                  type="button"
-                                  onClick={() => selectWizardStep(2)}
-                                  className="px-5 py-2.5 bg-amber-400 hover:bg-amber-300 text-stone-950 rounded-xl text-xs font-black flex items-center gap-1.5 cursor-pointer shadow-sm"
-                                >
-                                  <span>تأیید ساختار شکست و رفتن به گام ۲ (برآورد مبالغ و تراز اوزان ۱۰۰٪)</span>
-                                  <span>⬅️</span>
-                                </button>
-                              ) : unitPriceWizardStep === 2 ? (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    if (fullList.length > 0) {
-                                      handleRunCpmCalculation(false);
-                                    }
-                                    selectWizardStep(3);
-                                  }}
-                                  className="px-5 py-2.5 bg-amber-400 hover:bg-amber-300 text-stone-950 rounded-xl text-xs font-black flex items-center gap-1.5 cursor-pointer shadow-sm"
-                                >
-                                  <span>
-                                    {isUnitPriceContract
-                                      ? 'تأیید ساختار شکست و رفتن به گام ۳ (زمان‌بندی و محاسبه CPM)'
-                                      : 'تأیید مبالغ و اوزان و رفتن به گام ۳ (زمان‌بندی و محاسبه CPM)'}
-                                  </span>
-                                  <span>⬅️</span>
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    if (fullList.length > 0) {
-                                      handleRunCpmCalculation(true);
-                                    }
-                                    selectWizardStep(4);
-                                  }}
-                                  className="px-5 py-2.5 bg-emerald-400 hover:bg-emerald-300 text-stone-950 rounded-xl text-xs font-black flex items-center gap-1.5 cursor-pointer shadow-sm"
-                                >
-                                  <span>تأیید شبکه CPM و رفتن به گام ۴ (کنترل نهایی و گانت‌چارت)</span>
-                                  <span>⬅️</span>
-                                </button>
-                              )}
-                            </div>
-                          )}
-                        </>
-                      )}
-
-                      {/* INTERACTIVE VISUAL BOQ-TO-WBS MAPPING MODAL (تخصیص آیتم‌های فهرست‌بها، ستاره‌دار و فاکتوری به فعالیت‌های WBS اجرایی) */}
-                      {mappingModalWbsIdx !== null && fullList[mappingModalWbsIdx] && (() => {
-                        const targetWbs = fullList[mappingModalWbsIdx];
-                        const mappedSet = new Set((targetWbs.mappedBoqCodes || []).map(c => String(c).trim()));
-                        const modalBoqCandidates = boqItems.filter(it => {
-                          const d: DisciplineKey = (it.discipline as DisciplineKey) || 'CIVIL';
-                          if (mappingModalDiscFilter !== 'ALL' && d !== mappingModalDiscFilter) return false;
-                          const t = it.itemType || 'NORMAL';
-                          if (mappingModalTypeFilter !== 'ALL' && t !== mappingModalTypeFilter) return false;
-                          const q = mappingModalSearch.trim().toLowerCase();
-                          if (!q) return true;
-                          return (
-                            String(it.code || '').toLowerCase().includes(q) ||
-                            String(it.description || '').toLowerCase().includes(q)
-                          );
-                        });
-
-                        const mappedItemsSum = boqItems
-                          .filter(it => mappedSet.has(String(it.code).trim()))
-                          .reduce(
-                            (s, it) => s + (Math.round(Number(it.quantity || 0) * Number(it.unitPrice || 0)) || Number(it.total || 0)),
-                            0
-                          );
-
-                        return (
-                          <div className="fixed inset-0 z-[220] bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 animate-fadeIn">
-                            <div className="bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-3xl shadow-2xl w-full max-w-4xl max-h-[85vh] flex flex-col overflow-hidden text-right" dir="rtl">
-                              {/* Modal Header */}
-                              <div className="p-4 sm:p-5 bg-indigo-950 text-white flex items-center justify-between gap-3">
-                                <div>
-                                  <div className="flex items-center gap-2">
-                                    <span className="px-2.5 py-0.5 rounded-lg bg-amber-400 text-stone-950 font-mono font-black text-xs">
-                                      WBS {targetWbs.cbsCode}
-                                    </span>
-                                    <h4 className="text-sm font-black">
-                                      تخصیص آیتم‌های فهرست‌بها، ستاره‌دار ⭐ و فاکتوری 🧾 به فعالیت: {targetWbs.description}
-                                    </h4>
-                                  </div>
-                                  <p className="text-[11px] text-indigo-200 font-bold mt-1">
-                                    آیتم‌های برآورد مرتبط با این فعالیت کارگاهی را تیک بزنید؛ بودجه پایه (BAC) و وزن مالی این بسته کاری به صورت خودکار از جمع ردیف‌های انتخاب‌شده محاسبه می‌شود.
-                                  </p>
-                                </div>
-                                <button
-                                  type="button"
-                                  onClick={() => setMappingModalWbsIdx(null)}
-                                  className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white cursor-pointer"
-                                >
-                                  <X size={18} />
-                                </button>
-                              </div>
-
-                              {/* Filter Bar */}
-                              <div className="p-3.5 bg-stone-50 dark:bg-stone-800/80 border-b border-stone-200 dark:border-stone-700 flex flex-wrap items-center justify-between gap-2">
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  {([
-                                    { key: 'ALL', label: 'همه رشته‌ها' },
-                                    { key: 'CIVIL', label: 'ابنیه و سیویل' },
-                                    { key: 'MECHANICAL', label: 'تاسیسات مکانیکی' },
-                                    { key: 'ELECTRICAL', label: 'تاسیسات برقی' },
-                                    { key: 'ROAD', label: 'راه و محوطه' }
-                                  ] as const).map(dTab => (
-                                    <button
-                                      key={dTab.key}
-                                      type="button"
-                                      onClick={() => setMappingModalDiscFilter(dTab.key)}
-                                      className={`px-2.5 py-1 rounded-xl text-[11px] font-black cursor-pointer ${
-                                        mappingModalDiscFilter === dTab.key
-                                          ? 'bg-indigo-600 text-white'
-                                          : 'bg-white dark:bg-stone-900 text-stone-600 dark:text-stone-300 border border-stone-200 dark:border-stone-700'
-                                      }`}
-                                    >
-                                      {dTab.label}
-                                    </button>
-                                  ))}
-                                </div>
-
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <select
-                                    value={mappingModalTypeFilter}
-                                    onChange={e => setMappingModalTypeFilter(e.target.value as any)}
-                                    className="px-2.5 py-1.5 bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-xl text-xs font-bold"
-                                  >
-                                    <option value="ALL">همه انواع (پایه / ستاره‌دار / فاکتوری)</option>
-                                    <option value="NORMAL">فهرست‌بهای پایه</option>
-                                    <option value="STARRED">ستاره‌دار ⭐</option>
-                                    <option value="INVOICE">فاکتوری 🧾</option>
-                                  </select>
-
-                                  <div className="relative">
-                                    <Search size={14} className="absolute right-2.5 top-2 text-stone-400" />
-                                    <input
-                                      type="text"
-                                      placeholder="جستجوی کد یا شرح آیتم..."
-                                      value={mappingModalSearch}
-                                      onChange={e => setMappingModalSearch(e.target.value)}
-                                      className="pr-8 pl-3 py-1 bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-xl text-xs font-bold w-48 outline-none focus:border-indigo-500"
-                                    />
-                                  </div>
-                                </div>
-                              </div>
-
-                              {/* Candidate BOQ Items Table */}
-                              <div className="flex-1 overflow-y-auto p-4 custom-scrollbar">
-                                {boqItems.length === 0 ? (
-                                  <div className="p-8 text-center text-stone-500 text-xs font-bold space-y-2">
-                                    <p>هنوز ردیفی در جدول برآورد فهرست‌بها (BOQ) ثبت نشده است.</p>
-                                    <p className="text-[11px] text-stone-400">
-                                      می‌توانید ابتدا در تب «۱. جدول برآورد مقادیر و بهای واحد (BOQ)» ردیف‌های فهرست‌بها، ستاره‌دار یا فاکتوری را وارد کرده و سپس به این فعالیت تخصیص دهید.
-                                    </p>
-                                  </div>
-                                ) : (
-                                  <table className="w-full text-right text-xs border border-stone-200 dark:border-stone-700 rounded-2xl overflow-hidden">
-                                    <thead className="bg-stone-100 dark:bg-stone-800 text-stone-700 dark:text-stone-300 font-black text-[11px]">
-                                      <tr>
-                                        <th className="p-2.5 w-12 text-center">انتخاب</th>
-                                        <th className="p-2.5 w-24 text-center">دفترچه</th>
-                                        <th className="p-2.5 w-24 text-center font-mono">کد آیتم</th>
-                                        <th className="p-2.5">شرح ردیف فهرست‌بها / ستاره‌دار / فاکتوری</th>
-                                        <th className="p-2.5 w-24 text-center">نوع</th>
-                                        <th className="p-2.5 w-24 text-center">مقدار</th>
-                                        <th className="p-2.5 w-32 text-center">مبلغ پایه (ریال)</th>
-                                      </tr>
-                                    </thead>
-                                    <tbody className="divide-y divide-stone-100 dark:divide-stone-800 font-bold">
-                                      {modalBoqCandidates.map((it, bIdx) => {
-                                        const isChecked = mappedSet.has(String(it.code).trim());
-                                        const amt =
-                                          Math.round(Number(it.quantity || 0) * Number(it.unitPrice || 0)) ||
-                                          Number(it.total || 0);
-                                        return (
-                                          <tr
-                                            key={`${it.code}_${bIdx}`}
-                                            onClick={() => handleToggleBoqItemInWbsPackage(mappingModalWbsIdx, it.code)}
-                                            className={`cursor-pointer transition-colors ${
-                                              isChecked
-                                                ? 'bg-indigo-50/90 dark:bg-indigo-950/50'
-                                                : 'hover:bg-stone-50 dark:hover:bg-stone-800/40'
-                                            }`}
-                                          >
-                                            <td className="p-2.5 text-center">
-                                              <input
-                                                type="checkbox"
-                                                checked={isChecked}
-                                                onChange={() => {}}
-                                                className="w-4 h-4 accent-indigo-600 rounded cursor-pointer"
-                                              />
-                                            </td>
-                                            <td className="p-2.5 text-center text-[10px]">
-                                              {it.disciplineTitle || 'ابنیه'}
-                                            </td>
-                                            <td className="p-2.5 text-center font-mono font-black text-indigo-700 dark:text-indigo-300">
-                                              {it.code}
-                                            </td>
-                                            <td className="p-2.5 text-stone-800 dark:text-stone-200">
-                                              {it.description}
-                                            </td>
-                                            <td className="p-2.5 text-center text-[10px]">
-                                              {it.itemType === 'STARRED' ? (
-                                                <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 font-black">ستاره‌دار ⭐</span>
-                                              ) : it.itemType === 'INVOICE' ? (
-                                                <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-800 font-black">فاکتوری 🧾</span>
-                                              ) : (
-                                                <span className="px-2 py-0.5 rounded bg-stone-100 text-stone-600">فهرست‌بها</span>
-                                              )}
-                                            </td>
-                                            <td className="p-2.5 text-center font-mono">
-                                              {Number(it.quantity || 0).toLocaleString('fa-IR')} {it.unit}
-                                            </td>
-                                            <td className="p-2.5 text-center font-mono font-black text-stone-900 dark:text-white">
-                                              {amt.toLocaleString('fa-IR')}
-                                            </td>
-                                          </tr>
-                                        );
-                                      })}
-                                    </tbody>
-                                  </table>
-                                )}
-                              </div>
-
-                              {/* Modal Footer */}
-                              <div className="p-4 bg-stone-100 dark:bg-stone-800 border-t border-stone-200 dark:border-stone-700 flex flex-wrap items-center justify-between gap-3">
-                                <div className="flex flex-wrap items-center gap-4 text-xs font-black">
-                                  <span className="text-indigo-700 dark:text-indigo-300">
-                                    تعداد آیتم‌های متصل به «{targetWbs.description}»: {mappedSet.size.toLocaleString('fa-IR')} ردیف
-                                  </span>
-                                  <span className="text-emerald-700 dark:text-emerald-400 font-mono">
-                                    جمع مبلغ برآورد این بسته کاری: {mappedItemsSum.toLocaleString('fa-IR')} {formData.currency || 'تومان'}
-                                  </span>
-                                </div>
-                                <button
-                                  type="button"
-                                  onClick={() => setMappingModalWbsIdx(null)}
-                                  className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black cursor-pointer shadow-sm"
-                                >
-                                  تأیید و بستن پنجره نگاشت
-                                </button>
-                              </div>
-                            </div>
-                          </div>
-                        );
-                      })()}
-                    </div>
-                  );
-                })()}
-
-                {/* TAB 3: WARRANTIES & ENGINEERING INSURANCES */}
-                {activeModalTab === 'warranties' && (
-                  <div className="space-y-6 animate-fadeIn text-right" dir="rtl">
-                    <div className="p-4 bg-[#faf8f4] border border-stone-200/80 rounded-3xl text-right flex flex-wrap justify-between items-center gap-3">
-                      <div className="space-y-1">
-                        <span className="text-xs font-black text-stone-800 block">🛡️ مدیریت تضامین بانکی و بیمه‌نامه‌های کارگاهی (CAR و مسئولیت مدنی)</span>
-                        <p className="text-[10px] text-stone-500 font-bold">
-                          ثبت، پایش هوشمند تاریخ انقضا، تمدید و آزادسازی ضمانت‌نامه‌های پیش‌پرداخت، حسن انجام تعهدات، استرداد کسورات و بیمه‌نامه‌های تمام‌خطر پیمانکاران.
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setIsAddWarrantyOpen(!isAddWarrantyOpen)}
-                        className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-black rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer"
-                      >
-                        {isAddWarrantyOpen ? 'بستن فرم ثبت' : '➕ ثبت تضمین یا بیمه‌نامه جدید'}
-                      </button>
-                    </div>
-
-                    {isAddWarrantyOpen && (
-                      <div className="p-5 bg-[#faf8f4] border border-amber-200 rounded-3xl space-y-4 animate-fadeIn">
-                        <h4 className="text-xs font-black text-stone-900">📝 فرم ثبت ضمانت‌نامه بانکی یا بیمه‌نامه کارگاهی جدید</h4>
-                        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                          <div>
-                            <label className="text-[10px] font-black text-stone-500 block mb-1">نوع سند تضمین / بیمه‌نامه</label>
-                            <select
-                              value={warrantyForm.type}
-                              onChange={e => setWarrantyForm({...warrantyForm, type: e.target.value as any})}
-                              className="w-full p-3 bg-white border border-stone-200 rounded-xl text-xs font-bold"
-                            >
-                              <option value="PERFORMANCE_BOND">ضمانت‌نامه حسن انجام تعهدات (Performance Bond)</option>
-                              <option value="ADVANCE_PAYMENT">ضمانت‌نامه پیش‌پرداخت (Advance Payment)</option>
-                              <option value="RETAINAGE">ضمانت‌نامه استرداد کسور وجه‌الضمان (Retention)</option>
-                              <option value="BID_BOND">ضمانت‌نامه شرکت در مناقصه (Bid Bond)</option>
-                              <option value="INSURANCE_CAR">بیمه‌نامه تمام‌خطر پیمانکاران (CAR Insurance)</option>
-                              <option value="THIRD_PARTY_INSURANCE">بیمه مسئولیت مدنی کارفرما و اشخاص ثالث</option>
-                            </select>
-                          </div>
-                          <div>
-                            <label className="text-[10px] font-black text-stone-500 block mb-1">شماره سپام / شماره بیمه‌نامه (مرجع)</label>
-                            <input
-                              placeholder="مثال: ض/403/9812"
-                              value={warrantyForm.referenceNumber || ''}
-                              onChange={e => setWarrantyForm({...warrantyForm, referenceNumber: e.target.value})}
-                              className="w-full p-3 bg-white border border-stone-200 rounded-xl text-xs font-mono font-bold text-center"
-                            />
-                          </div>
-                          <div>
-                            <label className="text-[10px] font-black text-stone-500 block mb-1">مبلغ تضمین / سقف تعهد بیمه</label>
-                            <div className="relative">
-                              <input
-                                type="text"
-                                placeholder="مبلغ..."
-                                value={warrantyForm.amount ? new Intl.NumberFormat('en-US').format(warrantyForm.amount) : ''}
-                                onChange={e => {
-                                  const clean = e.target.value.replace(/,/g, '');
-                                  const val = clean === '' ? 0 : Number(clean);
-                                  if (!isNaN(val)) {
-                                    setWarrantyForm({...warrantyForm, amount: val});
-                                  }
-                                }}
-                                className="w-full p-3 pl-14 bg-white border border-stone-200 rounded-xl text-xs font-mono font-black text-left ltr"
-                              />
-                              <span className="absolute left-3.5 top-3.5 text-[9px] font-bold text-stone-400">{formData.currency || 'تومان'}</span>
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-                          <div className="md:col-span-2">
-                            <label className="text-[10px] font-black text-stone-500 block mb-1">بانک صادرکننده / شرکت بیمه‌گر</label>
-                            <input
-                              placeholder="مثال: بانک ملت شعبه مرکزی / بیمه ایران"
-                              value={warrantyForm.issuerBank || ''}
-                              onChange={e => setWarrantyForm({...warrantyForm, issuerBank: e.target.value})}
-                              className="w-full p-3 bg-white border border-stone-200 rounded-xl text-xs font-bold"
-                            />
-                          </div>
-                          <div>
-                            <label className="text-[10px] font-black text-stone-500 block mb-1">تاریخ صدور</label>
-                            <ShamsiDatePicker
-                              placeholder="1403/02/01"
-                              value={warrantyForm.issueDate || ''}
-                              onChange={val => setWarrantyForm({ ...warrantyForm, issueDate: val })}
-                              inputClassName="!p-3 !bg-white !border-stone-200 !rounded-xl !text-xs !font-bold !text-center"
-                            />
-                          </div>
-                          <div>
-                            <label className="text-[10px] font-black text-stone-500 block mb-1">تاریخ سررسید / انقضا</label>
-                            <ShamsiDatePicker
-                              placeholder="1404/02/01"
-                              value={warrantyForm.expiryDate || ''}
-                              onChange={val => setWarrantyForm({ ...warrantyForm, expiryDate: val })}
-                              inputClassName="!p-3 !bg-white !border-stone-200 !rounded-xl !text-xs !font-bold !text-center"
-                            />
-                          </div>
-                        </div>
-
-                        <div className="flex justify-end gap-2 pt-2">
-                          <button
-                            type="button"
-                            onClick={handleAddWarranty}
-                            className="px-5 py-2.5 bg-amber-600 hover:bg-amber-700 text-white text-xs font-black rounded-xl shadow-md transition-all cursor-pointer"
-                          >
-                            ✅ ثبت در فهرست تضامین پیمان
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Form for Editing Warranty */}
-                    {editingWarranty && (
-                      <div className="p-4 bg-amber-50/60 border border-amber-200 rounded-2xl space-y-3 animate-fadeIn">
-                        <div className="flex justify-between items-center border-b border-amber-200 pb-2">
-                          <span className="text-xs font-black text-amber-900">✏️ ویرایش اطلاعات تضمین / بیمه‌نامه</span>
-                          <button type="button" onClick={() => setEditingWarranty(null)} className="text-stone-400 hover:text-stone-700 text-xs font-bold cursor-pointer">✕ انصراف</button>
-                        </div>
-                        <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
-                          <div>
-                            <label className="text-[10px] font-bold text-stone-500 block mb-1">نوع سند</label>
-                            <select
-                              value={editingWarranty.type}
-                              onChange={e => setEditingWarranty({...editingWarranty, type: e.target.value as any})}
-                              className="w-full p-2.5 bg-white border border-stone-200 rounded-xl text-xs font-bold"
-                            >
-                              <option value="PERFORMANCE_BOND">حسن انجام تعهدات</option>
-                              <option value="ADVANCE_PAYMENT">پیش‌پرداخت</option>
-                              <option value="RETAINAGE">استرداد کسور وجه‌الضمان</option>
-                              <option value="BID_BOND">شرکت در مناقصه</option>
-                              <option value="INSURANCE_CAR">بیمه تمام‌خطر پیمانکاران (CAR)</option>
-                              <option value="THIRD_PARTY_INSURANCE">بیمه مسئولیت مدنی و اشخاص ثالث</option>
-                            </select>
-                          </div>
-                          <div>
-                            <label className="text-[10px] font-bold text-stone-500 block mb-1">شماره مرجع/سند</label>
-                            <input
-                              value={editingWarranty.referenceNumber}
-                              onChange={e => setEditingWarranty({...editingWarranty, referenceNumber: e.target.value})}
-                              className="w-full p-2.5 bg-white border border-stone-200 rounded-xl text-xs font-bold"
-                            />
-                          </div>
-                          <div>
-                            <label className="text-[10px] font-bold text-stone-500 block mb-1">بانک / بیمه‌گر</label>
-                            <input
-                              value={editingWarranty.issuerBank}
-                              onChange={e => setEditingWarranty({...editingWarranty, issuerBank: e.target.value})}
-                              className="w-full p-2.5 bg-white border border-stone-200 rounded-xl text-xs font-bold"
-                            />
-                          </div>
-                          <div>
-                            <label className="text-[10px] font-bold text-stone-500 block mb-1">وضعیت سند</label>
-                            <select
-                              value={editingWarranty.status}
-                              onChange={e => setEditingWarranty({...editingWarranty, status: e.target.value as any})}
-                              className="w-full p-2.5 bg-white border border-stone-200 rounded-xl text-xs font-bold"
-                            >
-                              <option value="ACTIVE">معتبر و فعال</option>
-                              <option value="EXTENDED">تمدید شده</option>
-                              <option value="RELEASED">آزاد شده / مسترد به پیمانکار</option>
-                              <option value="EXPIRED">منقضی شده</option>
-                            </select>
-                          </div>
-                          <div>
-                            <label className="text-[10px] font-bold text-stone-500 block mb-1">مبلغ ({formData.currency || 'تومان'})</label>
-                            <input
-                              type="number"
-                              value={editingWarranty.amount}
-                              onChange={e => setEditingWarranty({...editingWarranty, amount: Number(e.target.value)})}
-                              className="w-full p-2.5 bg-white border border-stone-200 rounded-xl text-xs font-bold"
-                            />
-                          </div>
-                          <div>
-                            <label className="text-[10px] font-bold text-stone-500 block mb-1">تاریخ صدور</label>
-                            <ShamsiDatePicker
-                              value={editingWarranty.issueDate}
-                              onChange={val => setEditingWarranty({ ...editingWarranty, issueDate: val })}
-                              inputClassName="!p-2.5 !bg-white !border-stone-200 !rounded-xl !text-xs !font-bold !text-center"
-                            />
-                          </div>
-                          <div>
-                            <label className="text-[10px] font-bold text-stone-500 block mb-1">تاریخ انقضا</label>
-                            <ShamsiDatePicker
-                              value={editingWarranty.expiryDate}
-                              onChange={val => setEditingWarranty({ ...editingWarranty, expiryDate: val })}
-                              inputClassName="!p-2.5 !bg-white !border-stone-200 !rounded-xl !text-xs !font-bold !text-center"
-                            />
-                          </div>
-                        </div>
-                        <div className="flex justify-end gap-2 pt-2">
-                          <button type="button" onClick={() => setEditingWarranty(null)} className="px-3 py-1.5 bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-bold rounded-xl cursor-pointer">انصراف</button>
-                          <button type="button" onClick={handleSaveEditWarranty as any} className="px-4 py-1.5 bg-amber-600 hover:bg-amber-700 text-white text-xs font-black rounded-xl shadow-sm cursor-pointer">ذخیره تغییرات سند</button>
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="bg-white border border-stone-200/80 rounded-3xl overflow-hidden shadow-sm">
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-right text-xs min-w-[820px]">
-                          <thead className="bg-[#faf8f4] text-stone-500 font-black border-b border-stone-200/70">
-                            <tr>
-                              <th className="p-3.5">نوع تضمین / بیمه‌نامه</th>
-                              <th className="p-3.5">شماره مرجع</th>
-                              <th className="p-3.5">بانک / بیمه‌گر</th>
-                              <th className="p-3.5">مبلغ</th>
-                              <th className="p-3.5 text-center">تاریخ صدور</th>
-                              <th className="p-3.5 text-center">تاریخ انقضا</th>
-                              <th className="p-3.5 text-center">وضعیت و شمارش معکوس</th>
-                              <th className="p-3.5 text-center w-24">عملیات</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-stone-100 font-bold">
-                            {(formData.warranties || []).map(w => {
-                              const st = getWarrantyStatusInfo(w);
-                              return (
-                                <tr key={w.id} className="hover:bg-stone-50/50 transition-colors">
-                                  <td className="p-3.5 text-stone-900">
-                                    {w.type === 'PERFORMANCE_BOND' ? 'حسن انجام تعهدات' :
-                                     w.type === 'ADVANCE_PAYMENT' ? 'پیش‌پرداخت' :
-                                     w.type === 'INSURANCE_CAR' ? 'بیمه تمام‌خطر پیمانکاران (CAR)' :
-                                     w.type === 'THIRD_PARTY_INSURANCE' ? 'بیمه مسئولیت مدنی و ثالث' :
-                                     w.type === 'BID_BOND' ? 'شرکت در مناقصه' :
-                                     w.type === 'RETAINAGE' ? 'استرداد کسورات وجه‌الضمان' : w.type}
-                                  </td>
-                                  <td className="p-3.5 font-mono text-stone-600">{w.referenceNumber}</td>
-                                  <td className="p-3.5 text-stone-600">{w.issuerBank}</td>
-                                  <td className="p-3.5 font-mono text-amber-700 font-black">{(w.amount || 0).toLocaleString('fa-IR')} {formData.currency || 'تومان'}</td>
-                                  <td className="p-3.5 text-center font-mono text-stone-500">{w.issueDate}</td>
-                                  <td className="p-3.5 text-center font-mono text-stone-500">{w.expiryDate}</td>
-                                  <td className="p-3.5 text-center">
-                                    <span className={`inline-block px-2.5 py-1 rounded-full text-[10px] font-black ${
-                                      st.tone === 'valid' ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' :
-                                      st.tone === 'warning' ? 'bg-amber-50 text-amber-800 border border-amber-200' :
-                                      st.tone === 'expired' ? 'bg-rose-50 text-rose-700 border border-rose-200' :
-                                      'bg-stone-100 text-stone-500'
-                                    }`}>
-                                      {st.label}
-                                    </span>
-                                  </td>
-                                  <td className="p-3.5 text-center">
-                                    <div className="flex items-center justify-center gap-1">
-                                      <button
-                                        type="button"
-                                        onClick={() => setEditingWarranty(w)}
-                                        className="p-1.5 text-stone-600 hover:text-amber-600 hover:bg-stone-100 rounded-lg transition-colors cursor-pointer"
-                                        title="ویرایش"
-                                      >
-                                        <Edit3 size={14} />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleRemoveWarranty(w.id, w.referenceNumber)}
-                                        className="p-1.5 text-red-500 hover:bg-red-50 rounded-lg transition-colors cursor-pointer"
-                                        title="حذف"
-                                      >
-                                        <Trash2 size={14} />
-                                      </button>
-                                    </div>
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                            {(formData.warranties || []).length === 0 && (
-                              <tr>
-                                <td colSpan={8} className="p-8 text-center text-stone-400 italic">هیچ ضمانت‌نامه یا بیمه‌نامه‌ای برای این پیمان ثبت نشده است.</td>
-                              </tr>
-                            )}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* TAB 4: REVISIONS, VARIATION ORDERS & LEGAL 25% GAUGE */}
-                {activeModalTab === 'revisions' && (
-                  <div className="space-y-6 animate-fadeIn text-right" dir="rtl">
-                    {/* Live Article 29 (±25%) Legal Monitor Card */}
-                    <div className="p-5 bg-[#faf8f4] border border-stone-200/80 rounded-3xl space-y-4">
-                      <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div>
-                          <span className="text-xs font-black text-stone-900 flex items-center gap-2">
-                            <Scale size={18} className="text-amber-600" />
-                            <span>کنترل هوشمند سقف قانونی ۲۵٪ افزایش و کاهش مقادیر (ماده ۲۹ شرایط عمومی پیمان)</span>
-                          </span>
-                          <p className="text-[10px] font-bold text-stone-500 mt-0.5">
-                            طبق ماده ۲۹ شرایط عمومی پیمان، مجموع افزایش یا کاهش مقادیر و کارهای جدید نباید از ۲۵٪ مبلغ اولیه پیمان تجاوز نماید.
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setIsAddRevisionOpen(!isAddRevisionOpen)}
-                          className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-black rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer"
-                        >
-                          {isAddRevisionOpen ? 'بستن فرم ثبت' : '➕ ثبت الحاقیه / دستورکار جدید'}
-                        </button>
-                      </div>
-
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                        <div className="p-3.5 bg-white rounded-2xl border border-stone-200/70 space-y-1.5">
-                          <div className="flex justify-between text-[10px] font-black">
-                            <span className="text-stone-500">تغییرات افزایشی (سقف مجاز +۲۵٪)</span>
-                            <span className={modalFin.positivePct > 25 ? 'text-rose-600' : 'text-emerald-600'}>{modalFin.positivePct}٪ از ۲۵٪</span>
-                          </div>
-                          <div className="w-full bg-stone-200 h-2 rounded-full overflow-hidden">
-                            <div
-                              className={`h-full rounded-full ${modalFin.positivePct > 25 ? 'bg-rose-500' : modalFin.positivePct >= 20 ? 'bg-amber-500' : 'bg-emerald-500'}`}
-                              style={{ width: `${Math.min(100, (modalFin.positivePct / 25) * 100)}%` }}
-                            />
-                          </div>
-                          <span className="text-[10px] font-mono font-bold text-stone-500 block">
-                            سقف مجاز (+۲۵٪): {modalFin.maxCeiling25.toLocaleString('fa-IR')} {formData.currency || 'تومان'}
-                          </span>
-                        </div>
-
-                        <div className="p-3.5 bg-white rounded-2xl border border-stone-200/70 space-y-1.5">
-                          <div className="flex justify-between text-[10px] font-black">
-                            <span className="text-stone-500">تغییرات کاهشی (کف مجاز -۲۵٪)</span>
-                            <span className={modalFin.negativePct > 25 ? 'text-rose-600' : 'text-blue-600'}>{modalFin.negativePct}٪ از ۲۵٪</span>
-                          </div>
-                          <div className="w-full bg-stone-200 h-2 rounded-full overflow-hidden">
-                            <div
-                              className={`h-full rounded-full ${modalFin.negativePct > 25 ? 'bg-rose-500' : 'bg-blue-500'}`}
-                              style={{ width: `${Math.min(100, (modalFin.negativePct / 25) * 100)}%` }}
-                            />
-                          </div>
-                          <span className="text-[10px] font-mono font-bold text-stone-500 block">
-                            کف مجاز (-۲۵٪): {modalFin.minFloor25.toLocaleString('fa-IR')} {formData.currency || 'تومان'}
-                          </span>
-                        </div>
-
-                        <div className="p-3.5 bg-white rounded-2xl border border-stone-200/70 flex flex-col justify-between">
-                          <span className="text-[10px] font-black text-stone-500">سقف مبلغ جاری پیمان و مجموع تمدیدها</span>
-                          <div className="text-sm font-mono font-black text-stone-900">
-                            {modalFin.currentCeiling.toLocaleString('fa-IR')} {formData.currency || 'تومان'}
-                          </div>
-                          <span className="text-[10px] font-bold text-amber-700">
-                            مجموع تمدیدهای مصوب: +{modalTm.extensionDays} روز تقویمی
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-
-                    {isAddRevisionOpen && (
-                      <div className="p-5 bg-[#faf8f4] border border-amber-200 rounded-3xl space-y-4 animate-fadeIn">
-                        <h4 className="text-xs font-black text-stone-900">📝 فرم ابلاغ الحاقیه، دستورکار یا تمدید مدت پیمان</h4>
-                        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-                          <div>
-                            <label className="text-[10px] font-black text-stone-500 block mb-1">نوع ابلاغیه</label>
-                            <select
-                              value={revisionForm.type}
-                              onChange={e => setRevisionForm({...revisionForm, type: e.target.value as any})}
-                              className="w-full p-3 bg-white border border-stone-200 rounded-xl text-xs font-bold"
-                            >
-                              <option value="AMENDMENT">الحاقیه افزایش/کاهش مبلغ (±۲۵٪)</option>
-                              <option value="TIME_EXTENSION">تمدید مجاز مدت پیمان (ماده ۳۰)</option>
-                              <option value="PRICE_ADJUSTMENT">تعدیل آحاد بها (Price Adjustment)</option>
-                              <option value="SCOPE_CHANGE">دستورکار تغییر احجام و مشخصات فنی</option>
-                            </select>
-                          </div>
-                          <div>
-                            <label className="text-[10px] font-black text-stone-500 block mb-1">عنوان / شماره نسخه الحاقیه *</label>
-                            <input
-                              placeholder="مثال: الحاقیه شماره ۱"
-                              value={revisionForm.version || ''}
-                              onChange={e => setRevisionForm({...revisionForm, version: e.target.value})}
-                              className="w-full p-3 bg-white border border-stone-200 rounded-xl text-xs font-bold text-center"
-                            />
-                          </div>
-                          <div>
-                            <label className="text-[10px] font-black text-stone-500 block mb-1">شماره نامه ابلاغیه / دستورکار</label>
-                            <input
-                              placeholder="مثال: 1403/2450/ص"
-                              value={revisionForm.orderNumber || ''}
-                              onChange={e => setRevisionForm({...revisionForm, orderNumber: e.target.value})}
-                              className="w-full p-3 bg-white border border-stone-200 rounded-xl text-xs font-mono font-bold text-center"
-                            />
-                          </div>
-                          <div>
-                            <label className="text-[10px] font-black text-stone-500 block mb-1">ماده قانونی مستند</label>
-                            <select
-                              value={revisionForm.clauseRef || 'ماده ۲۹ شرایط عمومی پیمان'}
-                              onChange={e => setRevisionForm({...revisionForm, clauseRef: e.target.value})}
-                              className="w-full p-3 bg-white border border-stone-200 rounded-xl text-xs font-bold"
-                            >
-                              <option value="ماده ۲۹ شرایط عمومی پیمان">ماده ۲۹ (تغییر مقادیر کار تا ۲۵٪)</option>
-                              <option value="ماده ۳۰ شرایط عمومی پیمان">ماده ۳۰ (تغییر مدت و تمدید پیمان)</option>
-                              <option value="ماده ۴۹ شرایط عمومی پیمان">ماده ۴۹ (تعلیق پیمان)</option>
-                              <option value="ماده ۳۷ و تعدیل">بخشنامه تعدیل آحادبها</option>
-                              <option value="توافق‌نامه و متمم خاص">توافق‌نامه و متمم خاص پیمان</option>
-                            </select>
-                          </div>
-                        </div>
-
-                        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                          <div>
-                            <label className="text-[10px] font-black text-stone-500 block mb-1">تاریخ ابلاغ کارفرما</label>
-                            <ShamsiDatePicker
-                              placeholder="1403/05/15"
-                              value={revisionForm.date || ''}
-                              onChange={val => setRevisionForm({ ...revisionForm, date: val })}
-                              inputClassName="!p-3 !bg-white !border-stone-200 !rounded-xl !text-xs !font-bold !text-center"
-                            />
-                          </div>
-                          <div>
-                            <label className="text-[10px] font-black text-stone-500 block mb-1">اثر مالی الحاقیه (مثبت یا منفی)</label>
-                            <div className="relative">
-                              <input
-                                type="number"
-                                placeholder="مثال: 5000000000"
-                                value={revisionForm.amountDifference || ''}
-                                onChange={e => setRevisionForm({...revisionForm, amountDifference: Number(e.target.value)})}
-                                className="w-full p-3 pl-14 bg-white border border-stone-200 rounded-xl text-xs font-mono font-black text-left ltr"
-                              />
-                              <span className="absolute left-3.5 top-3.5 text-[9px] font-bold text-stone-400">{formData.currency || 'تومان'}</span>
-                            </div>
-                          </div>
-                          <div>
-                            <label className="text-[10px] font-black text-stone-500 block mb-1">اثر زمانی الحاقیه (روز تقویمی)</label>
-                            <div className="relative">
-                              <input
-                                type="number"
-                                placeholder="تعداد روز تمدید..."
-                                value={revisionForm.durationDifference || ''}
-                                onChange={e => setRevisionForm({...revisionForm, durationDifference: Number(e.target.value)})}
-                                className="w-full p-3 pl-10 bg-white border border-stone-200 rounded-xl text-xs font-mono font-bold text-center"
-                              />
-                              <span className="absolute left-3.5 top-3.5 text-[10px] font-bold text-stone-400">روز</span>
-                            </div>
-                          </div>
-                        </div>
-
-                        <div>
-                          <label className="text-[10px] font-black text-stone-500 block mb-1">شرح علت و موضوع ابلاغیه تغییرات *</label>
-                          <textarea
-                            rows={2}
-                            placeholder="علت ابلاغ الحاقیه، دستورکار یا لایحه تاخیرات مجاز را شرح دهید..."
-                            value={revisionForm.changesDescription || ''}
-                            onChange={e => setRevisionForm({...revisionForm, changesDescription: e.target.value})}
-                            className="w-full p-3 bg-white border border-stone-200 rounded-xl text-xs font-bold"
-                          />
-                        </div>
-
-                        <div className="flex justify-end gap-2 pt-1">
-                          <button
-                            type="button"
-                            onClick={handleAddRevision}
-                            className="px-5 py-2.5 bg-amber-600 hover:bg-amber-700 text-white text-xs font-black rounded-xl shadow-md transition-all cursor-pointer"
-                          >
-                            ✅ ثبت و اعمال در سقف پیمان
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Form for Editing Revision */}
-                    {editingRevision && (
-                      <div className="p-4 bg-blue-50/50 border border-blue-200 rounded-2xl space-y-3 animate-fadeIn">
-                        <div className="flex justify-between items-center border-b border-blue-200 pb-2">
-                          <span className="text-xs font-black text-blue-900">✏️ ویرایش الحاقیه / دستورکار</span>
-                          <button type="button" onClick={() => setEditingRevision(null)} className="text-stone-400 hover:text-stone-700 text-xs font-bold cursor-pointer">✕ انصراف</button>
-                        </div>
-                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                          <div>
-                            <label className="text-[10px] font-bold text-stone-500 block mb-1">نوع ابلاغیه</label>
-                            <select
-                              value={editingRevision.type}
-                              onChange={e => setEditingRevision({...editingRevision, type: e.target.value as any})}
-                              className="w-full p-2.5 bg-white border border-stone-200 rounded-xl text-xs font-bold"
-                            >
-                              <option value="TIME_EXTENSION">تمدید مدت زمان پیمان</option>
-                              <option value="AMENDMENT">الحاقیه تغییر مبلغ (±۲۵٪)</option>
-                              <option value="PRICE_ADJUSTMENT">تعدیل آحاد بها</option>
-                              <option value="SCOPE_CHANGE">تغییر احجام و مشخصات فنی</option>
-                            </select>
-                          </div>
-                          <div>
-                            <label className="text-[10px] font-bold text-stone-500 block mb-1">عنوان الحاقیه</label>
-                            <input
-                              value={editingRevision.version}
-                              onChange={e => setEditingRevision({...editingRevision, version: e.target.value})}
-                              className="w-full p-2.5 bg-white border border-stone-200 rounded-xl text-xs font-bold"
-                            />
-                          </div>
-                          <div>
-                            <label className="text-[10px] font-bold text-stone-500 block mb-1">شماره ابلاغ / مستند</label>
-                            <input
-                              value={editingRevision.orderNumber || ''}
-                              onChange={e => setEditingRevision({...editingRevision, orderNumber: e.target.value})}
-                              className="w-full p-2.5 bg-white border border-stone-200 rounded-xl text-xs font-mono font-bold"
-                            />
-                          </div>
-                          <div>
-                            <label className="text-[10px] font-bold text-stone-500 block mb-1">تاریخ ابلاغ</label>
-                            <ShamsiDatePicker
-                              value={editingRevision.date}
-                              onChange={val => setEditingRevision({ ...editingRevision, date: val })}
-                              inputClassName="!p-2.5 !bg-white !border-stone-200 !rounded-xl !text-xs !font-bold !text-center"
-                            />
-                          </div>
-                          <div>
-                            <label className="text-[10px] font-bold text-stone-500 block mb-1">تغییر مبلغ ({formData.currency || 'تومان'})</label>
-                            <input
-                              type="number"
-                              value={editingRevision.amountDifference}
-                              onChange={e => setEditingRevision({...editingRevision, amountDifference: Number(e.target.value)})}
-                              className="w-full p-2.5 bg-white border border-stone-200 rounded-xl text-xs font-mono font-bold"
-                            />
-                          </div>
-                          <div>
-                            <label className="text-[10px] font-bold text-stone-500 block mb-1">تغییر زمان (روز)</label>
-                            <input
-                              type="number"
-                              value={editingRevision.durationDifference}
-                              onChange={e => setEditingRevision({...editingRevision, durationDifference: Number(e.target.value)})}
-                              className="w-full p-2.5 bg-white border border-stone-200 rounded-xl text-xs font-mono font-bold text-center"
-                            />
-                          </div>
-                        </div>
-                        <div className="flex justify-end gap-2 pt-2">
-                          <button type="button" onClick={() => setEditingRevision(null)} className="px-3 py-1.5 bg-stone-100 hover:bg-stone-200 text-stone-700 text-xs font-bold rounded-xl cursor-pointer">انصراف</button>
-                          <button type="button" onClick={handleSaveEditRevision as any} className="px-4 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-black rounded-xl shadow-sm cursor-pointer">ذخیره تغییرات الحاقیه</button>
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="bg-white border border-stone-200/80 rounded-3xl overflow-hidden shadow-sm">
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-right text-xs min-w-[820px]">
-                          <thead className="bg-[#faf8f4] text-stone-500 font-black border-b border-stone-200/70">
-                            <tr>
-                              <th className="p-3.5">نوع ابلاغیه</th>
-                              <th className="p-3.5">عنوان / نسخه</th>
-                              <th className="p-3.5">شماره ابلاغ و ماده مستند</th>
-                              <th className="p-3.5 text-center">تاریخ ابلاغ</th>
-                              <th className="p-3.5 text-left">اثر مالی پیمان</th>
-                              <th className="p-3.5 text-center">اثر زمانی</th>
-                              <th className="p-3.5">شرح تغییرات</th>
-                              <th className="p-3.5 text-center w-20">عملیات</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-stone-100 font-bold">
-                            {(formData.revisions || []).map(r => {
-                              const isFromTechOffice =
-                                r.sourceOrigin === 'TECHNICAL_OFFICE_VARIATION' || Boolean(r.sourceVariationId);
-                              return (
-                              <tr key={r.id} className="hover:bg-stone-50/50 transition-colors">
-                                <td className="p-3.5 text-stone-900">
-                                  <div className="flex flex-col gap-1">
-                                    <span>
-                                      {r.type === 'TIME_EXTENSION' ? 'تمدید مدت پیمان' :
-                                       r.type === 'AMENDMENT' ? 'تغییر مقادیر / اصلاح مبلغ' :
-                                       r.type === 'PRICE_ADJUSTMENT' ? 'تعدیل آحاد بها' :
-                                       r.type === 'SCOPE_CHANGE' ? 'تغییر مقادیر و بسته‌های کاری' : r.type}
-                                    </span>
-                                    {isFromTechOffice && (
-                                      <span className="inline-flex items-center gap-1 w-fit px-2 py-0.5 rounded-md text-[9px] font-black bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                        <Lock size={10} />
-                                        منشأ: دفتر فنی (تغییر مقادیر پیمان)
-                                      </span>
-                                    )}
-                                  </div>
-                                </td>
-                                <td className="p-3.5 font-mono text-stone-700 font-black">{r.version}</td>
-                                <td className="p-3.5 text-[11px] text-stone-600">
-                                  <span className="font-mono block">{r.orderNumber || '—'}</span>
-                                  <span className="text-[9px] text-amber-700">{r.clauseRef || 'سقف تغییرات پیمان'}</span>
-                                </td>
-                                <td className="p-3.5 text-center font-mono text-stone-500">{r.date}</td>
-                                <td className={`p-3.5 text-left font-mono font-black ${r.amountDifference > 0 ? 'text-emerald-600' : r.amountDifference < 0 ? 'text-rose-600' : 'text-stone-500'}`}>
-                                  {r.amountDifference > 0 ? '+' : ''}{(r.amountDifference || 0).toLocaleString('fa-IR')} {formData.currency || 'تومان'}
-                                </td>
-                                <td className="p-3.5 text-center font-mono text-amber-700 font-black">{r.durationDifference ? `+${r.durationDifference} روز` : '—'}</td>
-                                <td className="p-3.5 text-stone-500 text-[10px] max-w-xs truncate" title={r.changesDescription || ''}>{r.changesDescription || 'بدون شرح'}</td>
-                                <td className="p-3.5 text-center">
-                                  {isFromTechOffice ? (
-                                    <span
-                                      className="inline-flex items-center justify-center p-1.5 text-stone-400 bg-stone-100 rounded-lg cursor-not-allowed"
-                                      title="ثبت‌شده به‌صورت خودکار از بخش تغییر مقادیر پیمان (دفتر فنی) — جهت ویرایش از دفتر فنی اقدام نمایید"
-                                    >
-                                      <Lock size={13} />
-                                    </span>
-                                  ) : (
-                                    <div className="flex items-center justify-center gap-1">
-                                      <button
-                                        type="button"
-                                        onClick={() => setEditingRevision(r)}
-                                        className="p-1.5 text-stone-600 hover:text-amber-600 hover:bg-stone-100 rounded-lg transition-colors cursor-pointer"
-                                        title="ویرایش"
-                                      >
-                                        <Edit3 size={14} />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleRemoveRevision(r.id, r.version)}
-                                        className="p-1.5 text-red-500 hover:bg-red-50 rounded-lg transition-colors cursor-pointer"
-                                        title="حذف"
-                                      >
-                                        <Trash2 size={14} />
-                                      </button>
-                                    </div>
-                                  )}
-                                </td>
-                              </tr>
-                              );
-                            })}
-                            {(formData.revisions || []).length === 0 && (
-                              <tr>
-                                <td colSpan={8} className="p-8 text-center text-stone-400 italic">هیچ الحاقیه، دستورکار یا تمدیدی برای این پیمان ثبت نشده است.</td>
-                              </tr>
-                            )}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {activeModalTab === 'pbs' && formData.contractType === 'CBS' && <div className="space-y-6 animate-fadeIn text-right border-b border-slate-200 pb-6 mb-6" dir="rtl">
-                  <div className="p-4 bg-[#faf8f4]/50 border border-stone-100 rounded-3xl text-right">
-                    <span className="text-xs font-black text-amber-700 block mb-1">🌿 ساختار درختی شکست پروژه مهندسی (PBS - Project Breakdown Structure)</span>
-                    <p className="text-[10px] text-stone-500 font-bold leading-relaxed">برای طبقه‌بندی منظم و پیشرفته فضاها، دیسیپلین‌ها و کدهای یونیک در پروژه‌های EPC و صنعتی، سلسله‌مراتب درختی زیر را تعریف کنید. این اقلام جهت ساختاردهی در دفتر فنی و سیستم ریزمتره استفاده خواهند شد.</p>
-                  </div>
-
-                  {/* Areas tag manager */}
-                  <div className="bg-white p-5 rounded-2xl border border-slate-100 space-y-3 shadow-sm">
-                    <label className="text-xs font-black text-stone-700 block">📍 تعریف نواحی پروژه (Areas)</label>
-                    <div className="flex gap-2">
-                      <input 
-                        type="text" 
-                        placeholder="مثال: Area 100 - آبگیر خام" 
-                        value={newArea} 
-                        onChange={e => setNewArea(e.target.value)} 
-                        className="flex-1 p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold"
-                      />
-                      <button 
-                        type="button" 
-                        onClick={() => handleAddHierarchyItem('areas', newArea, setNewArea)} 
-                        className="px-4 py-2.5 bg-amber-600 text-white rounded-xl text-xs font-bold hover:bg-amber-700"
-                      >
-                        افزودن
-                      </button>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5 pt-1">
-                      {(formData.areas || []).map((item, idx) => (
-                        <span key={idx} className="inline-flex items-center gap-1.5 bg-slate-100 text-stone-700 px-3 py-1 rounded-full text-[10px] font-bold border border-slate-200">
-                          {item}
-                          <button type="button" onClick={() => handleRemoveHierarchyItem('areas', idx, item)} className="text-slate-400 hover:text-red-500 font-bold text-xs">×</button>
-                        </span>
-                      ))}
-                      {(formData.areas || []).length === 0 && <span className="text-[10px] text-slate-400 italic">هیچ ناحیه‌ای تعریف نشده است.</span>}
-                    </div>
-                  </div>
-
-                  {/* Zones tag manager */}
-                  <div className="bg-white p-5 rounded-2xl border border-slate-100 space-y-3 shadow-sm">
-                    <label className="text-xs font-black text-stone-700 block">🌐 تعریف زون‌های پروژه (Zones)</label>
-                    <div className="flex gap-2">
-                      <input 
-                        type="text" 
-                        placeholder="مثال: Zone A - محدوده غربی" 
-                        value={newZone} 
-                        onChange={e => setNewZone(e.target.value)} 
-                        className="flex-1 p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold"
-                      />
-                      <button 
-                        type="button" 
-                        onClick={() => handleAddHierarchyItem('zones', newZone, setNewZone)} 
-                        className="px-4 py-2.5 bg-amber-600 text-white rounded-xl text-xs font-bold hover:bg-amber-700"
-                      >
-                        افزودن
-                      </button>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5 pt-1">
-                      {(formData.zones || []).map((item, idx) => (
-                        <span key={idx} className="inline-flex items-center gap-1.5 bg-slate-100 text-stone-700 px-3 py-1 rounded-full text-[10px] font-bold border border-slate-200">
-                          {item}
-                          <button type="button" onClick={() => handleRemoveHierarchyItem('zones', idx, item)} className="text-slate-400 hover:text-red-500 font-bold text-xs">×</button>
-                        </span>
-                      ))}
-                      {(formData.zones || []).length === 0 && <span className="text-[10px] text-slate-400 italic">هیچ زونی تعریف نشده است.</span>}
-                    </div>
-                  </div>
-
-                  {/* Facilities tag manager */}
-                  <div className="bg-white p-5 rounded-2xl border border-slate-100 space-y-3 shadow-sm">
-                    <label className="text-xs font-black text-stone-700 block">🏢 تعریف تسهیلات و واحدها (Facilities / Units)</label>
-                    <div className="flex gap-2">
-                      <input 
-                        type="text" 
-                        placeholder="مثال: Facility 201 - ایستگاه پمپاژ ثانویه" 
-                        value={newFacility} 
-                        onChange={e => setNewFacility(e.target.value)} 
-                        className="flex-1 p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold"
-                      />
-                      <button 
-                        type="button" 
-                        onClick={() => handleAddHierarchyItem('facilities', newFacility, setNewFacility)} 
-                        className="px-4 py-2.5 bg-amber-600 text-white rounded-xl text-xs font-bold hover:bg-amber-700"
-                      >
-                        افزودن
-                      </button>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5 pt-1">
-                      {(formData.facilities || []).map((item, idx) => (
-                        <span key={idx} className="inline-flex items-center gap-1.5 bg-slate-100 text-stone-700 px-3 py-1 rounded-full text-[10px] font-bold border border-slate-200">
-                          {item}
-                          <button type="button" onClick={() => handleRemoveHierarchyItem('facilities', idx, item)} className="text-slate-400 hover:text-red-500 font-bold text-xs">×</button>
-                        </span>
-                      ))}
-                      {(formData.facilities || []).length === 0 && <span className="text-[10px] text-slate-400 italic">هیچ تسهیلاتی تعریف نشده است.</span>}
-                    </div>
-                  </div>
-
-                  {/* Disciplines tag manager */}
-                  <div className="bg-white p-5 rounded-2xl border border-slate-100 space-y-3 shadow-sm">
-                    <label className="text-xs font-black text-stone-700 block">📐 دیسیپلین‌های کاری پروژه (Disciplines)</label>
-                    <div className="flex gap-2">
-                      <input 
-                        type="text" 
-                        placeholder="مثال: Civil, Piping, Electrical, Mechanical, Instrumentation" 
-                        value={newDiscipline} 
-                        onChange={e => setNewDiscipline(e.target.value)} 
-                        className="flex-1 p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold"
-                      />
-                      <button 
-                        type="button" 
-                        onClick={() => handleAddHierarchyItem('disciplines', newDiscipline, setNewDiscipline)} 
-                        className="px-4 py-2.5 bg-amber-600 text-white rounded-xl text-xs font-bold hover:bg-amber-700"
-                      >
-                        افزودن
-                      </button>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5 pt-1">
-                      {(formData.disciplines || []).map((item, idx) => (
-                        <span key={idx} className="inline-flex items-center gap-1.5 bg-slate-100 text-stone-700 px-3 py-1 rounded-full text-[10px] font-bold border border-slate-200">
-                          {item}
-                          <button type="button" onClick={() => handleRemoveHierarchyItem('disciplines', idx, item)} className="text-slate-400 hover:text-red-500 font-bold text-xs">×</button>
-                        </span>
-                      ))}
-                      {(formData.disciplines || []).length === 0 && <span className="text-[10px] text-slate-400 italic">هیچ دیسیپلینی تعریف نشده است.</span>}
-                    </div>
-                  </div>
-
-                  {/* Systems & Subsystems tag manager */}
-                  <div className="bg-white p-5 rounded-2xl border border-slate-100 space-y-4 shadow-sm">
-                    <div>
-                      <label className="text-xs font-black text-stone-700 block mb-2">⛓️ سیستم‌ها و زیرسیستم‌ها (Systems & Subsystems)</label>
-                      <div className="grid grid-cols-2 gap-2">
-                        <div className="space-y-2">
-                          <span className="text-[10px] text-slate-400 font-bold">افزودن سیستم اصلی:</span>
-                          <div className="flex gap-2">
-                            <input 
-                              type="text" 
-                              placeholder="مثال: سیستم توزیع مواد شیمیایی" 
-                              value={newSystem} 
-                              onChange={e => setNewSystem(e.target.value)} 
-                              className="flex-1 p-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold"
-                            />
-                            <button 
-                              type="button" 
-                              onClick={() => handleAddHierarchyItem('systems', newSystem, setNewSystem)} 
-                              className="px-3 bg-amber-600 text-white rounded-xl text-[11px] font-bold"
-                            >
-                              +
-                            </button>
-                          </div>
-                        </div>
-
-                        <div className="space-y-2">
-                          <span className="text-[10px] text-slate-400 font-bold">افزودن زیرسیستم:</span>
-                          <div className="flex gap-2">
-                            <input 
-                              type="text" 
-                              placeholder="مثال: لوپ کلرزنی دوزینگ" 
-                              value={newSubsystem} 
-                              onChange={e => setNewSubsystem(e.target.value)} 
-                              className="flex-1 p-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold"
-                            />
-                            <button 
-                              type="button" 
-                              onClick={() => handleAddHierarchyItem('subsystems', newSubsystem, setNewSubsystem)} 
-                              className="px-3 bg-amber-600 text-white rounded-xl text-[11px] font-bold"
-                            >
-                              +
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-4 border-t pt-3">
-                      <div>
-                        <span className="text-[10px] font-bold text-stone-500 block mb-1">سیستم‌ها:</span>
-                        <div className="flex flex-wrap gap-1">
-                          {(formData.systems || []).map((item, idx) => (
-                            <span key={idx} className="inline-flex items-center gap-1 bg-slate-50 text-stone-600 px-2.5 py-0.5 rounded-lg text-[9px] font-bold border border-slate-100">
-                              {item}
-                              <button type="button" onClick={() => handleRemoveHierarchyItem('systems', idx, item)} className="text-slate-400 hover:text-red-500 text-[10px]">×</button>
-                            </span>
-                          ))}
-                          {(formData.systems || []).length === 0 && <span className="text-[9px] text-slate-400 italic">تعریف نشده</span>}
-                        </div>
-                      </div>
-
-                      <div>
-                        <span className="text-[10px] font-bold text-stone-500 block mb-1">زیرسیستم‌ها:</span>
-                        <div className="flex flex-wrap gap-1">
-                          {(formData.subsystems || []).map((item, idx) => (
-                            <span key={idx} className="inline-flex items-center gap-1 bg-slate-50 text-stone-600 px-2.5 py-0.5 rounded-lg text-[9px] font-bold border border-slate-100">
-                              {item}
-                              <button type="button" onClick={() => handleRemoveHierarchyItem('subsystems', idx, item)} className="text-slate-400 hover:text-red-500 text-[10px]">×</button>
-                            </span>
-                          ))}
-                          {(formData.subsystems || []).length === 0 && <span className="text-[9px] text-slate-400 italic">تعریف نشده</span>}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Cost Centers & Project Codes */}
-                  <div className="bg-white p-5 rounded-2xl border border-slate-100 space-y-4 shadow-sm">
-                    <label className="text-xs font-black text-stone-700 block mb-1">💼 کدهای سیستم و مراکز هزینه (Cost Centers)</label>
-                    <div className="grid grid-cols-2 gap-4">
-                      <div className="space-y-2">
-                        <span className="text-[10px] font-bold text-stone-500">کدهای اختصاصی پروژه (Project Codes):</span>
-                        <div className="flex gap-2">
-                          <input type="text" placeholder="WBS-ST-02" value={newProjectCode} onChange={e => setNewProjectCode(e.target.value)} className="flex-1 p-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold" />
-                          <button type="button" onClick={() => handleAddHierarchyItem('projectCodes', newProjectCode, setNewProjectCode)} className="px-3 bg-amber-600 text-white rounded-xl text-[11px] font-bold">+</button>
-                        </div>
-                        <div className="flex flex-wrap gap-1 pt-1">
-                          {(formData.projectCodes || []).map((c, idx) => (
-                            <span key={idx} className="bg-slate-100 text-stone-600 px-2.5 py-0.5 rounded text-[9px] font-mono font-bold flex items-center gap-1 border border-slate-200">
-                              {c}
-                              <button type="button" onClick={() => handleRemoveHierarchyItem('projectCodes', idx, c)} className="text-slate-400">×</button>
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-
-                      <div className="space-y-2">
-                        <span className="text-[10px] font-bold text-stone-500">مراکز هزینه مالی (Cost Centers):</span>
-                        <div className="flex gap-2">
-                          <input type="text" placeholder="CC-101-CIVIL" value={newCostCenter} onChange={e => setNewCostCenter(e.target.value)} className="flex-1 p-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold" />
-                          <button type="button" onClick={() => handleAddHierarchyItem('costCenters', newCostCenter, setNewCostCenter)} className="px-3 bg-amber-600 text-white rounded-xl text-[11px] font-bold">+</button>
-                        </div>
-                        <div className="flex flex-wrap gap-1 pt-1">
-                          {(formData.costCenters || []).map((cc, idx) => (
-                            <span key={idx} className="bg-slate-100 text-stone-600 px-2.5 py-0.5 rounded text-[9px] font-mono font-bold flex items-center gap-1 border border-slate-200">
-                              {cc}
-                              <button type="button" onClick={() => handleRemoveHierarchyItem('costCenters', idx, cc)} className="text-slate-400">×</button>
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </div>}
-
-                {/* TAB 6: PRICE LISTS & CBS/WBS COST STRUCTURE WORKBENCH */}
-                {activeModalTab === 'structure' && (
-                  <div className="space-y-6 animate-fadeIn text-right" dir="rtl">
-                    <div className="bg-[#faf8f4] dark:bg-slate-800/80 p-5 md:p-6 rounded-3xl border border-stone-200/80 dark:border-slate-700 space-y-4">
-                      <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div>
-                          <h4 className="text-xs sm:text-sm font-black text-stone-900 dark:text-white flex items-center gap-2">
-                            <Layers size={18} className="text-amber-600" />
-                            <span>
-                              {(formData.contractType === 'CBS' || formData.contractType === 'COST_PLUS')
-                                ? `مهندسی و بارگذاری ساختار شکست تفصیلی (${formData.contractType === 'CBS' ? 'CBS - ساختار شکست هزینه' : 'هزینه‌های هدف'})`
-                                : 'مدیریت فهارس بهای پایه منضم به پیمان (سازمان برنامه و بودجه / اختصاصی)'}
-                            </span>
-                          </h4>
-                          <p className="text-[11px] font-bold text-stone-500 dark:text-slate-400 mt-1">
-                            {(formData.contractType === 'CBS' || formData.contractType === 'COST_PLUS')
-                              ? 'تعریف سلسله‌مراتبی فصول و فعالیت‌ها، کنترل تراز ۱۰۰٪ اوزان ریشه، تراز مبالغ با سقف قرارداد و همگام‌سازی یک‌کلیکی با برنامه زمان‌بندی (WBS).'
-                              : formData.contractType === 'LUMP_SUM'
-                                ? 'عنوان و سال فهرست بهای پایه منضم به پیمان سرجمع (جهت مرجع قیمت‌گذاری یا کارهای جدید و تغییرات مقادیر) را وارد نموده و فایل اکسل فهرست بها را بارگذاری نمایید.'
-                                : 'عنوان و سال فهرست بهای پایه را وارد نموده و فایل اکسل فهرست بها را بارگذاری نمایید.'}
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-1">
-                        <div className="md:col-span-2">
-                          <label className="text-[10px] font-black text-stone-500 dark:text-slate-400 mb-1 block">
-                            {(formData.contractType === 'CBS' || formData.contractType === 'COST_PLUS')
-                              ? 'عنوان ساختار شکست پروژه (مثال: ساختار شکست جامع ابنیه و تاسیسات)'
-                              : 'عنوان فهرست بهای اختصاصی یا پایه (مثال: فهرست بهای ابنیه)'}
-                          </label>
-                          <input
-                            type="text"
-                            placeholder={(formData.contractType === 'CBS' || formData.contractType === 'COST_PLUS') ? 'مثلاً: ساختار شکست هزینه ابنیه و محوطه‌سازی' : 'مثلاً: فهرست بهای پایه رشته ابنیه'}
-                            value={plTitleInput}
-                            onChange={e => setPlTitleInput(e.target.value)}
-                            className="w-full p-3 bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 rounded-xl text-xs font-bold text-stone-800 dark:text-white"
-                          />
-                        </div>
-                        <div>
-                          <label className="text-[10px] font-black text-stone-500 dark:text-slate-400 mb-1 block">
-                            {(formData.contractType === 'CBS' || formData.contractType === 'COST_PLUS') ? 'سال مبنای ساختار شکست' : 'سال فهرست بهای پایه'}
-                          </label>
-                          <input
-                            type="text"
-                            placeholder="1403"
-                            value={plYearInput}
-                            onChange={e => setPlYearInput(e.target.value)}
-                            className="w-full p-3 bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 rounded-xl text-xs font-mono font-black text-center text-stone-800 dark:text-white"
-                          />
-                        </div>
-                      </div>
-
-                      {/* Upload & Default Generation Actions */}
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
-                        {(formData.contractType === 'CBS' || formData.contractType === 'COST_PLUS') && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={handleDownloadSampleExcel}
-                              className="flex items-center justify-center gap-2 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 p-3 rounded-xl text-xs font-black transition-all cursor-pointer"
-                            >
-                              <Download size={15} />
-                              <span>دانلود قالب اکسل ساختار شکست</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={handleLoadDefaultCBS}
-                              className="flex items-center justify-center gap-2 bg-white dark:bg-slate-900 text-amber-700 dark:text-amber-400 border border-amber-300 dark:border-slate-700 hover:bg-amber-50 p-3 rounded-xl text-xs font-black transition-all cursor-pointer"
-                            >
-                              <Sparkles size={15} />
-                              <span>ایجاد ساختار شکست استاندارد پیش‌فرض</span>
-                            </button>
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => fileInputRef.current?.click()}
-                          disabled={isUploading}
-                          className={`flex items-center justify-center gap-2 bg-stone-950 dark:bg-amber-500 text-white dark:text-stone-950 hover:bg-stone-800 p-3 rounded-xl text-xs font-black transition-all cursor-pointer shadow-sm ${
-                            (formData.contractType === 'فهرست بهایی' || formData.contractType === 'LUMP_SUM') ? 'sm:col-span-3' : ''
-                          }`}
-                        >
-                          {isUploading ? (
-                            <><Loader2 size={16} className="animate-spin"/> در حال پردازش اکسل...</>
-                          ) : (
-                            <><Upload size={16}/> {(formData.contractType === 'CBS' || formData.contractType === 'COST_PLUS') ? 'بارگذاری فایل اکسل ساختار شکست (CBS / WBS)' : 'بارگذاری فایل اکسل فهرست بها از سیستم'}</>
-                          )}
-                        </button>
-                      </div>
-                    </div>
-
-                    <input type="file" ref={fileInputRef} onChange={handlePriceListUpload} className="hidden" accept=".xlsx, .xls"/>
-
-                    {cbsUploadSuccessMsg && (
-                      <div className="bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 p-4 rounded-2xl border border-emerald-200 dark:border-emerald-800/60 flex items-center gap-2 text-xs font-black animate-fadeIn">
-                        <CheckCircle size={18} /> {cbsUploadSuccessMsg}
-                      </div>
-                    )}
-
-                    {/* List of Defined Price Lists / CBS Structures */}
-                    <div className="space-y-4">
-                      <div className="flex items-center justify-between border-b border-stone-200 dark:border-slate-800 pb-2">
-                        <h4 className="text-xs font-black text-stone-700 dark:text-slate-200">
-                          {(formData.contractType === 'CBS' || formData.contractType === 'COST_PLUS')
-                            ? `ساختار شکست‌های تعریف‌شده برای پیمان (${(formData.priceLists || []).length} ساختار):`
-                            : `فهارس بهای منضم به پیمان (${(formData.priceLists || []).length} دفترچه):`}
-                        </h4>
-                      </div>
-
-                      {formData.priceLists && formData.priceLists.length > 0 ? (
-                        formData.priceLists.map(pl => {
-                          const isExpanded = expandedPlId === pl.id || (expandedPlId === null && formData.priceLists.length === 1);
-                          const items = pl.items || [];
-                          const isUnitPrice = formData.contractType === 'فهرست بهایی' || formData.contractType === 'LUMP_SUM';
-                          const rootWeightSum = isUnitPrice ? 100 : calculateCbsRootWeightsSum(items);
-                          const rootBudgetSum = isUnitPrice ? 0 : calculateCbsRootBudgetSum(items);
-                          const isWeightBalanced = Math.abs(rootWeightSum - 100) <= 0.2;
-
-                          const q = structureSearchQuery.trim().toLowerCase();
-                          const filteredStructureItems = isExpanded
-                            ? items
-                                .map((row, i) => ({ row, i }))
-                                .filter(({ row }) => {
-                                  if (!q) return true;
-                                  return String(row.code || '').toLowerCase().includes(q) || String(row.description || '').toLowerCase().includes(q);
-                                })
-                            : [];
-                          const STRUCTURE_PAGE_SIZE = 50;
-                          const totalStructurePages = Math.max(1, Math.ceil(filteredStructureItems.length / STRUCTURE_PAGE_SIZE));
-                          const safeStructurePage = Math.min(structurePage, totalStructurePages);
-                          const paginatedStructureItems = filteredStructureItems.slice(
-                            (safeStructurePage - 1) * STRUCTURE_PAGE_SIZE,
-                            safeStructurePage * STRUCTURE_PAGE_SIZE
-                          );
-
-                          return (
-                            <div key={pl.id} className="bg-white dark:bg-slate-900 border border-stone-200/80 dark:border-slate-800 p-5 rounded-3xl flex flex-col gap-4 shadow-sm">
-                              {/* Card Header */}
-                              <div className="flex items-center justify-between flex-wrap gap-3">
-                                <div className="flex items-center gap-3">
-                                  <div className="w-11 h-11 rounded-2xl bg-emerald-500/10 text-emerald-600 flex items-center justify-center shrink-0">
-                                    <FileSpreadsheet size={22}/>
-                                  </div>
-                                  <div>
-                                    <div className="flex items-center gap-2 flex-wrap">
-                                      <span className="text-xs sm:text-sm font-black text-stone-900 dark:text-white">{pl.title} (سال {pl.year})</span>
-                                      <span className="bg-amber-500/10 text-amber-700 dark:text-amber-300 px-2.5 py-0.5 rounded-lg text-[10px] font-black">
-                                        {pl.type === 'CBS' ? 'CBS ساختار شکست هزینه' : pl.type === 'COST_PLUS' ? 'هزینه‌های هدف' : 'فهرست بها'}
-                                      </span>
-                                    </div>
-                                    <span className="text-[10px] text-stone-500 dark:text-slate-400 font-bold block mt-1">
-                                      تعداد کل ردیف‌ها: {items.length.toLocaleString('fa-IR')} ردیف | سال پایه: {pl.year || '1403'} | تاریخ ثبت: {pl.uploadDate || '—'}
-                                    </span>
-                                  </div>
-                                </div>
-
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setStructurePage(1);
-                                      setExpandedPlId(isExpanded ? "NONE_COLLAPSED" : pl.id);
-                                    }}
-                                    className="px-3 py-1.5 bg-stone-100 dark:bg-slate-800 hover:bg-stone-200 text-stone-700 dark:text-slate-200 text-[10px] font-black rounded-xl flex items-center gap-1.5 transition-all cursor-pointer"
-                                  >
-                                    <Eye size={13} />
-                                    <span>{isExpanded ? 'بستن جدول ردیف‌ها' : `مشاهده و ویرایش ردیف‌ها (${items.length.toLocaleString('fa-IR')})`}</span>
-                                  </button>
-
-                                  {(formData.contractType === 'فهرست بهایی' || formData.contractType === 'LUMP_SUM') ? (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleTransferPriceListToEstimate(pl)}
-                                      className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black rounded-xl flex items-center gap-1.5 transition-all cursor-pointer shadow-sm"
-                                      title="انتقال ردیف‌های این فهرست بها به میزکار یکپارچه برآورد، WBS/CBS و زمان‌بندی (تب ۵)"
-                                    >
-                                      <Sparkles size={13} />
-                                      <span>انتقال به برآورد و زمان‌بندی یکپارچه (تب ۵)</span>
-                                    </button>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      onClick={handleGenerateScheduleFromCbs}
-                                      className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black rounded-xl flex items-center gap-1.5 transition-all cursor-pointer shadow-sm"
-                                      title="انتقال و همگام‌سازی مستقیم با جدول زمان‌بندی WBS (تب ۵)"
-                                    >
-                                      <Sparkles size={13} />
-                                      <span>انتقال به زمان‌بندی WBS (تب ۵)</span>
-                                    </button>
-                                  )}
-
-                                  <button
-                                    type="button"
-                                    onClick={() => handleExportStructureExcel(pl)}
-                                    className="px-3 py-1.5 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-[10px] font-black rounded-xl flex items-center gap-1 cursor-pointer"
-                                  >
-                                    <Download size={13} /> اکسل
-                                  </button>
-
-                                  <button
-                                    type="button"
-                                    onClick={() => handleDeletePriceList(pl.id)}
-                                    className="p-2 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-xl cursor-pointer"
-                                    title="حذف دفترچه / ساختار"
-                                  >
-                                    <Trash2 size={15} />
-                                  </button>
-                                </div>
-                              </div>
-
-                              {/* Expanded Interactive Table for ALL Contract Types (Paginated for instant speed) */}
-                              {isExpanded && (
-                                <div className="border-t border-stone-100 dark:border-slate-800 pt-4 mt-1 space-y-3 animate-fadeIn">
-                                  {/* Structure Toolbar */}
-                                  <div className="flex flex-wrap items-center justify-between gap-2 bg-[#faf8f4] dark:bg-slate-800/70 p-3 rounded-2xl border border-stone-200/70 dark:border-slate-700">
-                                    <div className="flex items-center gap-2 flex-wrap">
-                                      <div className="relative">
-                                        <Search size={14} className="absolute right-2.5 top-2.5 text-stone-400" />
-                                        <input
-                                          type="text"
-                                          placeholder="جستجوی سریع کد یا شرح ردیف..."
-                                          value={structureSearchQuery}
-                                          onChange={e => {
-                                            setStructureSearchQuery(e.target.value);
-                                            setStructurePage(1);
-                                          }}
-                                          className="pr-8 pl-3 py-1.5 bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 rounded-xl text-xs font-bold outline-none focus:border-amber-500 w-64"
-                                        />
-                                      </div>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleAddStructureItemRow(pl.id)}
-                                        className="px-3 py-1.5 bg-stone-900 dark:bg-amber-500 text-white dark:text-stone-950 rounded-xl text-[10px] font-black flex items-center gap-1 cursor-pointer"
-                                      >
-                                        <Plus size={13} /> افزودن ردیف جدید
-                                      </button>
-                                      <span className="text-[10px] font-bold text-stone-500 dark:text-slate-400 mr-1">
-                                        نمایش {paginatedStructureItems.length.toLocaleString('fa-IR')} از {filteredStructureItems.length.toLocaleString('fa-IR')} ردیف
-                                      </span>
-                                    </div>
-
-                                    {!isUnitPrice && (
-                                      <div className="flex items-center gap-2 flex-wrap">
-                                        <button
-                                          type="button"
-                                          onClick={() => handleNormalizeCbsStructureWeights(pl.id)}
-                                          className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-[10px] font-black flex items-center gap-1 cursor-pointer"
-                                        >
-                                          <RefreshCw size={12} /> نرمال‌سازی اوزان به ۱۰۰٪
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => handleScaleCbsStructureToBudget(pl.id)}
-                                          className="px-3 py-1.5 bg-purple-600 hover:bg-purple-700 text-white rounded-xl text-[10px] font-black flex items-center gap-1 cursor-pointer"
-                                        >
-                                          <Scale size={12} /> تراز مبالغ با سقف پیمان
-                                        </button>
-                                      </div>
-                                    )}
-                                  </div>
-
-                                  {/* Interactive Table */}
-                                  <div className="border border-stone-200/80 dark:border-slate-700 rounded-2xl overflow-hidden max-h-[400px] overflow-y-auto custom-scrollbar">
-                                    <table className="w-full text-right text-xs min-w-[820px]">
-                                      <thead className="bg-stone-100 dark:bg-slate-800 text-stone-700 dark:text-slate-300 font-black sticky top-0 border-b border-stone-200 dark:border-slate-700 z-10 text-[11px]">
-                                        <tr>
-                                          <th className="p-2.5 w-10 text-center">#</th>
-                                          <th className="p-2.5 w-28 font-mono text-center">کد ردیف / CBS</th>
-                                          <th className="p-2.5">شرح ردیف / بسته کاری</th>
-                                          {isUnitPrice && (
-                                            <>
-                                              <th className="p-2.5 text-center w-24">واحد</th>
-                                              <th className="p-2.5 text-center w-20">مقدار</th>
-                                            </>
-                                          )}
-                                          {!isUnitPrice && (
-                                            <th className="p-2.5 text-center w-28">ضریب وزنی (٪)</th>
-                                          )}
-                                          <th className="p-2.5 text-left w-40">
-                                            {isUnitPrice ? 'بهای واحد پایه (ریال)' : `مبلغ مصوب ردیف BAC (${formData.currency || 'تومان'})`}
-                                          </th>
-                                          <th className="p-2.5 text-center w-12">حذف</th>
-                                        </tr>
-                                      </thead>
-                                      <tbody className="divide-y divide-stone-100 dark:divide-slate-800 text-stone-700 dark:text-slate-200 font-bold">
-                                        {paginatedStructureItems.map(({ row, i }) => {
-                                          const lvl = String(row.code || '').includes('.') ? String(row.code).split('.').length : 1;
-                                          return (
-                                            <tr key={i} className="hover:bg-amber-50/20 dark:hover:bg-slate-800/50 transition-colors">
-                                              <td className="p-2 text-center text-stone-400 font-mono text-[10px]">{i + 1}</td>
-                                              <td className="p-2">
-                                                <div className="flex items-center gap-1">
-                                                  <input
-                                                    type="text"
-                                                    value={row.code || ''}
-                                                    onChange={e => handleUpdateStructureItemRow(pl.id, i, 'code', e.target.value)}
-                                                    className="w-full px-2 py-1 bg-amber-50/50 dark:bg-slate-800 border border-amber-200/70 dark:border-slate-700 rounded-lg font-mono font-black text-center text-xs"
-                                                  />
-                                                  {!isUnitPrice && (
-                                                    <span className="text-[8px] px-1.5 py-0.5 rounded bg-stone-100 dark:bg-slate-700 text-stone-500 shrink-0">L{lvl}</span>
-                                                  )}
-                                                </div>
-                                              </td>
-                                              <td className="p-2">
-                                                <input
-                                                  type="text"
-                                                  value={row.description || ''}
-                                                  onChange={e => handleUpdateStructureItemRow(pl.id, i, 'description', e.target.value)}
-                                                  className="w-full px-2.5 py-1 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-bold"
-                                                />
-                                              </td>
-                                              {isUnitPrice && (
-                                                <>
-                                                  <td className="p-2">
-                                                    <input
-                                                      type="text"
-                                                      value={row.unit || ''}
-                                                      onChange={e => handleUpdateStructureItemRow(pl.id, i, 'unit', e.target.value)}
-                                                      className="w-full px-2 py-1 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-center text-xs"
-                                                    />
-                                                  </td>
-                                                  <td className="p-2">
-                                                    <input
-                                                      type="number"
-                                                      step="any"
-                                                      value={row.quantity !== undefined ? row.quantity : 1}
-                                                      onChange={e => handleUpdateStructureItemRow(pl.id, i, 'quantity', Number(e.target.value))}
-                                                      className="w-full px-2 py-1 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg font-mono text-center text-xs"
-                                                    />
-                                                  </td>
-                                                </>
-                                              )}
-                                              {!isUnitPrice && (
-                                                <td className="p-2">
-                                                  <input
-                                                    type="number"
-                                                    step="0.01"
-                                                    value={row.weightPercent !== undefined ? row.weightPercent : 0}
-                                                    onChange={e => handleUpdateStructureItemRow(pl.id, i, 'weightPercent', Number(e.target.value))}
-                                                    className="w-full px-2 py-1 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-lg font-mono font-black text-emerald-700 dark:text-emerald-300 text-center text-xs"
-                                                  />
-                                                </td>
-                                              )}
-                                              <td className="p-2">
-                                                <input
-                                                  type="number"
-                                                  step="any"
-                                                  value={row.price !== undefined ? row.price : 0}
-                                                  onChange={e => handleUpdateStructureItemRow(pl.id, i, 'price', Number(e.target.value))}
-                                                  className="w-full px-2.5 py-1 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg font-mono font-black text-left text-xs"
-                                                />
-                                              </td>
-                                              <td className="p-2 text-center">
-                                                <button
-                                                  type="button"
-                                                  onClick={() => handleRemoveStructureItemRow(pl.id, i)}
-                                                  className="p-1 text-rose-500 hover:bg-rose-50 rounded-lg cursor-pointer"
-                                                >
-                                                  <Trash2 size={14} />
-                                                </button>
-                                              </td>
-                                            </tr>
-                                          );
-                                        })}
-                                      </tbody>
-                                    </table>
-                                  </div>
-
-                                  {/* Pagination Bar for Large Price Lists */}
-                                  {totalStructurePages > 1 && (
-                                    <div className="flex items-center justify-between flex-wrap gap-2 bg-[#faf8f4] dark:bg-slate-800/60 px-4 py-2.5 rounded-xl border border-stone-200/70 dark:border-slate-700 text-xs font-bold">
-                                      <span className="text-[11px] text-stone-500 dark:text-slate-400">
-                                        صفحه {safeStructurePage.toLocaleString('fa-IR')} از {totalStructurePages.toLocaleString('fa-IR')} (ردیف‌های {((safeStructurePage - 1) * STRUCTURE_PAGE_SIZE + 1).toLocaleString('fa-IR')} تا {Math.min(safeStructurePage * STRUCTURE_PAGE_SIZE, filteredStructureItems.length).toLocaleString('fa-IR')} از مجموع {filteredStructureItems.length.toLocaleString('fa-IR')} ردیف)
-                                      </span>
-                                      <div className="flex items-center gap-1.5">
-                                        <button
-                                          type="button"
-                                          disabled={safeStructurePage <= 1}
-                                          onClick={() => setStructurePage(1)}
-                                          className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer text-[11px] font-black"
-                                        >
-                                          اولین
-                                        </button>
-                                        <button
-                                          type="button"
-                                          disabled={safeStructurePage <= 1}
-                                          onClick={() => setStructurePage(p => Math.max(1, p - 1))}
-                                          className="px-3 py-1 rounded-lg bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer text-[11px] font-black"
-                                        >
-                                          صفحه قبل
-                                        </button>
-                                        <button
-                                          type="button"
-                                          disabled={safeStructurePage >= totalStructurePages}
-                                          onClick={() => setStructurePage(p => Math.min(totalStructurePages, p + 1))}
-                                          className="px-3 py-1 rounded-lg bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer text-[11px] font-black"
-                                        >
-                                          صفحه بعد
-                                        </button>
-                                        <button
-                                          type="button"
-                                          disabled={safeStructurePage >= totalStructurePages}
-                                          onClick={() => setStructurePage(totalStructurePages)}
-                                          className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer text-[11px] font-black"
-                                        >
-                                          آخرین
-                                        </button>
-                                      </div>
-                                    </div>
-                                  )}
-
-                                  {/* Summary Bar for CBS / Breakdown Contracts */}
-                                  {!isUnitPrice && (
-                                    <div className="flex flex-col md:flex-row gap-2 bg-emerald-50/70 dark:bg-emerald-950/30 p-3.5 border border-emerald-200/70 dark:border-emerald-800/50 rounded-2xl text-[11px] font-black text-emerald-900 dark:text-emerald-300 justify-between items-center">
-                                      <div className="flex gap-4 flex-wrap items-center">
-                                        <span>مجموع درصد وزنی فعالیت‌های ریشه: {rootWeightSum}٪ ({isWeightBalanced ? 'تراز ۱۰۰٪' : 'نیازمند نرمال‌سازی'})</span>
-                                        <span>|</span>
-                                        <span>جمع کل برآورد هزینه مبنا (ریشه): {rootBudgetSum.toLocaleString('fa-IR')} {formData.currency || 'تومان'}</span>
-                                      </div>
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setFormData(prev => ({ ...prev, initialBudget: rootBudgetSum, baseBudget: rootBudgetSum }));
-                                          setCbsUploadSuccessMsg(`مبلغ ${rootBudgetSum.toLocaleString('fa-IR')} به عنوان بودجه اولیه پیمان ثبت گردید.`);
-                                        }}
-                                        className="px-3 py-1 bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl text-[10px] font-black cursor-pointer"
-                                      >
-                                        ثبت جمع CBS به عنوان مبلغ اولیه قرارداد
-                                      </button>
-                                    </div>
-                                  )}
-                                </div>
-                              )}
-                            </div>
-                          );
-                        })
-                      ) : (
-                        <div className="text-xs text-stone-400 italic text-center py-8 bg-[#faf8f4] dark:bg-slate-800/40 rounded-3xl border border-dashed border-stone-200 dark:border-slate-700">
-                          {formData.contractType === 'CBS'
-                            ? 'هیچ ساختار شکست هزینه‌ای (CBS) برای این پیمان تعریف نشده است. از دکمه‌های بالا برای ایجاد پیش‌فرض یا بارگذاری اکسل استفاده کنید.'
-                            : formData.contractType === 'COST_PLUS'
-                              ? 'هیچ ساختار شکستی برای این پیمان بارگذاری نشده است.'
-                              : 'هیچ فهرست بهایی بارگذاری نشده است. عنوان و سال فهرست بها را در بالا وارد کرده و فایل اکسل فهرست بها را بارگذاری نمایید.'}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {/* TAB 7: INTERACTIVE BOQ ESTIMATE WORKBENCH (متره و برآورد منضم به پیمان) */}
-                {activeModalTab === 'estimate_upload' && (() => {
-                  const totalBaseEstimate = uploadedEstimateItems.reduce((acc, item) => acc + Number(item.total || 0), 0);
-                  const compoundMult = getCompoundContractCoefficient(formData);
-                  const totalWithCoeff = Math.round(totalBaseEstimate * compoundMult);
-                  const normalItems = uploadedEstimateItems.filter(i => !i.itemType || i.itemType === 'NORMAL');
-                  const starredItems = uploadedEstimateItems.filter(i => i.itemType === 'STARRED');
-                  const invoiceItems = uploadedEstimateItems.filter(i => i.itemType === 'INVOICE');
-                  const starredSum = starredItems.reduce((s, i) => s + Number(i.total || 0), 0);
-                  const invoiceSum = invoiceItems.reduce((s, i) => s + Number(i.total || 0), 0);
-                  const starredPct = totalBaseEstimate > 0 ? Number(((starredSum / totalBaseEstimate) * 100).toFixed(1)) : 0;
-                  const invoicePct = totalBaseEstimate > 0 ? Number(((invoiceSum / totalBaseEstimate) * 100).toFixed(1)) : 0;
-
-                  const filteredEstimates = uploadedEstimateItems
-                    .map((row, idx) => ({ row, idx }))
-                    .filter(({ row }) => {
-                      const matchType =
-                        estimateTypeFilter === 'ALL' ? true :
-                        estimateTypeFilter === 'STARRED' ? row.itemType === 'STARRED' :
-                        estimateTypeFilter === 'INVOICE' ? row.itemType === 'INVOICE' :
-                        (!row.itemType || row.itemType === 'NORMAL');
-                      const q = estimateSearchQuery.trim().toLowerCase();
-                      const matchQ = !q || String(row.code || '').toLowerCase().includes(q) || String(row.description || '').toLowerCase().includes(q);
-                      return matchType && matchQ;
-                    });
-
-                  return (
-                    <div className="space-y-6 animate-fadeIn text-right" dir="rtl">
-                      {/* Header & Upload Box */}
-                      <div className="bg-[#faf8f4] dark:bg-slate-800/80 p-5 md:p-6 rounded-3xl border border-stone-200/80 dark:border-slate-700 space-y-4">
-                        <div className="flex flex-wrap items-center justify-between gap-3">
-                          <div>
-                            <div className="flex items-center gap-2 text-amber-700 dark:text-amber-400">
-                              <FileSpreadsheet size={19} />
-                              <h4 className="text-xs sm:text-sm font-black text-stone-900 dark:text-white">
-                                میزکار مهندسی متره و برآورد منضم به پیمان (BOQ & Estimate Workbench)
-                              </h4>
-                            </div>
-                            <p className="text-[11px] text-stone-500 dark:text-slate-400 font-bold mt-1 leading-relaxed">
-                              بارگذاری اکسل برآورد، تفکیک هوشمند اقلام پایه، ستاره‌دار و فاکتوری، اعمال ضریب ترکیبی پیمان و همگام‌سازی خودکار با دفتر فنی و برنامه زمان‌بندی.
-                            </p>
-                          </div>
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={handleAddManualEstimateItem}
-                              className="px-3.5 py-2 bg-stone-900 dark:bg-amber-500 text-white dark:text-stone-950 rounded-xl text-xs font-black flex items-center gap-1.5 cursor-pointer shadow-sm"
-                            >
-                              <Plus size={15} /> افزودن دستی ردیف برآورد
-                            </button>
-                            {uploadedEstimateItems.length > 0 && (
-                              <button
-                                type="button"
-                                onClick={handleExportEstimateExcel}
-                                className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black flex items-center gap-1.5 cursor-pointer shadow-sm"
-                              >
-                                <FileSpreadsheet size={15} /> خروجی اکسل برآورد
-                              </button>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                          <div>
-                            <label className="text-[10px] font-black text-stone-500 dark:text-slate-400 mb-1 block">عنوان دفترچه برآورد (مثال: برآورد اولیه ابنیه و محوطه)</label>
-                            <input
-                              type="text"
-                              placeholder="مثلاً: برآورد اولیه منضم به پیمان"
-                              value={estimateTitleInput}
-                              onChange={e => setEstimateTitleInput(e.target.value)}
-                              className="w-full p-3 bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 rounded-xl text-xs font-bold text-stone-800 dark:text-white"
-                            />
-                          </div>
-                          <div>
-                            <label className="text-[10px] font-black text-stone-500 dark:text-slate-400 mb-1 block">سال فهرست بهای مبنای برآورد</label>
-                            <input
-                              type="text"
-                              placeholder="1403"
-                              value={estimateYearInput}
-                              onChange={e => setEstimateYearInput(e.target.value)}
-                              className="w-full p-3 bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 rounded-xl text-xs font-mono font-black text-stone-800 dark:text-white text-center"
-                            />
-                          </div>
-                        </div>
-
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
-                          <button
-                            type="button"
-                            onClick={handleDownloadEstimateTemplate}
-                            className="flex items-center justify-center gap-2 bg-amber-50 dark:bg-slate-900 hover:bg-amber-100 text-amber-800 dark:text-amber-300 p-3 rounded-xl text-xs font-black transition-all cursor-pointer border border-amber-200/70 dark:border-slate-700"
-                          >
-                            <Download size={15}/> <span>دانلود قالب اکسل استاندارد برآورد</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => estimateFileInputRef.current?.click()}
-                            disabled={isUploadingEstimate}
-                            className="flex items-center justify-center gap-2 bg-stone-950 dark:bg-amber-500 hover:bg-black text-white dark:text-stone-950 p-3 rounded-xl text-xs font-black transition-all cursor-pointer shadow-sm"
-                          >
-                            {isUploadingEstimate ? (
-                              <><Loader2 size={15} className="animate-spin"/> در حال پردازش اکسل...</>
-                            ) : (
-                              <><Upload size={15}/> <span>بارگذاری فایل اکسل برآورد پیمان</span></>
-                            )}
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => {
-                              handleGenerateScheduleFromEstimates();
-                              setActiveModalTab('wbs_schedule');
-                            }}
-                            className="flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-700 text-white p-3 rounded-xl text-xs font-black transition-all cursor-pointer shadow-sm"
-                          >
-                            <Sparkles size={15}/> <span>تولید خودکار زمان‌بندی WBS از برآورد</span>
-                          </button>
-                        </div>
-                      </div>
-
-                      <input type="file" ref={estimateFileInputRef} onChange={handleEstimateUpload} className="hidden" accept=".xlsx, .xls"/>
-
-                      {estimateUploadSuccessMsg && (
-                        <div className="bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 p-4 rounded-2xl border border-emerald-200 dark:border-emerald-800 flex items-center gap-2 text-xs font-black animate-fadeIn">
-                          <CheckCircle size={18} /> {estimateUploadSuccessMsg}
-                        </div>
-                      )}
-
-                      {/* 4-Card BOQ Financial & Composition Strip */}
-                      {uploadedEstimateItems.length > 0 && (
-                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                          <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-stone-200/80 dark:border-slate-800 shadow-sm flex flex-col justify-between">
-                            <span className="text-[10px] font-black text-stone-500 block">جمع برآورد پایه ({uploadedEstimateItems.length.toLocaleString('fa-IR')} ردیف)</span>
-                            <span className="text-sm font-mono font-black text-stone-900 dark:text-white my-1">
-                              {totalBaseEstimate.toLocaleString('fa-IR')} ریال
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => handleApplyEstimateToInitialBudget(false)}
-                              className="text-[10px] font-black text-amber-700 dark:text-amber-400 hover:underline text-right cursor-pointer"
-                            >
-                              ← ثبت به عنوان مبلغ پایه قرارداد
-                            </button>
-                          </div>
-
-                          <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-stone-200/80 dark:border-slate-800 shadow-sm flex flex-col justify-between">
-                            <div className="flex items-center justify-between">
-                              <span className="text-[10px] font-black text-stone-500">برآورد با ضریب پیمان</span>
-                              <span className="px-2 py-0.5 bg-amber-500/10 text-amber-700 dark:text-amber-300 rounded text-[9px] font-mono font-black">ضریب: {compoundMult}</span>
-                            </div>
-                            <span className="text-sm font-mono font-black text-emerald-700 dark:text-emerald-400 my-1">
-                              {totalWithCoeff.toLocaleString('fa-IR')} ریال
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => handleApplyEstimateToInitialBudget(true)}
-                              className="text-[10px] font-black text-emerald-700 dark:text-emerald-400 hover:underline text-right cursor-pointer"
-                            >
-                              ← ثبت به عنوان مبلغ اولیه پیمان
-                            </button>
-                          </div>
-
-                          <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-stone-200/80 dark:border-slate-800 shadow-sm flex flex-col justify-between">
-                            <div className="flex items-center justify-between">
-                              <span className="text-[10px] font-black text-stone-500">سهم اقلام ستاره‌دار (⭐)</span>
-                              <span className={`px-2 py-0.5 rounded text-[9px] font-mono font-black ${starredPct > 15 ? 'bg-rose-100 text-rose-700' : 'bg-amber-100 text-amber-800'}`}>
-                                {starredPct}٪ از کل
-                              </span>
-                            </div>
-                            <span className="text-xs font-mono font-black text-stone-800 dark:text-slate-100 my-1">
-                              {starredItems.length.toLocaleString('fa-IR')} ردیف | {starredSum.toLocaleString('fa-IR')} ریال
-                            </span>
-                            <span className="text-[9px] font-bold text-stone-400">
-                              پایه فهرست‌بها: {normalItems.length.toLocaleString('fa-IR')} ردیف
-                            </span>
-                          </div>
-
-                          <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-stone-200/80 dark:border-slate-800 shadow-sm flex flex-col justify-between">
-                            <div className="flex items-center justify-between">
-                              <span className="text-[10px] font-black text-stone-500">سهم اقلام فاکتوری (🧾)</span>
-                              <span className="px-2 py-0.5 bg-blue-100 text-blue-800 rounded text-[9px] font-mono font-black">
-                                {invoicePct}٪ از کل
-                              </span>
-                            </div>
-                            <span className="text-xs font-mono font-black text-stone-800 dark:text-slate-100 my-1">
-                              {invoiceItems.length.toLocaleString('fa-IR')} ردیف | {invoiceSum.toLocaleString('fa-IR')} ریال
-                            </span>
-                            <span className="text-[9px] font-bold text-stone-400">
-                              تشخیص هوشمند از کد و شرح ردیف
-                            </span>
-                          </div>
-                        </div>
-                      )}
-
-                      {/* Interactive BOQ Table Section */}
-                      <div className="bg-white dark:bg-slate-900 border border-stone-200/80 dark:border-slate-800 p-5 rounded-3xl space-y-4 shadow-sm">
-                        <div className="flex flex-wrap items-center justify-between gap-3">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            {[
-                              { id: 'ALL', label: `همه ردیف‌ها (${uploadedEstimateItems.length.toLocaleString('fa-IR')})` },
-                              { id: 'NORMAL', label: `پایه فهرست بها (${normalItems.length.toLocaleString('fa-IR')})` },
-                              { id: 'STARRED', label: `ستاره‌دار ⭐ (${starredItems.length.toLocaleString('fa-IR')})` },
-                              { id: 'INVOICE', label: `فاکتوری 🧾 (${invoiceItems.length.toLocaleString('fa-IR')})` },
-                            ].map(tab => (
-                              <button
-                                key={tab.id}
-                                type="button"
-                                onClick={() => setEstimateTypeFilter(tab.id as any)}
-                                className={`px-3 py-1.5 rounded-xl text-[10px] font-black transition-all cursor-pointer ${
-                                  estimateTypeFilter === tab.id
-                                    ? 'bg-stone-900 dark:bg-amber-500 text-white dark:text-stone-950'
-                                    : 'bg-stone-100 dark:bg-slate-800 text-stone-600 dark:text-slate-300 hover:bg-stone-200'
-                                }`}
-                              >
-                                {tab.label}
-                              </button>
-                            ))}
-                          </div>
-
-                          <div className="flex items-center gap-2">
-                            <div className="relative">
-                              <Search size={14} className="absolute right-2.5 top-2.5 text-stone-400" />
-                              <input
-                                type="text"
-                                placeholder="جستجوی کد یا شرح آیتم برآورد..."
-                                value={estimateSearchQuery}
-                                onChange={e => setEstimateSearchQuery(e.target.value)}
-                                className="pr-8 pl-3 py-1.5 bg-[#faf8f4] dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-xl text-xs font-bold outline-none focus:border-amber-500 w-56"
-                              />
-                            </div>
-                            {uploadedEstimateItems.length > 0 && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setUploadedEstimateItems([]);
-                                  setEstimateUploadSuccessMsg(null);
-                                }}
-                                className="p-2 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-xl cursor-pointer"
-                                title="پاکسازی کل برآورد"
-                              >
-                                <Trash2 size={15} />
-                              </button>
-                            )}
-                          </div>
-                        </div>
-
-                        {uploadedEstimateItems.length > 0 ? (
-                          <div className="border border-stone-200/80 dark:border-slate-700 rounded-2xl overflow-hidden max-h-[380px] overflow-y-auto custom-scrollbar">
-                            <table className="w-full text-right text-xs min-w-[900px]">
-                              <thead className="bg-stone-100 dark:bg-slate-800 text-stone-700 dark:text-slate-300 font-black sticky top-0 border-b border-stone-200 dark:border-slate-700 z-10 text-[11px]">
-                                <tr>
-                                  <th className="p-2.5 w-10 text-center">#</th>
-                                  <th className="p-2.5 w-28 font-mono text-center">کد آیتم</th>
-                                  <th className="p-2.5 w-28 text-center">نوع ردیف</th>
-                                  <th className="p-2.5">شرح ردیف متره و برآورد</th>
-                                  <th className="p-2.5 text-center w-20">واحد</th>
-                                  <th className="p-2.5 text-center w-24">مقدار</th>
-                                  <th className="p-2.5 text-left w-32">بهای واحد (ریال)</th>
-                                  <th className="p-2.5 text-left w-36">بهای کل (ریال)</th>
-                                  <th className="p-2.5 text-center w-12">حذف</th>
-                                </tr>
-                              </thead>
-                              <tbody className="divide-y divide-stone-100 dark:divide-slate-800 text-stone-700 dark:text-slate-200 font-bold">
-                                {filteredEstimates.slice(0, 150).map(({ row, idx }) => (
-                                  <tr key={row.id || idx} className="hover:bg-amber-50/20 dark:hover:bg-slate-800/40 transition-colors">
-                                    <td className="p-2 text-center text-stone-400 font-mono text-[10px]">{idx + 1}</td>
-                                    <td className="p-2">
-                                      <input
-                                        type="text"
-                                        value={row.code || ''}
-                                        onChange={e => handleUpdateEstimateItem(idx, 'code', e.target.value)}
-                                        className="w-full px-2 py-1 bg-amber-50/50 dark:bg-slate-800 border border-amber-200/70 dark:border-slate-700 rounded-lg font-mono font-black text-center text-xs"
-                                      />
-                                    </td>
-                                    <td className="p-2">
-                                      <select
-                                        value={row.itemType || 'NORMAL'}
-                                        onChange={e => handleUpdateEstimateItem(idx, 'itemType', e.target.value)}
-                                        className={`w-full px-2 py-1 rounded-lg text-[10px] font-black border ${
-                                          row.itemType === 'STARRED'
-                                            ? 'bg-amber-100 text-amber-900 border-amber-300'
-                                            : row.itemType === 'INVOICE'
-                                              ? 'bg-blue-100 text-blue-900 border-blue-300'
-                                              : 'bg-stone-50 dark:bg-slate-800 text-stone-700 dark:text-slate-200 border-stone-200 dark:border-slate-700'
-                                        }`}
-                                      >
-                                        <option value="NORMAL">پایه فهرست‌بها</option>
-                                        <option value="STARRED">ستاره‌دار ⭐</option>
-                                        <option value="INVOICE">فاکتوری 🧾</option>
-                                      </select>
-                                    </td>
-                                    <td className="p-2">
-                                      <input
-                                        type="text"
-                                        value={row.description || ''}
-                                        onChange={e => handleUpdateEstimateItem(idx, 'description', e.target.value)}
-                                        className="w-full px-2.5 py-1 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-bold"
-                                      />
-                                    </td>
-                                    <td className="p-2">
-                                      <input
-                                        type="text"
-                                        value={row.unit || ''}
-                                        onChange={e => handleUpdateEstimateItem(idx, 'unit', e.target.value)}
-                                        className="w-full px-2 py-1 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-center text-xs"
-                                      />
-                                    </td>
-                                    <td className="p-2">
-                                      <input
-                                        type="number"
-                                        step="any"
-                                        value={row.quantity !== undefined ? row.quantity : 1}
-                                        onChange={e => handleUpdateEstimateItem(idx, 'quantity', Number(e.target.value))}
-                                        className="w-full px-2 py-1 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg font-mono text-center text-xs"
-                                      />
-                                    </td>
-                                    <td className="p-2">
-                                      <input
-                                        type="number"
-                                        step="any"
-                                        value={row.unitPrice !== undefined ? row.unitPrice : 0}
-                                        onChange={e => handleUpdateEstimateItem(idx, 'unitPrice', Number(e.target.value))}
-                                        className="w-full px-2 py-1 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg font-mono text-left text-xs"
-                                      />
-                                    </td>
-                                    <td className="p-2 text-left font-mono font-black text-stone-900 dark:text-white">
-                                      {Number(row.total || 0).toLocaleString('fa-IR')}
-                                    </td>
-                                    <td className="p-2 text-center">
-                                      <button
-                                        type="button"
-                                        onClick={() => handleRemoveEstimateItem(idx)}
-                                        className="p-1 text-rose-500 hover:bg-rose-50 rounded-lg cursor-pointer"
-                                      >
-                                        <Trash2 size={14} />
-                                      </button>
-                                    </td>
-                                  </tr>
-                                ))}
-                              </tbody>
-                            </table>
-                          </div>
-                        ) : (
-                          <p className="text-xs text-stone-400 italic text-center py-8 bg-[#faf8f4] dark:bg-slate-800/40 rounded-2xl border border-dashed border-stone-200 dark:border-slate-700">
-                            هیچ ردیف برآوردی ثبت نشده است. فایل اکسل برآورد را بارگذاری نمایید، یا از تب ۶ (فهارس بها) منتقل کنید، یا دکمه «افزودن دستی ردیف برآورد» را بزنید.
-                          </p>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })()}
-
-                {activeModalTab === 'settings' && <div className="space-y-6 animate-fadeIn text-right" dir="rtl">
-                  <div className="p-4 bg-slate-50 rounded-3xl border border-slate-200 text-right">
-                    <span className="text-xs font-black text-stone-700 block mb-1">⚙️ تنظیمات و تقویم پروژه</span>
-                    <p className="text-[10px] text-slate-400 font-bold">تنظیم پارامترهای پایه‌ای تقویم کاری و زمان کارگاه برای دفتر فنی</p>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-4">
-                    <div>
-                      <label className="text-xs font-black text-stone-600 block mb-1">تقویم کاری استاندارد پروژه (Working Calendar)</label>
-                      <select 
-                        value={formData.calendar || 'تقویم کارگاهی (۶ روزه - ۴۴ ساعت در هفته)'} 
-                        onChange={e => setFormData({...formData, calendar: e.target.value})}
-                        className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-stone-700"
-                      >
-                        <option value="تقویم کارگاهی (۶ روزه - ۴۴ ساعت در هفته)">تقویم کارگاهی استاندارد (شنبه تا پنجشنبه - ۸ ساعت روزانه)</option>
-                        <option value="تقویم کارگاهی فشرده (۶ روزه - ۶۰ ساعت در هفته)">تقویم فشرده کارگاه صنعتی (شنبه تا پنجشنبه - ۱۰ ساعت روزانه)</option>
-                        <option value="تقویم رسمی کشور">تقویم اداری رسمی کل کشور (پنج روز کاری در هفته)</option>
-                        <option value="تقویم نوبتی (شیفت شب و روز)">تقویم نوبتی ۲۴ ساعته (۷ روز هفته - شیفت‌های چرخشی)</option>
-                      </select>
-                    </div>
-
-                    <div>
-                      <label className="text-xs font-black text-stone-600 block mb-1">ساعات کاری استاندار روزانه (ساعت مفید)</label>
-                      <input 
-                        type="number" 
-                        placeholder="8" 
-                        value={(formData.defaultSettings as any)?.dailyHours || 8} 
-                        onChange={e => setFormData({
-                          ...formData, 
-                          defaultSettings: { ...formData.defaultSettings, dailyHours: Number(e.target.value) } as any
-                        })}
-                        className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-stone-700 text-center" 
-                      />
-                    </div>
-                  </div>
-                </div>}
-
-                {activeModalTab === 'notes_attach' && <div className="space-y-6 animate-fadeIn text-right" dir="rtl">
-                  <div className="p-4 bg-[#faf8f4] dark:bg-slate-800/80 rounded-3xl border border-stone-200/70 dark:border-slate-700 text-right">
-                    <span className="text-xs font-black text-stone-800 dark:text-slate-100 block mb-1">📝 آرشیو اسناد رسمی، مکاتبات و لاگ حسابرسی پیمان (Document Archive & Audit Trail)</span>
-                    <p className="text-[10px] text-stone-500 dark:text-slate-400 font-bold">ثبت ابلاغیه‌ها، طبقه‌بندی پیوست‌های قراردادی و مشاهده سوابق حسابرسی تغییرات پیمان با قابلیت چاپ رسمی</p>
-                  </div>
-
-                  {/* Notes Section */}
-                  <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-stone-200/80 dark:border-slate-800 space-y-3 shadow-sm">
-                    <label className="text-xs font-black text-stone-800 dark:text-slate-100 block">💬 ثبت یادداشت، دستور کار یا ابلاغیه جدید</label>
-                    <div className="flex gap-2">
-                      <textarea 
-                        rows={2}
-                        placeholder="متن یادداشت، مصوبه جلسه یا دستور کار قراردادی را وارد کنید..." 
-                        value={newNote} 
-                        onChange={e => setNewNote(e.target.value)} 
-                        className="flex-1 p-3 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold resize-none"
-                      />
-                    </div>
-                    <div className="flex justify-end">
-                      <button 
-                        type="button" 
-                        onClick={handleAddNote} 
-                        className="px-5 py-2 bg-amber-600 text-white rounded-xl text-xs font-black hover:bg-amber-700 transition-all cursor-pointer"
-                      >
-                        ثبت و ذخیره یادداشت
-                      </button>
-                    </div>
-
-                    <div className="border-t border-slate-100 dark:border-slate-800 pt-3 space-y-2 max-h-48 overflow-y-auto">
-                      <span className="text-[10px] font-black text-slate-400 block">یادداشت‌ها و مصوبات ثبت شده پیشین:</span>
-                      {(formData.notesList || []).map((n) => (
-                        <div key={n.id} className="bg-slate-50 dark:bg-slate-800/70 p-3 rounded-xl border border-slate-100 dark:border-slate-700 text-right relative">
-                          <div className="flex justify-between items-center mb-1.5">
-                            <span className="text-[10px] font-black text-amber-700 dark:text-amber-400">{n.author}</span>
-                            <span className="text-[9px] text-slate-400 font-mono font-bold">{n.date}</span>
-                          </div>
-                          <p className="text-xs font-bold text-stone-700 dark:text-slate-200 leading-relaxed">{n.text}</p>
-                          <button 
-                            type="button" 
-                            onClick={() => setFormData(prev => ({ ...prev, notesList: (prev.notesList || []).filter(item => item.id !== n.id) }))}
-                            className="absolute left-2.5 top-2.5 text-slate-300 hover:text-red-500 text-xs font-bold cursor-pointer"
-                          >
-                            حذف
-                          </button>
-                        </div>
-                      ))}
-                      {(formData.notesList || []).length === 0 && <p className="text-[10px] text-slate-400 italic text-center py-2">هیچ یادداشتی ثبت نشده است.</p>}
-                    </div>
-                  </div>
-
-                  {/* Categorized File Upload Section */}
-                  <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-stone-200/80 dark:border-slate-800 space-y-3 shadow-sm">
-                    <label className="text-xs font-black text-stone-800 dark:text-slate-100 block flex items-center gap-1.5">📎 آرشیو طبقه‌بندی‌شده مستندات و پیوست‌های فنی قرارداد (Attachments)</label>
-
-                    <div className="bg-slate-50 dark:bg-slate-800/70 p-4 rounded-2xl border border-slate-200 dark:border-slate-700 space-y-3">
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div>
-                          <label className="text-[10px] font-black text-stone-600 dark:text-slate-300 block mb-1">طبقه‌بندی سند قراردادی</label>
-                          <select
-                            value={attachmentCategory}
-                            onChange={e => setAttachmentCategory(e.target.value as any)}
-                            className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold"
-                          >
-                            <option value="AGREEMENT">موافقت‌نامه، شرایط عمومی و خصوصی پیمان</option>
-                            <option value="BOQ_ESTIMATE">دفترچه فهرست بها، متره و برآورد منضم به پیمان</option>
-                            <option value="WARRANTIES">تصویر تضامین بانکی و بیمه‌نامه‌های پروژه</option>
-                            <option value="DRAWINGS">نقشه‌های ابلاغی، اجرایی و مشخصات فنی</option>
-                            <option value="CORRESPONDENCE">ابلاغیه‌ها، دستورکارها و صورت‌جلسات</option>
-                          </select>
-                        </div>
-                        <div>
-                          <label className="text-[10px] font-black text-stone-600 dark:text-slate-300 block mb-1">شرح و بابت فایل</label>
-                          <input
-                            type="text"
-                            placeholder="مثال: اسکن موافقت‌نامه امضا شده، صورتجلسه تحویل زمین..."
-                            value={attachmentPurpose}
-                            onChange={e => setAttachmentPurpose(e.target.value)}
-                            className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold"
-                          />
-                        </div>
-                      </div>
-                      <input
-                        type="file"
-                        ref={attachmentFileInputRef}
-                        onChange={handleRealFileUpload}
-                        multiple
-                        className="hidden"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => attachmentFileInputRef.current?.click()}
-                        className="w-full p-3 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-black text-xs flex items-center justify-center gap-2 shadow-sm transition-all cursor-pointer"
-                      >
-                        <Upload size={16}/> انتخاب و بارگذاری سند از کامپیوتر
-                      </button>
-                    </div>
-
-                    <div className="border-t border-slate-100 dark:border-slate-800 pt-3 space-y-2">
-                      <span className="text-[10px] font-black text-slate-400 block">اسناد و پیوست‌های ثبت شده پروژه ({(formData.attachmentsList || []).length} سند):</span>
-                      {(formData.attachmentsList || []).map((att: any) => {
-                        const catLabel =
-                          att.category === 'AGREEMENT' ? 'موافقت‌نامه و شرایط پیمان' :
-                          att.category === 'BOQ_ESTIMATE' ? 'دفترچه برآورد و فهرست بها' :
-                          att.category === 'WARRANTIES' ? 'تضامین و بیمه‌نامه‌ها' :
-                          att.category === 'DRAWINGS' ? 'نقشه‌ها و مشخصات فنی' :
-                          att.category === 'CORRESPONDENCE' ? 'ابلاغیه‌ها و صورت‌جلسات' : 'سند فنی پیمان';
-                        return (
-                          <div key={att.id} className="bg-white dark:bg-slate-800 border border-stone-200/80 dark:border-slate-700 p-3 rounded-xl flex items-center justify-between text-xs hover:shadow-sm transition-all">
-                            <div className="flex items-center gap-3">
-                              <FileText size={18} className="text-amber-600 shrink-0" />
-                              <div>
-                                <div className="flex items-center gap-2 flex-wrap">
-                                  <span className="font-black text-stone-800 dark:text-slate-100">{att.name}</span>
-                                  <span className="px-2 py-0.5 rounded-md bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[9px] font-black">{catLabel}</span>
-                                  <span className="text-[9px] text-slate-400 font-bold">({att.size})</span>
-                                </div>
-                                <p className="text-[10px] text-stone-500 dark:text-slate-400 font-bold mt-0.5">📌 بابت / توضیحات: {att.purpose || 'اسناد فنی پیمان'}</p>
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-3">
-                              <span className="text-[9px] text-slate-400 font-mono font-bold">{att.date}</span>
-                              {att.url && (
-                                <a
-                                  href={att.url}
-                                  download={att.name}
-                                  className="px-2 py-1 bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 text-stone-700 dark:text-slate-200 text-[10px] font-black rounded-lg flex items-center gap-1"
-                                >
-                                  <Download size={12}/> دانلود
-                                </a>
-                              )}
-                              <button 
-                                type="button" 
-                                onClick={() => setFormData(p => ({ ...p, attachmentsList: (p.attachmentsList || []).filter((item: any) => item.id !== att.id) }))} 
-                                className="text-red-500 hover:text-red-700 font-bold p-1 hover:bg-red-50 rounded cursor-pointer"
-                              >
-                                حذف
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                      {(formData.attachmentsList || []).length === 0 && <p className="text-[10px] text-slate-400 italic text-center py-2">هیچ فایلی ضمیمه نشده است.</p>}
-                    </div>
-                  </div>
-
-                  {/* Audit Trail Log Section */}
-                  <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-stone-200/80 dark:border-slate-800 space-y-3 shadow-sm">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <label className="text-xs font-black text-stone-800 dark:text-slate-100 flex items-center gap-1.5">
-                        <History size={16} className="text-amber-600" />
-                        لاگ حسابرسی و تاریخچه تغییرات پیمان (Contract Audit Trail)
-                      </label>
-                      <div className="flex items-center gap-2">
-                        <select
-                          value={auditUserFilter}
-                          onChange={e => setAuditUserFilter(e.target.value)}
-                          className="px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-[10px] font-bold"
-                        >
-                          <option value="ALL">همه کاربران</option>
-                          {Array.from(new Set((formData.auditLogsList || []).map(l => l.user))).map(u => (
-                            <option key={u} value={u}>{u}</option>
-                          ))}
-                        </select>
-                        <button
-                          type="button"
-                          onClick={() => handleExportAuditPDF(formData.auditLogsList || [], formData.title || 'پروژه', auditUserFilter)}
-                          className="px-3 py-1.5 bg-stone-900 dark:bg-amber-500 text-white dark:text-stone-950 rounded-xl text-[10px] font-black flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <Printer size={13} /> چاپ گزارش حسابرسی
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="border border-stone-200/80 dark:border-slate-700 rounded-xl overflow-hidden max-h-52 overflow-y-auto">
-                      <table className="w-full text-right text-[10px]">
-                        <thead className="bg-stone-100 dark:bg-slate-800 text-stone-700 dark:text-slate-300 font-black sticky top-0">
-                          <tr>
-                            <th className="p-2.5">کاربر اقدام‌کننده</th>
-                            <th className="p-2.5">نوع عملیات</th>
-                            <th className="p-2.5">شرح دقیق رویداد</th>
-                            <th className="p-2.5 text-left">تاریخ و ساعت</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-stone-100 dark:divide-slate-800 font-bold text-stone-600 dark:text-slate-300">
-                          {(formData.auditLogsList || [])
-                            .filter(l => auditUserFilter === 'ALL' || l.user === auditUserFilter)
-                            .map((log) => (
-                              <tr key={log.id} className="hover:bg-stone-50 dark:hover:bg-slate-800/50">
-                                <td className="p-2.5 font-mono text-stone-800 dark:text-slate-100">{log.user}</td>
-                                <td className="p-2.5">
-                                  <span className="px-2 py-0.5 rounded bg-amber-500/10 text-amber-700 dark:text-amber-300 text-[9px] font-mono">
-                                    {log.action}
-                                  </span>
-                                </td>
-                                <td className="p-2.5">{log.details}</td>
-                                <td className="p-2.5 text-left font-mono text-stone-400">{log.date}</td>
-                              </tr>
-                            ))}
-                          {(formData.auditLogsList || []).length === 0 && (
-                            <tr>
-                              <td colSpan={4} className="p-4 text-center text-stone-400">هیچ لاگ حسابرسی ثبت نشده است.</td>
-                            </tr>
-                          )}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                </div>}
-
-                {activeModalTab === 'technical' && formData.contractType !== 'CBS' && (() => {
-                  const isLumpSum = formData.contractType === 'LUMP_SUM';
-                  const isCostPlus = formData.contractType === 'COST_PLUS';
-
-                  // 1. LUMP-SUM SPECIALIZED WORKBENCH (ضوابط پرداخت سرجمع، تعدیل و کارهای جدید)
-                  if (isLumpSum) {
-                    const ls = formData.lumpSumTerms || {};
-                    const initBudget = Number(formData.initialBudget || 0);
-                    const maxVarPct = ls.maxVariationCeilingPercent !== undefined ? Number(ls.maxVariationCeilingPercent) : 10;
-                    const maxVarAmount = Math.round(initBudget * (maxVarPct / 100));
-                    const wbsList = (formData.wbsScheduleMapping || []) as CbsMappingItem[];
-                    const wbsMainWeight = calculateWbsMainWeightsSum(wbsList);
-                    const wbsMainBudget = calculateWbsMainBudgetSum(wbsList);
-
-                    const updateLumpSumField = (field: string, value: any) => {
-                      setFormData(prev => ({
-                        ...prev,
-                        lumpSumTerms: {
-                          ...(prev.lumpSumTerms || {}),
-                          [field]: value
-                        }
-                      }));
-                    };
-
-                    return (
-                      <div className="space-y-5 animate-fadeIn text-right" dir="rtl">
-                        {/* Executive Banner for Lump-Sum */}
-                        <div className="bg-gradient-to-l from-stone-900 via-stone-800 to-stone-900 text-white p-5 rounded-3xl shadow-sm border border-stone-700 flex flex-wrap items-center justify-between gap-4">
-                          <div className="space-y-1">
-                            <div className="flex items-center gap-2">
-                              <Scale size={18} className="text-amber-400" />
-                              <h4 className="text-sm font-black text-amber-400">
-                                ضوابط مالی، مراحل پرداخت و نحوه محاسبه تغییرات در قرارداد سرجمع (Lump-Sum / EPC)
-                              </h4>
-                            </div>
-                            <p className="text-[11px] text-stone-300 font-bold">
-                              در پیمان سرجمع، پرداخت‌ها بر اساس پیشرفت وزنی بسته‌های کاری (WBS) و تحقق نقاط عطف (Milestones) از مبلغ مقطوع انجام می‌شود.
-                            </p>
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-3">
-                            <div className="bg-white/10 px-4 py-2.5 rounded-2xl border border-white/15 text-center">
-                              <span className="text-[10px] font-bold text-stone-300 block">مبلغ کل مقطوع پیمان</span>
-                              <span className="text-sm font-black font-mono text-amber-400">
-                                {initBudget.toLocaleString('fa-IR')} {formData.currency || 'تومان'}
-                              </span>
-                            </div>
-                            <div className="bg-white/10 px-4 py-2.5 rounded-2xl border border-white/15 text-center">
-                              <span className="text-[10px] font-bold text-stone-300 block">سقف مجاز کارهای جدید ({maxVarPct}٪)</span>
-                              <span className="text-sm font-black font-mono text-emerald-400">
-                                {maxVarAmount.toLocaleString('fa-IR')} {formData.currency || 'تومان'}
-                              </span>
-                            </div>
-                            <div className="bg-white/10 px-4 py-2.5 rounded-2xl border border-white/15 text-center">
-                              <span className="text-[10px] font-bold text-stone-300 block">تراز اوزان WBS سرجمع</span>
-                              <span className={`text-sm font-black font-mono ${Math.abs(wbsMainWeight - 100) <= 0.2 ? 'text-emerald-400' : 'text-amber-300'}`}>
-                                {wbsMainWeight.toLocaleString('fa-IR')}٪
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Section 1: Variation & New Work Valuation Rules */}
-                        <div className="bg-white dark:bg-stone-900 p-5 rounded-3xl border border-stone-200/80 dark:border-stone-700 shadow-sm space-y-4">
-                          <div className="flex items-center justify-between border-b border-stone-100 dark:border-stone-800 pb-3">
-                            <h5 className="text-xs font-black text-stone-800 dark:text-white flex items-center gap-2">
-                              <FileText size={16} className="text-amber-600" />
-                              <span>۱. نحوه قیمت‌گذاری کارهای جدید، اضافات یا حذفیات خارج از شرح خدمات مقطوع</span>
-                            </h5>
-                          </div>
-
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                            <div>
-                              <label className="text-[11px] font-black text-stone-600 dark:text-stone-300 block mb-1.5">
-                                مبنای محاسبه مبالغ تغییرات مقادیر (Variation Valuation Basis)
-                              </label>
-                              <select
-                                value={ls.variationValuationBasis || 'CONTRACT_BREAKDOWN'}
-                                onChange={e => updateLumpSumField('variationValuationBasis', e.target.value)}
-                                className="w-full p-3 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-xl text-xs font-bold text-stone-800 dark:text-white"
-                              >
-                                <option value="CONTRACT_BREAKDOWN">بر اساس جدول تفکیک قیمت مقطوع منضم به پیمان (WBS Breakdown)</option>
-                                <option value="BASE_PRICE_LIST">بر اساس فهرست بهای واحد پایه مرجع با ضریب توافقی</option>
-                                <option value="AGREED_INVOICE">بر اساس اسناد مثبته، استعلام بها و صورت‌جلسه توافقی</option>
-                              </select>
-                            </div>
-
-                            <div>
-                              <label className="text-[11px] font-black text-stone-600 dark:text-stone-300 block mb-1.5">
-                                وضعیت تعدیل آحادبها در قرارداد سرجمع
-                              </label>
-                              <select
-                                value={ls.adjustmentType || 'FIXED_NO_ADJUSTMENT'}
-                                onChange={e => {
-                                  updateLumpSumField('adjustmentType', e.target.value);
-                                  setFormData(prev => ({
-                                    ...prev,
-                                    adjustmentPeriod:
-                                      e.target.value === 'FIXED_NO_ADJUSTMENT'
-                                        ? 'فاقد تعدیل (مقطوع)'
-                                        : e.target.value === 'INDEX_BASED'
-                                          ? 'مشمول تعدیل طبق بخشنامه'
-                                          : 'تعدیل توافقی فرمولی'
-                                  }));
-                                }}
-                                className="w-full p-3 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-xl text-xs font-bold text-stone-800 dark:text-white"
-                              >
-                                <option value="FIXED_NO_ADJUSTMENT">قیمت کاملاً مقطوع و فاقد تعدیل تا پایان مدت پیمان</option>
-                                <option value="INDEX_BASED">مشمول تعدیل طبق شاخص‌های ابلاغی سازمان برنامه و بودجه</option>
-                                <option value="FORMULA_BASED">مشمول تعدیل طبق فرمول اختصاصی شرایط خصوصی پیمان</option>
-                              </select>
-                            </div>
-
-                            <div className="space-y-1.5">
-                              <div className="flex items-center justify-between">
-                                <label className="text-[11px] font-black text-stone-600 dark:text-stone-300 block">
-                                  فهرست بهای مرجع جهت قیمت‌گذاری کارهای جدید احتمالی
-                                </label>
-                                <button
-                                  type="button"
-                                  onClick={() => setActiveModalTab('structure')}
-                                  className="text-[10px] font-black text-amber-700 dark:text-amber-400 hover:underline cursor-pointer"
-                                >
-                                  مدیریت فهارس بهای پایه (تب ۶: {(formData.priceLists || []).length.toLocaleString('fa-IR')} دفترچه) ←
-                                </button>
-                              </div>
-                              <input
-                                type="text"
-                                placeholder="مثال: فهرست بهای واحد پایه رشته ابنیه سال ۱۴۰۳"
-                                value={ls.variationReferencePriceList ?? 'فهرست بهای واحد پایه سال ۱۴۰۳'}
-                                onChange={e => updateLumpSumField('variationReferencePriceList', e.target.value)}
-                                className="w-full p-3 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-xl text-xs font-bold text-stone-800 dark:text-white"
-                              />
-                              {(formData.priceLists || []).length > 0 && (
-                                <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                                  <span className="text-[9px] font-bold text-stone-400">انتخاب سریع از فهارس بارگذاری‌شده در تب ۶:</span>
-                                  {(formData.priceLists || []).map(pl => (
-                                    <button
-                                      key={pl.id}
-                                      type="button"
-                                      onClick={() => updateLumpSumField('variationReferencePriceList', `${pl.title} (سال ${pl.year})`)}
-                                      className="px-2 py-0.5 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 rounded-lg text-[9px] font-black cursor-pointer"
-                                    >
-                                      {pl.title} ({pl.year})
-                                    </button>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
-
-                            <div className="grid grid-cols-2 gap-3">
-                              <div>
-                                <label className="text-[11px] font-black text-stone-600 dark:text-stone-300 block mb-1.5">
-                                  پلوس/مینوس کارهای جدید (٪)
-                                </label>
-                                <input
-                                  type="number"
-                                  step="0.5"
-                                  value={ls.variationPlusMinusPercent ?? 0}
-                                  onChange={e => updateLumpSumField('variationPlusMinusPercent', Number(e.target.value))}
-                                  className="w-full p-3 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-xl text-xs font-mono font-black text-center text-stone-800 dark:text-white"
-                                />
-                              </div>
-                              <div>
-                                <label className="text-[11px] font-black text-stone-600 dark:text-stone-300 block mb-1.5">
-                                  سقف مجاز تغییرات مقادیر (٪)
-                                </label>
-                                <input
-                                  type="number"
-                                  step="1"
-                                  value={ls.maxVariationCeilingPercent ?? 10}
-                                  onChange={e => updateLumpSumField('maxVariationCeilingPercent', Number(e.target.value))}
-                                  className="w-full p-3 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-xl text-xs font-mono font-black text-center text-stone-800 dark:text-white"
-                                />
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Section 2: Milestone Payment Policy & WBS Alignment */}
-                        <div className="bg-white dark:bg-stone-900 p-5 rounded-3xl border border-stone-200/80 dark:border-stone-700 shadow-sm space-y-4">
-                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-100 dark:border-stone-800 pb-3">
-                            <h5 className="text-xs font-black text-stone-800 dark:text-white flex items-center gap-2">
-                              <CheckCircle2 size={16} className="text-emerald-600" />
-                              <span>۲. ضوابط آزادسازی مراحل پرداخت (Milestones) و تراز با جدول WBS</span>
-                            </h5>
-                            <div className="flex items-center gap-2">
-                              {initBudget > 0 && wbsList.length > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={handleScaleWbsToContractBudget}
-                                  className="px-3 py-1.5 bg-purple-50 dark:bg-purple-950/40 hover:bg-purple-100 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800 rounded-xl text-[10px] font-black cursor-pointer"
-                                >
-                                  توزیع خودکار مبلغ مقطوع پیمان روی ردیف‌های WBS (تب ۵)
-                                </button>
-                              )}
-                            </div>
-                          </div>
-
-                          <div>
-                            <label className="text-[11px] font-black text-stone-600 dark:text-stone-300 block mb-1.5">
-                              دستورالعمل تایید پیشرفت فیزیکی و پرداخت مراحل سرجمع (Milestone Payment Policy)
-                            </label>
-                            <textarea
-                              rows={3}
-                              value={ls.milestonePaymentPolicy ?? ''}
-                              onChange={e => updateLumpSumField('milestonePaymentPolicy', e.target.value)}
-                              placeholder="شرایط تایید هر مرحله کاری، مدارک مورد نیاز برای آزادسازی وجه هر مایلستون و نحوه تایید مهندس مشاور..."
-                              className="w-full p-3 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-2xl text-xs font-bold text-stone-800 dark:text-white resize-none leading-relaxed"
-                            />
-                          </div>
-
-                          <div className="bg-stone-50 dark:bg-stone-800/60 p-3.5 rounded-2xl border border-stone-200/70 dark:border-stone-700 flex flex-wrap items-center justify-between gap-2 text-xs font-bold">
-                            <span className="text-stone-600 dark:text-stone-300">
-                              جمع مبالغ بسته‌های کاری تعریف‌شده در تب ۵: <strong className="font-mono text-stone-900 dark:text-white">{wbsMainBudget.toLocaleString('fa-IR')} {formData.currency || 'تومان'}</strong>
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => setActiveModalTab('wbs_schedule')}
-                              className="text-amber-700 dark:text-amber-400 font-black hover:underline cursor-pointer"
-                            >
-                              مشاهده و ویرایش جدول مراحل پرداخت در تب ۵ ←
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  }
-
-                  // 2. COST-PLUS / MANAGEMENT CONTRACTING WORKBENCH (حق‌الزحمه مدیریت پیمان و تنخواه‌گردان)
-                  if (isCostPlus) {
-                    const cp = formData.costPlusTerms || {};
-                    const cpSummary = getCostPlusSummary(formData);
-
-                    const updateCostPlusField = (field: string, value: any) => {
-                      setFormData(prev => ({
-                        ...prev,
-                        costPlusTerms: {
-                          ...(prev.costPlusTerms || {}),
-                          [field]: value
-                        }
-                      }));
-                    };
-
-                    return (
-                      <div className="space-y-5 animate-fadeIn text-right" dir="rtl">
-                        {/* Live Cost-Plus Executive Calculator Banner */}
-                        <div className="bg-gradient-to-l from-stone-900 via-stone-800 to-stone-900 text-white p-5 rounded-3xl shadow-sm border border-stone-700 flex flex-wrap items-center justify-between gap-4">
-                          <div className="space-y-1">
-                            <div className="flex items-center gap-2">
-                              <Percent size={18} className="text-amber-400" />
-                              <h4 className="text-sm font-black text-amber-400">
-                                محاسبه‌گر زنده حق‌الزحمه مدیریت پیمان و سقف تعهد کارفرما (Cost-Plus / MC)
-                              </h4>
-                            </div>
-                            <p className="text-[11px] text-stone-300 font-bold">
-                              محاسبه خودکار سهم حق‌الزحمه مدیریت پیمانکار بر اساس برآورد هزینه‌های مستقیم اجرایی (Target Cost)
-                            </p>
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-3">
-                            <div className="bg-white/10 px-4 py-2.5 rounded-2xl border border-white/15 text-center">
-                              <span className="text-[10px] font-bold text-stone-300 block">برآورد هزینه مستقیم (Cost)</span>
-                              <span className="text-sm font-black font-mono text-white">
-                                {cpSummary.directCost.toLocaleString('fa-IR')}
-                              </span>
-                            </div>
-                            <div className="bg-white/10 px-4 py-2.5 rounded-2xl border border-white/15 text-center">
-                              <span className="text-[10px] font-bold text-stone-300 block">حق‌الزحمه مدیریت ({cpSummary.effectiveFeePct}٪)</span>
-                              <span className="text-sm font-black font-mono text-amber-400">
-                                + {cpSummary.totalFeeAmount.toLocaleString('fa-IR')}
-                              </span>
-                            </div>
-                            <div className="bg-emerald-500/20 px-4 py-2.5 rounded-2xl border border-emerald-400/30 text-center">
-                              <span className="text-[10px] font-bold text-emerald-200 block">سقف کل تعهد کارفرما (Cost + Fee)</span>
-                              <span className="text-sm font-black font-mono text-emerald-300">
-                                {cpSummary.totalEmployerCeiling.toLocaleString('fa-IR')} {formData.currency || 'تومان'}
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Section 1: Management Fee Structure */}
-                        <div className="bg-white dark:bg-stone-900 p-5 rounded-3xl border border-stone-200/80 dark:border-stone-700 shadow-sm space-y-4">
-                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-100 dark:border-stone-800 pb-3">
-                            <h5 className="text-xs font-black text-stone-800 dark:text-white flex items-center gap-2">
-                              <Award size={16} className="text-amber-600" />
-                              <span>۱. ساختار و نرخ‌های حق‌الزحمه مدیریت پیمان (Management Fee Model)</span>
-                            </h5>
-                            {cpSummary.totalEmployerCeiling > 0 && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setFormData(prev => ({
-                                    ...prev,
-                                    baseBudget: cpSummary.directCost,
-                                    initialBudget: cpSummary.totalEmployerCeiling
-                                  }));
-                                  setCbsUploadSuccessMsg(`سقف کل تعهد کارفرما (${cpSummary.totalEmployerCeiling.toLocaleString('fa-IR')}) در مبلغ اولیه پیمان ثبت گردید.`);
-                                }}
-                                className="px-3 py-1.5 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 rounded-xl text-[10px] font-black cursor-pointer"
-                              >
-                                ثبت سقف کل (هزینه + حق‌الزحمه) در مبلغ اولیه قرارداد
-                              </button>
-                            )}
-                          </div>
-
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                            <div>
-                              <label className="text-[11px] font-black text-stone-600 dark:text-stone-300 block mb-1.5">
-                                روش محاسبه حق‌الزحمه مدیر پیمان
-                              </label>
-                              <select
-                                value={cp.feeModel || 'FLAT_PERCENT'}
-                                onChange={e => updateCostPlusField('feeModel', e.target.value)}
-                                className="w-full p-3 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-xl text-xs font-bold text-stone-800 dark:text-white"
-                              >
-                                <option value="FLAT_PERCENT">نرخ درصدی ثابت روی کل هزینه‌های مستقیم (Flat Percentage Fee)</option>
-                                <option value="TIERED_BY_CATEGORY">نرخ درصدی تفکیکی بر اساس ماهیت هزینه (مصالح / دستمزد / ماشین‌آلات)</option>
-                                <option value="FIXED_FEE_PLUS_PERCENT">ترکیبی: حق‌الزحمه ثابت ماهیانه + درصد از هزینه‌های اجرایی</option>
-                              </select>
-                            </div>
-
-                            <div>
-                              <label className="text-[11px] font-black text-stone-600 dark:text-stone-300 block mb-1.5">
-                                درصد پایه حق‌الزحمه مدیریت پیمان (٪)
-                              </label>
-                              <input
-                                type="number"
-                                step="0.5"
-                                value={cp.baseManagementFeePercent ?? 12}
-                                onChange={e => updateCostPlusField('baseManagementFeePercent', Number(e.target.value))}
-                                className="w-full p-3 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-xl text-sm font-mono font-black text-center text-stone-900 dark:text-white"
-                              />
-                            </div>
-                          </div>
-
-                          {cp.feeModel === 'TIERED_BY_CATEGORY' && (
-                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 bg-stone-50/80 dark:bg-stone-800/50 p-4 rounded-2xl border border-stone-200/70 dark:border-stone-700">
-                              <div>
-                                <label className="text-[10px] font-black text-stone-600 dark:text-stone-300 block mb-1">
-                                  حق‌الزحمه خرید مصالح و تجهیزات (٪)
-                                </label>
-                                <input
-                                  type="number"
-                                  step="0.5"
-                                  value={cp.materialsFeePercent ?? 8}
-                                  onChange={e => updateCostPlusField('materialsFeePercent', Number(e.target.value))}
-                                  className="w-full p-2.5 bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-xl text-xs font-mono font-black text-center"
-                                />
-                              </div>
-                              <div>
-                                <label className="text-[10px] font-black text-stone-600 dark:text-stone-300 block mb-1">
-                                  حق‌الزحمه دستمزد و پیمانکاران جزء (٪)
-                                </label>
-                                <input
-                                  type="number"
-                                  step="0.5"
-                                  value={cp.laborSubcontractorFeePercent ?? 15}
-                                  onChange={e => updateCostPlusField('laborSubcontractorFeePercent', Number(e.target.value))}
-                                  className="w-full p-2.5 bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-xl text-xs font-mono font-black text-center"
-                                />
-                              </div>
-                              <div>
-                                <label className="text-[10px] font-black text-stone-600 dark:text-stone-300 block mb-1">
-                                  حق‌الزحمه ماشین‌آلات و تجهیز کارگاه (٪)
-                                </label>
-                                <input
-                                  type="number"
-                                  step="0.5"
-                                  value={cp.machineryEquipmentFeePercent ?? 10}
-                                  onChange={e => updateCostPlusField('machineryEquipmentFeePercent', Number(e.target.value))}
-                                  className="w-full p-2.5 bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-xl text-xs font-mono font-black text-center"
-                                />
-                              </div>
-                            </div>
-                          )}
-
-                          {cp.feeModel === 'FIXED_FEE_PLUS_PERCENT' && (
-                            <div className="bg-stone-50/80 dark:bg-stone-800/50 p-4 rounded-2xl border border-stone-200/70 dark:border-stone-700 flex flex-wrap items-center justify-between gap-4">
-                              <div className="flex-1 min-w-[220px]">
-                                <label className="text-[11px] font-black text-stone-600 dark:text-stone-300 block mb-1">
-                                  مبلغ ثابت ماهیانه مدیریت کارگاه ({formData.currency || 'تومان'} در ماه)
-                                </label>
-                                <input
-                                  type="number"
-                                  step="any"
-                                  value={cp.fixedMonthlyFeeAmount ?? 0}
-                                  onChange={e => updateCostPlusField('fixedMonthlyFeeAmount', Number(e.target.value))}
-                                  className="w-full p-2.5 bg-white dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-xl text-xs font-mono font-black text-center"
-                                />
-                              </div>
-                              <div className="text-xs font-bold text-stone-500 dark:text-stone-300">
-                                مدت تقریبی پیمان: <strong className="font-mono">{cpSummary.approxMonths} ماه</strong> · جمع حق‌الزحمه ثابت دوره: <strong className="font-mono text-indigo-700 dark:text-indigo-300">{cpSummary.fixedMonthlyFee.toLocaleString('fa-IR')} {formData.currency || 'تومان'}</strong>
-                              </div>
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Section 2: Revolving Imprest Fund & Reimbursable Costs Policy */}
-                        <div className="bg-white dark:bg-stone-900 p-5 rounded-3xl border border-stone-200/80 dark:border-stone-700 shadow-sm space-y-4">
-                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-stone-100 dark:border-stone-800 pb-3">
-                            <h5 className="text-xs font-black text-stone-800 dark:text-white flex items-center gap-2">
-                              <DollarSign size={16} className="text-emerald-600" />
-                              <span>۲. تنخواه‌گردان کارگاهی (Revolving Imprest Fund) و تفکیک هزینه‌های قابل قبول</span>
-                            </h5>
-                            {cpSummary.directCost > 0 && (
-                              <button
-                                type="button"
-                                onClick={() => updateCostPlusField('revolvingFundAmount', Math.round(cpSummary.directCost * 0.1))}
-                                className="px-3 py-1 bg-amber-50 dark:bg-stone-800 hover:bg-amber-100 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-stone-700 rounded-xl text-[10px] font-black cursor-pointer"
-                              >
-                                تنظیم خودکار تنخواه معادل ۱۰٪ برآورد هزینه مستقیم
-                              </button>
-                            )}
-                          </div>
-
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                            <div>
-                              <label className="text-[11px] font-black text-stone-600 dark:text-stone-300 block mb-1.5">
-                                سقف مبلغ تنخواه‌گردان اولیه کارفرما ({formData.currency || 'تومان'})
-                              </label>
-                              <input
-                                type="number"
-                                step="any"
-                                value={cp.revolvingFundAmount ?? 0}
-                                onChange={e => updateCostPlusField('revolvingFundAmount', Number(e.target.value))}
-                                className="w-full p-3 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-xl text-xs font-mono font-black text-center"
-                              />
-                            </div>
-                            <div>
-                              <label className="text-[11px] font-black text-stone-600 dark:text-stone-300 block mb-1.5">
-                                حد نصاب تسویه اسناد مثبته و شارژ مجدد تنخواه (٪ مصرف)
-                              </label>
-                              <input
-                                type="number"
-                                step="5"
-                                value={cp.revolvingFundReplenishPercent ?? 70}
-                                onChange={e => updateCostPlusField('revolvingFundReplenishPercent', Number(e.target.value))}
-                                className="w-full p-3 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-xl text-xs font-mono font-black text-center"
-                              />
-                            </div>
-                          </div>
-
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
-                            <div>
-                              <label className="text-[11px] font-black text-emerald-700 dark:text-emerald-400 block mb-1.5">
-                                ✓ شرح هزینه‌های مستقیم قابل قبول کارفرما (Reimbursable Costs)
-                              </label>
-                              <textarea
-                                rows={3}
-                                value={cp.reimbursableCostsPolicy ?? ''}
-                                onChange={e => updateCostPlusField('reimbursableCostsPolicy', e.target.value)}
-                                className="w-full p-3 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-2xl text-xs font-bold text-stone-800 dark:text-white resize-none leading-relaxed"
-                              />
-                            </div>
-                            <div>
-                              <label className="text-[11px] font-black text-rose-700 dark:text-rose-400 block mb-1.5">
-                                ✕ شرح هزینه‌های تعهدی پیمانکار / غیرقابل پرداخت از تنخواه (Non-Reimbursable)
-                              </label>
-                              <textarea
-                                rows={3}
-                                value={cp.nonReimbursableCostsPolicy ?? ''}
-                                onChange={e => updateCostPlusField('nonReimbursableCostsPolicy', e.target.value)}
-                                className="w-full p-3 bg-stone-50 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 rounded-2xl text-xs font-bold text-stone-800 dark:text-white resize-none leading-relaxed"
-                              />
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  }
-
-                  // 3. UNIT-PRICE CONTRACT WORKBENCH (ضرایب ۵گانه فهرست بهایی)
-                  const compoundMultiplier = getCompoundContractCoefficient(formData);
-                  const plusMinusPercent = ((compoundMultiplier - 1) * 100);
-                  const baseEstimateSum = (uploadedEstimateItems || []).reduce((s: number, it: any) => s + (Number(it.total) || (Number(it.quantity || 0) * Number(it.unitPrice || 0))), 0);
-                  const adjustedEstimateSum = Math.round(baseEstimateSum * compoundMultiplier);
-
-                  return (
-                    <div className="space-y-6 animate-fadeIn">
-                      {/* Live Compound Coefficient Summary Card */}
-                      <div className="bg-gradient-to-l from-stone-900 via-stone-800 to-stone-900 text-white p-5 rounded-2xl shadow-lg border border-stone-700 flex flex-wrap items-center justify-between gap-4">
-                        <div className="space-y-1">
-                          <div className="flex items-center gap-2">
-                            <Percent size={18} className="text-amber-400" />
-                            <h4 className="text-sm font-black text-amber-400">محاسبه‌گر زنده ضریب ترکیبی پیمان (Compound Contract Multiplier)</h4>
-                          </div>
-                          <p className="text-[11px] text-stone-300 font-bold">
-                            حاصل‌ضرب زنجیره‌ای ضرایب منطقه‌ای، بالاسری، پیمانکار (پلوس/مینوس)، تجهیز کارگاه و ضرایب کلی پیمان
-                          </p>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-4">
-                          <div className="bg-white/10 backdrop-blur px-4 py-2.5 rounded-xl border border-white/15 text-center">
-                            <span className="text-[10px] font-bold text-stone-300 block">ضریب ترکیبی نهایی</span>
-                            <span className="text-xl font-black font-mono text-amber-400" dir="ltr">{compoundMultiplier.toFixed(4)}</span>
-                          </div>
-                          <div className="bg-white/10 backdrop-blur px-4 py-2.5 rounded-xl border border-white/15 text-center">
-                            <span className="text-[10px] font-bold text-stone-300 block">پلوس / مینوس کل پیمان</span>
-                            <span className={`text-base font-black font-mono ${plusMinusPercent >= 0 ? 'text-emerald-400' : 'text-rose-400'}`} dir="ltr">
-                              {plusMinusPercent >= 0 ? `+${plusMinusPercent.toFixed(2)}%` : `${plusMinusPercent.toFixed(2)}%`}
-                            </span>
-                          </div>
-                          {baseEstimateSum > 0 && (
-                            <div className="bg-emerald-500/15 px-4 py-2.5 rounded-xl border border-emerald-400/30 text-center">
-                              <span className="text-[10px] font-bold text-emerald-200 block">برآورد پایه × ضریب ترکیبی</span>
-                              <span className="text-sm font-black font-mono text-emerald-300">{adjustedEstimateSum.toLocaleString()} {formData.currency || 'تومان'}</span>
-                            </div>
-                          )}
-                        </div>
-                      </div>
-
-                      {/* Fixed 5 Standard Coefficients */}
-                      <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-stone-200/80 dark:border-slate-800 shadow-sm space-y-4">
-                        <div className="flex items-center justify-between">
-                          <h4 className="font-black text-xs text-stone-800 dark:text-slate-100 flex items-center gap-2">
-                            <Percent size={15} className="text-amber-600" />
-                            ضرایب ۵گانه استاندارد پیمان (ضرایب شناسنامه فهرست‌بهایی)
-                          </h4>
-                          <button
-                            type="button"
-                            onClick={() => setFormData({
-                              ...formData,
-                              coefficients: {
-                                ...(formData.coefficients || { generalCoefficients: [], chapterCoefficients: [] }),
-                                regional: 1,
-                                overhead: 1.3,
-                                contractor: 1,
-                                equipment: 1.04,
-                                others: 1,
-                              }
-                            })}
-                            className="px-3 py-1 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 rounded-lg text-[10px] font-black cursor-pointer"
-                          >
-                            اعمال پیش‌فرض استاندارد سازمان برنامه (بالاسری 1.30 / تجهیز 1.04)
-                          </button>
-                        </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-                          {FIXED_COEFFICIENT_DESCRIPTORS.map(d => (
-                            <div key={d.key} className="bg-stone-50 dark:bg-slate-800/80 p-3.5 rounded-xl border border-stone-200/70 dark:border-slate-700">
-                              <label className="text-[11px] font-black text-stone-600 dark:text-slate-300 block mb-1.5">{d.label}</label>
-                              <input
-                                type="number"
-                                step="0.001"
-                                value={(formData.coefficients as any)?.[d.key] ?? 1}
-                                onChange={e => setFormData({
-                                  ...formData,
-                                  coefficients: {
-                                    ...formData.coefficients!,
-                                    [d.key]: Number(e.target.value)
-                                  }
-                                })}
-                                className="w-full bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 p-2 rounded-lg text-center font-black font-mono text-sm text-stone-800 dark:text-white focus:border-amber-500 outline-none"
-                              />
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-
-                      {/* General & Chapter Coefficients */}
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                        <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-stone-200/80 dark:border-slate-800 shadow-sm space-y-3">
-                          <div className="flex items-center justify-between">
-                            <h4 className="font-black text-xs text-stone-800 dark:text-slate-100">ضرایب کلی سفارشی (صعوبت، ارتفاع، طبقات و...)</h4>
-                            <button
-                              type="button"
-                              onClick={() => addCoeff('general')}
-                              className="px-2.5 py-1 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 rounded-lg text-[10px] font-black cursor-pointer"
-                            >
-                              + افزودن ضریب کلی
-                            </button>
-                          </div>
-                          {(formData.coefficients?.generalCoefficients || []).length === 0 ? (
-                            <p className="text-[11px] text-stone-400 font-bold text-center py-4">ضریب کلی اضافه‌ای ثبت نشده است.</p>
-                          ) : (
-                            (formData.coefficients?.generalCoefficients || []).map((gc, i) => (
-                              <div key={gc.id} className="flex items-center gap-2">
-                                <input
-                                  placeholder="عنوان ضریب (مثلاً ضریب طبقات)"
-                                  value={gc.name}
-                                  onChange={e => handleCoeffChange('general', i, 'name', e.target.value)}
-                                  className="w-full p-2 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-bold"
-                                />
-                                <input
-                                  type="number"
-                                  step="0.001"
-                                  value={gc.value}
-                                  onChange={e => handleCoeffChange('general', i, 'value', Number(e.target.value))}
-                                  className="w-28 p-2 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-center font-mono font-black text-xs"
-                                />
-                                <button type="button" onClick={() => removeCoeff('general', gc.id)} className="p-2 text-red-500 hover:bg-red-50 rounded-lg cursor-pointer">
-                                  <Trash2 size={15} />
-                                </button>
-                              </div>
-                            ))
-                          )}
-                        </div>
-
-                        <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-stone-200/80 dark:border-slate-800 shadow-sm space-y-3">
-                          <div className="flex items-center justify-between">
-                            <h4 className="font-black text-xs text-stone-800 dark:text-slate-100">ضرایب اختصاصی فصول فهرست بها</h4>
-                            <button
-                              type="button"
-                              onClick={() => addCoeff('chapter')}
-                              className="px-2.5 py-1 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 rounded-lg text-[10px] font-black cursor-pointer"
-                            >
-                              + افزودن ضریب فصلی
-                            </button>
-                          </div>
-                          {(formData.coefficients?.chapterCoefficients || []).length === 0 ? (
-                            <p className="text-[11px] text-stone-400 font-bold text-center py-4">ضریب فصلی ثبت نشده است.</p>
-                          ) : (
-                            (formData.coefficients?.chapterCoefficients || []).map((cc, i) => (
-                              <div key={cc.id} className="flex items-center gap-2">
-                                <input
-                                  placeholder="کد یا عنوان فصل (مثلاً فصل ۰۲ بتن‌ریزی)"
-                                  value={cc.chapterCode}
-                                  onChange={e => handleCoeffChange('chapter', i, 'chapterCode', e.target.value)}
-                                  className="w-full p-2 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-bold"
-                                />
-                                <input
-                                  type="number"
-                                  step="0.001"
-                                  value={cc.multiplier}
-                                  onChange={e => handleCoeffChange('chapter', i, 'multiplier', Number(e.target.value))}
-                                  className="w-28 p-2 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-center font-mono font-black text-xs"
-                                />
-                                <button type="button" onClick={() => removeCoeff('chapter', cc.id)} className="p-2 text-red-500 hover:bg-red-50 rounded-lg cursor-pointer">
-                                  <Trash2 size={15} />
-                                </button>
-                              </div>
-                            ))
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })()}
-
-              </form>
-            </div>
-
-            <div className="p-5 sm:p-6 flex flex-wrap items-center justify-between gap-4 border-t border-stone-200 dark:border-slate-800 bg-[#faf8f4] dark:bg-slate-800/60 rounded-b-[2.5rem]">
-              <div className="flex items-center gap-2">
-                {editingProject && (
-                  <button
-                    type="button"
-                    onClick={() => handlePrintProjectContractSummary(formData)}
-                    className="px-4 py-2.5 bg-white dark:bg-slate-800 hover:bg-stone-100 text-stone-700 dark:text-slate-200 border border-stone-200 dark:border-slate-700 font-black text-xs rounded-xl flex items-center gap-2 transition-all cursor-pointer"
-                  >
-                    <Printer size={15} />
-                    <span>چاپ شناسنامه رسمی پیمان (A4)</span>
-                  </button>
-                )}
-              </div>
-              <div className="flex items-center gap-3">
-                <button type="button" onClick={() => setIsModalOpen(false)} className="px-6 py-3 text-stone-600 dark:text-slate-300 font-bold text-xs rounded-xl hover:bg-stone-200/70 dark:hover:bg-slate-700 transition-all cursor-pointer">انصراف</button>
-                <button type="submit" onClick={handleSubmit} className="px-8 py-3 bg-gradient-to-l from-amber-500 to-amber-600 hover:from-amber-600 hover:to-amber-700 text-stone-950 font-black text-xs rounded-xl shadow-lg shadow-amber-500/20 active:scale-95 transition-all cursor-pointer">
-                  <div className="flex items-center gap-2">
-                    <Save size={17}/> {editingProject ? 'ذخیره تغییرات و همگام‌سازی' : 'ثبت نهایی قرارداد جدید'}
-                  </div>
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+          <Contract360Drawer
+            project={activeDrawerProj}
+            fin={fin}
+            tm={tm}
+            isSystemAdmin={isSystemAdmin}
+            canCreate={canCreate}
+            changeRequests={changeRequests}
+            auditRecords={auditRecords}
+            normalizeCurrencyUnit={normalizeCurrencyUnit}
+            getContractTypeLabel={getContractTypeLabel}
+            getContractStatusMeta={getContractStatusMeta}
+            getWarrantyStatusInfo={getWarrantyStatusInfo}
+            resolveParticipatingOrgs={(proj) => SystemAdminService.resolveProjectParticipatingOrgs(proj)}
+            onClose={() => setDrawer360ProjectId(null)}
+            onEditProject={(proj) => handleOpenModal(proj)}
+            onPrintProject={(proj) => handlePrintProjectContractSummary(proj)}
+            onExportBackup={isSystemAdmin ? (proj) => handleExportSingleContractBackup(proj) : undefined}
+          />
         );
       })()}
 
-      {isDeleteModalOpen && (
-         <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-stone-950/60 backdrop-blur-md animate-fadeIn">
-            <div className="bg-white rounded-3xl shadow-2xl p-8 max-w-sm text-center">
-               <div className="w-16 h-16 bg-red-50 text-red-500 rounded-full mx-auto flex items-center justify-center mb-4"><AlertTriangle size={32}/></div>
-               <h3 className="text-lg font-black text-stone-900">حذف پروژه</h3>
-               <p className="text-sm text-stone-500 mt-2">آیا از حذف این پروژه اطمینان دارید؟</p>
-               <div className="flex gap-4 mt-6">
-                  <button onClick={() => setIsDeleteModalOpen(false)} className="flex-1 py-3 rounded-xl bg-slate-100 text-stone-700 font-bold">انصراف</button>
-                  <button onClick={handleDelete} className="flex-1 py-3 rounded-xl bg-red-600 text-white font-bold">تایید و حذف</button>
-               </div>
-            </div>
-         </div>
+      {archiveModalProject && (
+        <ContractArchiveModal
+          project={archiveModalProject}
+          previousStatusLabel={getContractStatusMeta(archiveModalProject.previousStatus || 'ACTIVE').label}
+          isRequestMode={!isSystemAdmin}
+          onClose={() => setArchiveModalProject(null)}
+          onConfirm={(reason) => handleConfirmArchiveToggle(archiveModalProject, reason)}
+        />
       )}
+
+      {pendingEditRequestDraft && (
+        <ContractEditRequestModal
+          project={pendingEditRequestDraft.liveProject}
+          diffs={pendingEditRequestDraft.diffs}
+          onClose={() => setPendingEditRequestDraft(null)}
+          onSubmitRequest={handleSubmitEditChangeRequest}
+        />
+      )}
+
+      {adminPasswordGate && (
+        <AdminPasswordGateModal
+          title={adminPasswordGate.title}
+          description={adminPasswordGate.description}
+          actionLabel={adminPasswordGate.actionLabel}
+          actionContext={adminPasswordGate.actionContext}
+          tone={adminPasswordGate.tone}
+          onClose={() => setAdminPasswordGate(null)}
+          onVerified={adminPasswordGate.onVerified}
+        />
+      )}
+
+      {isSystemAdmin && isBackupImportModalOpen && (
+        <ContractBackupImportModal
+          onClose={() => setIsBackupImportModalOpen(false)}
+          onImported={handleContractBackupImported}
+        />
+      )}
+
+      {isDeleteModalOpen && projectToDelete && (() => {
+        const targetProject = projects.find(p => String(p.id) === String(projectToDelete));
+        if (!targetProject) return null;
+        const depSummary = getProjectDependencySummary(targetProject.id);
+        return (
+          <ContractSafeDeleteModal
+            project={targetProject}
+            depSummary={depSummary}
+            isSystemAdmin={isSystemAdmin}
+            confirmInput={deleteConfirmInput}
+            onConfirmInputChange={setDeleteConfirmInput}
+            onClose={() => {
+              setIsDeleteModalOpen(false);
+              setProjectToDelete(null);
+              setDeleteConfirmInput('');
+            }}
+            onArchiveInstead={() => {
+              setIsDeleteModalOpen(false);
+              setProjectToDelete(null);
+              setDeleteConfirmInput('');
+              setArchiveModalProject(targetProject);
+            }}
+            onEditInstead={() => {
+              setIsDeleteModalOpen(false);
+              setProjectToDelete(null);
+              setDeleteConfirmInput('');
+              handleOpenModal(targetProject);
+            }}
+            onConfirmDelete={handleDelete}
+          />
+        );
+      })()}
 
       {isClearWbsModalOpen && (
         <div className="fixed inset-0 z-[80] flex items-center justify-center p-4 bg-stone-950/60 backdrop-blur-md animate-fadeIn" dir="rtl">
@@ -10806,82 +6529,13 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
         </div>
       )}
 
-      {/* A4 Official Contract Datasheet Preview & Direct Print / Export Modal */}
-      {datasheetPreviewProject && (() => {
-        const p = datasheetPreviewProject;
-        const parts = buildContractDatasheetReportParts(p, 'portrait');
-
-        return (
-          <div className="fixed inset-0 z-[120] flex items-center justify-center p-2 sm:p-6 bg-stone-950/75 backdrop-blur-md animate-fadeIn datasheet-print-modal-backdrop" dir="rtl">
-            <div className="bg-stone-100 dark:bg-slate-900 w-full max-w-5xl max-h-[95vh] rounded-3xl shadow-2xl border border-stone-300 dark:border-slate-700 flex flex-col overflow-hidden">
-              {/* Top Action Toolbar with Prominent Automatic Print Button */}
-              <div className="bg-stone-900 text-white px-5 py-4 flex flex-wrap items-center justify-between gap-3 border-b border-stone-700 no-print-datasheet">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-amber-500 text-stone-950 flex items-center justify-center font-black shadow">
-                    <Printer size={20} />
-                  </div>
-                  <div>
-                    <h3 className="text-sm sm:text-base font-black text-white flex items-center gap-2">
-                      شناسنامه رسمی و خلاصه مدیریتی پیمان (فرمت استاندارد A4)
-                    </h3>
-                    <p className="text-[11px] text-stone-300 font-bold">
-                      {p.title || 'پروژه'} — شماره پیمان: {p.contractNumber || `PRJ-${p.id}`}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <OfficialPdfDownloadButton
-                    payload={parts}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs sm:text-sm font-black shadow-lg shadow-emerald-600/25 cursor-pointer transition-all active:scale-95 disabled:opacity-40"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => handleExecuteDirectPrint(p)}
-                    className="px-5 py-2.5 bg-amber-500 hover:bg-amber-400 text-stone-950 rounded-xl text-xs sm:text-sm font-black flex items-center gap-2 shadow-lg shadow-amber-500/25 cursor-pointer transition-all active:scale-95"
-                  >
-                    <Printer size={17} />
-                    <span>چاپ رسمی (A4)</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDatasheetPreviewProject(null)}
-                    className="p-2 bg-stone-800 hover:bg-red-600 text-stone-300 hover:text-white rounded-xl transition-colors cursor-pointer"
-                    title="بستن پیش‌نمایش"
-                  >
-                    <X size={18} />
-                  </button>
-                </div>
-              </div>
-
-              {/* Scrollable A4 Sheet Container */}
-              <div className="flex-1 overflow-y-auto p-4 sm:p-8 flex justify-center bg-stone-200/80 dark:bg-slate-950">
-                <div className="bg-white text-stone-900 w-full max-w-[210mm] rounded-xl shadow-xl border border-stone-300 overflow-hidden">
-                  <iframe
-                    title="پیش‌نمایش شناسنامه رسمی پیمان"
-                    srcDoc={parts.standaloneHtml}
-                    style={{
-                      width: '100%',
-                      height: 1120,
-                      border: 0,
-                      display: 'block',
-                      backgroundColor: '#ffffff',
-                    }}
-                    onLoad={(e) => {
-                      const iframe = e.currentTarget;
-                      const doc = iframe.contentDocument;
-                      if (doc && doc.body) {
-                        iframe.style.height = `${Math.max(1120, doc.documentElement.scrollHeight + 24)}px`;
-                      }
-                    }}
-                  />
-                </div>
-              </div>
-            </div>
-            <OfficialPrintPortal portalCss={parts.portalCss} bodyHtml={parts.bodyHtml} />
-          </div>
-        );
-      })()}
+      {/* Standardized A4 Official Contract Datasheet Preview & Direct Print / PDF Modal */}
+      {datasheetPreviewProject && (
+        <ContractDatasheetPrintModal
+          project={datasheetPreviewProject}
+          onClose={() => setDatasheetPreviewProject(null)}
+        />
+      )}
 
       {/* 4-STEP SMART CONTRACT, FINANCIAL ESTIMATE & BASELINE SCHEDULE WIZARD (UNIFIED CREATE & MANAGE) */}
       <ContractWizardModal
@@ -11063,6 +6717,26 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
         <div className="fixed bottom-6 left-6 z-50 bg-emerald-600 text-white px-5 py-3.5 rounded-2xl shadow-xl flex items-center gap-2.5 text-xs font-black animate-fadeIn" dir="rtl">
           <CheckCircle2 size={18} />
           <span>{orgAssignSuccessToast}</span>
+        </div>
+      )}
+
+      {actionToast && (
+        <div
+          className={`fixed bottom-6 left-6 z-[95] px-5 py-3.5 rounded-2xl shadow-xl flex items-center gap-2.5 text-xs font-black animate-fadeIn ${
+            actionToast.tone === 'error'
+              ? 'bg-rose-600 text-white'
+              : actionToast.tone === 'warning'
+                ? 'bg-amber-500 text-stone-950'
+                : 'bg-stone-900 dark:bg-emerald-600 text-white'
+          }`}
+          dir="rtl"
+        >
+          {actionToast.tone === 'error' || actionToast.tone === 'warning' ? (
+            <AlertTriangle size={17} />
+          ) : (
+            <CheckCircle2 size={17} />
+          )}
+          <span>{actionToast.text}</span>
         </div>
       )}
     </div>
