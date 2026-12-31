@@ -185,14 +185,27 @@ export interface WizardAdvancedExtras {
     machineryFeePercent: number;
     fixedMonthlyFeeAmount?: number;
     revolvingFundAmount: number;
+    revolvingFundReplenishPercent?: number;
     gmpCeiling?: number;
+    deductionsOnFeeOnly?: boolean;
+    reimbursableCostsPolicy?: string;
+    nonReimbursableCostsPolicy?: string;
   };
   lumpSumDetails?: {
     variationValuationBasis?: 'CONTRACT_BREAKDOWN' | 'BASE_PRICE_LIST' | 'AGREED_INVOICE';
     variationReferencePriceList: string;
     variationPlusMinusPercent?: number;
+    variationCoefficient?: number;
     maxVariationCeilingPercent: number;
     adjustmentType?: 'FIXED_NO_ADJUSTMENT' | 'INDEX_BASED' | 'FORMULA_BASED';
+    adjustmentFormulaNotes?: string;
+    adjustmentFixedCoeff?: number;
+    adjustmentDefaultCoeff?: number;
+    hasForeignCurrencyPortion?: boolean;
+    foreignCurrencyCode?: string;
+    foreignCurrencyPortionPercent?: number;
+    baseExchangeRate?: number;
+    milestonePaymentPolicy?: string;
   };
   cbsDetails?: {
     isAdjustable: boolean;
@@ -445,9 +458,13 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
   const [machineryFeePercent, setMachineryFeePercent] = useState<number | string>('');
   const [fixedMonthlyFeeAmount, setFixedMonthlyFeeAmount] = useState<number>(0);
   const [revolvingFundAmount, setRevolvingFundAmount] = useState<number>(0);
+  const [costPlusRevolvingReplenishPct, setCostPlusRevolvingReplenishPct] = useState<number | string>(70);
   const [costPlusGmpCeiling, setCostPlusGmpCeiling] = useState<number>(0);
+  const [costPlusDeductionsOnFeeOnly, setCostPlusDeductionsOnFeeOnly] = useState<boolean>(false);
+  const [costPlusReimbursablePolicy, setCostPlusReimbursablePolicy] = useState<string>('');
+  const [costPlusNonReimbursablePolicy, setCostPlusNonReimbursablePolicy] = useState<string>('');
 
-  // Adjustment Base Index (نشریه ۱۷۳۰۷۳) for Unit-Price & Adjustable CBS
+  // Adjustment Base Index (نشریه ۱۷۳۰۷۳) for Unit-Price, Adjustable CBS & Adjustable Lump-Sum
   const [adjustmentBaseQuarter, setAdjustmentBaseQuarter] = useState<string>('');
   const [adjustmentBaseYear, setAdjustmentBaseYear] = useState<string>('');
   const [bidSubmissionDate, setBidSubmissionDate] = useState<string>('');
@@ -456,8 +473,17 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
   const [lumpSumValuationBasis, setLumpSumValuationBasis] = useState<'CONTRACT_BREAKDOWN' | 'BASE_PRICE_LIST' | 'AGREED_INVOICE'>('BASE_PRICE_LIST');
   const [lumpSumRefPriceList, setLumpSumRefPriceList] = useState<string>('');
   const [lumpSumVariationPlusMinusPct, setLumpSumVariationPlusMinusPct] = useState<number>(0);
+  const [lumpSumVariationCoeff, setLumpSumVariationCoeff] = useState<number | string>(1);
   const [lumpSumMaxVariationPct, setLumpSumMaxVariationPct] = useState<number>(10);
   const [lumpSumAdjustmentType, setLumpSumAdjustmentType] = useState<'FIXED_NO_ADJUSTMENT' | 'INDEX_BASED' | 'FORMULA_BASED'>('FIXED_NO_ADJUSTMENT');
+  const [lumpSumAdjustmentFormulaNotes, setLumpSumAdjustmentFormulaNotes] = useState<string>('');
+  const [lumpSumAdjFixedCoeff, setLumpSumAdjFixedCoeff] = useState<number | string>('');
+  const [lumpSumAdjDefaultCoeff, setLumpSumAdjDefaultCoeff] = useState<number | string>('');
+  const [lumpSumHasForeignCurrency, setLumpSumHasForeignCurrency] = useState<boolean>(false);
+  const [lumpSumForeignCurrencyCode, setLumpSumForeignCurrencyCode] = useState<string>('EUR');
+  const [lumpSumForeignPortionPct, setLumpSumForeignPortionPct] = useState<number | string>('');
+  const [lumpSumBaseExchangeRate, setLumpSumBaseExchangeRate] = useState<number | string>('');
+  const [lumpSumMilestonePolicy, setLumpSumMilestonePolicy] = useState<string>('');
 
   // Integrated CBS / EPC (نشریه ۵۴۹۰) Contractual Terms
   const [cbsMaxVariationCeilingPct, setCbsMaxVariationCeilingPct] = useState<number>(20);
@@ -801,6 +827,13 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
       let hydratedMatFee: number | string = '';
       let hydratedLabFee: number | string = '';
       let hydratedMachFee: number | string = '';
+      let hydratedFixedMonthly = 0;
+      let hydratedRevolving = 0;
+      let hydratedRevolvingReplenish: number | string = 70;
+      let hydratedGmp = 0;
+      let hydratedDeductionsOnFeeOnly = false;
+      let hydratedReimbursablePolicy = '';
+      let hydratedNonReimbursablePolicy = '';
       if (editingProject.costPlusTerms) {
         hydratedCpFeeModel =
           editingProject.costPlusTerms.feeModel === 'TIERED_BY_CATEGORY'
@@ -812,14 +845,25 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
         hydratedMatFee = editingProject.costPlusTerms.materialsFeePercent ?? '';
         hydratedLabFee = editingProject.costPlusTerms.laborSubcontractorFeePercent ?? '';
         hydratedMachFee = editingProject.costPlusTerms.machineryEquipmentFeePercent ?? '';
+        hydratedFixedMonthly = Number(editingProject.costPlusTerms.fixedMonthlyFeeAmount ?? 0);
+        hydratedRevolving = Number(editingProject.costPlusTerms.revolvingFundAmount ?? 0);
+        hydratedRevolvingReplenish = editingProject.costPlusTerms.revolvingFundReplenishPercent ?? 70;
+        hydratedGmp = Number(editingProject.costPlusTerms.gmpCeiling ?? 0);
+        hydratedDeductionsOnFeeOnly = Boolean(editingProject.costPlusTerms.deductionsOnFeeOnly);
+        hydratedReimbursablePolicy = editingProject.costPlusTerms.reimbursableCostsPolicy || '';
+        hydratedNonReimbursablePolicy = editingProject.costPlusTerms.nonReimbursableCostsPolicy || '';
         setCostPlusFeeModel(hydratedCpFeeModel);
         setManagementFeePercent(hydratedMgmtFee);
         setMaterialsFeePercent(hydratedMatFee);
         setLaborFeePercent(hydratedLabFee);
         setMachineryFeePercent(hydratedMachFee);
-        setFixedMonthlyFeeAmount(Number(editingProject.costPlusTerms.fixedMonthlyFeeAmount ?? 0));
-        setRevolvingFundAmount(Number(editingProject.costPlusTerms.revolvingFundAmount ?? 0));
-        setCostPlusGmpCeiling(Number(editingProject.costPlusTerms.gmpCeiling ?? 0));
+        setFixedMonthlyFeeAmount(hydratedFixedMonthly);
+        setRevolvingFundAmount(hydratedRevolving);
+        setCostPlusRevolvingReplenishPct(hydratedRevolvingReplenish);
+        setCostPlusGmpCeiling(hydratedGmp);
+        setCostPlusDeductionsOnFeeOnly(hydratedDeductionsOnFeeOnly);
+        setCostPlusReimbursablePolicy(hydratedReimbursablePolicy);
+        setCostPlusNonReimbursablePolicy(hydratedNonReimbursablePolicy);
       } else {
         setCostPlusFeeModel('FLAT_PERCENT');
         setManagementFeePercent('');
@@ -828,7 +872,11 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
         setMachineryFeePercent('');
         setFixedMonthlyFeeAmount(0);
         setRevolvingFundAmount(0);
+        setCostPlusRevolvingReplenishPct(70);
         setCostPlusGmpCeiling(0);
+        setCostPlusDeductionsOnFeeOnly(false);
+        setCostPlusReimbursablePolicy('');
+        setCostPlusNonReimbursablePolicy('');
       }
 
       // Hydrate Lump-Sum Terms & Adjustment Base Quarter
@@ -837,14 +885,48 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
         setLumpSumValuationBasis(editingProject.lumpSumTerms.variationValuationBasis || 'BASE_PRICE_LIST');
         setLumpSumRefPriceList(editingProject.lumpSumTerms.variationReferencePriceList || '');
         setLumpSumVariationPlusMinusPct(Number(editingProject.lumpSumTerms.variationPlusMinusPercent ?? 0));
+        setLumpSumVariationCoeff(editingProject.lumpSumTerms.variationCoefficient ?? 1);
         setLumpSumMaxVariationPct(Number(editingProject.lumpSumTerms.maxVariationCeilingPercent ?? 10));
         setLumpSumAdjustmentType(hydratedLumpSumAdjType);
+        setLumpSumAdjustmentFormulaNotes(editingProject.lumpSumTerms.adjustmentFormulaNotes || '');
+        setLumpSumAdjFixedCoeff(
+          editingProject.lumpSumTerms.adjustmentFixedCoeff !== undefined
+            ? editingProject.lumpSumTerms.adjustmentFixedCoeff
+            : ''
+        );
+        setLumpSumAdjDefaultCoeff(
+          editingProject.lumpSumTerms.adjustmentDefaultCoeff !== undefined
+            ? editingProject.lumpSumTerms.adjustmentDefaultCoeff
+            : ''
+        );
+        setLumpSumHasForeignCurrency(Boolean(editingProject.lumpSumTerms.hasForeignCurrencyPortion));
+        setLumpSumForeignCurrencyCode(editingProject.lumpSumTerms.foreignCurrencyCode || 'EUR');
+        setLumpSumForeignPortionPct(
+          editingProject.lumpSumTerms.foreignCurrencyPortionPercent !== undefined
+            ? editingProject.lumpSumTerms.foreignCurrencyPortionPercent
+            : ''
+        );
+        setLumpSumBaseExchangeRate(
+          editingProject.lumpSumTerms.baseExchangeRate !== undefined
+            ? editingProject.lumpSumTerms.baseExchangeRate
+            : ''
+        );
+        setLumpSumMilestonePolicy(editingProject.lumpSumTerms.milestonePaymentPolicy || '');
       } else {
         setLumpSumValuationBasis('BASE_PRICE_LIST');
         setLumpSumRefPriceList('');
         setLumpSumVariationPlusMinusPct(0);
+        setLumpSumVariationCoeff(1);
         setLumpSumMaxVariationPct(10);
         setLumpSumAdjustmentType('FIXED_NO_ADJUSTMENT');
+        setLumpSumAdjustmentFormulaNotes('');
+        setLumpSumAdjFixedCoeff('');
+        setLumpSumAdjDefaultCoeff('');
+        setLumpSumHasForeignCurrency(false);
+        setLumpSumForeignCurrencyCode('EUR');
+        setLumpSumForeignPortionPct('');
+        setLumpSumBaseExchangeRate('');
+        setLumpSumMilestonePolicy('');
       }
       const hydratedAdjQuarter = editingProject.adjustmentBaseQuarter || '';
       const hydratedAdjYear = editingProject.adjustmentBaseYear || '';
@@ -1087,10 +1169,39 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
         setUnitPriceRows([]);
         setLumpSumRows([]);
         setCostPlusRows([]);
-      } else if (mappedType === 'LUMP_SUM' && existingMapping.length > 0) {
-        hydratedLumpSumRows = existingMapping.map((m, i) => ({
+      } else if (mappedType === 'LUMP_SUM') {
+        let rawFinancialLs: any[] =
+          Array.isArray(editingProject.cbsMapping) && editingProject.cbsMapping.length > 0
+            ? editingProject.cbsMapping.map(normalizeRawMapItem)
+            : Array.isArray(matchingContract?.cbsMapping) && matchingContract!.cbsMapping!.length > 0
+              ? matchingContract!.cbsMapping!.map(normalizeRawMapItem)
+              : [];
+        if (rawFinancialLs.length === 0) {
+          try {
+            const rawNodes = JSON.parse(localStorage.getItem('hamyar_cbs_nodes') || '[]');
+            const projNodes = Array.isArray(rawNodes)
+              ? rawNodes.filter((n: any) => String(n.projectId).trim() === targetPid && !n.isArchived)
+              : [];
+            if (projNodes.length > 0) {
+              rawFinancialLs = projNodes.map((n: any) => ({
+                id: n.id,
+                cbsCode: String(n.code || ''),
+                wbsCode: String(n.wbsCode || ''),
+                targetDate: n.targetDate || '',
+                description: String(n.title || n.description || ''),
+                weightPercent: Number(n.weightPercent || 0),
+                financialWeightPercent: Number(n.weightPercent || 0),
+                milestoneCondition: n.milestoneCondition || '',
+              }));
+            }
+          } catch {}
+        }
+        const lsSource = rawFinancialLs.length > 0 ? rawFinancialLs : existingMapping;
+        hydratedLumpSumRows = lsSource.map((m: any, i: number) => ({
           id: (m as any).id || `ls_${targetPid}_${i + 1}`,
-          milestoneCode: m.linkedContractCode || m.cbsCode || '',
+          milestoneCode: m.cbsCode || m.linkedContractCode || `M-${String(i + 1).padStart(2, '0')}`,
+          wbsCode: m.wbsCode || '',
+          targetDate: m.targetDate || m.baselineEndDate || '',
           description: m.description || '',
           weightPercent: Number(m.financialWeightPercent ?? m.weightPercent ?? 0),
           paymentCondition: m.milestoneCondition || '',
@@ -1099,23 +1210,64 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
         setUnitPriceRows([]);
         setCbsRows([]);
         setCostPlusRows([]);
-      } else if (mappedType === 'COST_PLUS' && existingMapping.length > 0) {
-        hydratedCostPlusRows = existingMapping.map((m, i) => {
-          // Prevent double-multiplying management fee on re-open: prefer stored estimatedCeiling, otherwise back-calculate pre-fee ceiling
-          const rowFeePct = m.isFeeExempt
-            ? 0
-            : m.costPlusFeePercent !== undefined && Number.isFinite(Number(m.costPlusFeePercent))
-              ? Number(m.costPlusFeePercent)
-              : Number(editingProject.costPlusTerms?.baseManagementFeePercent ?? 0);
+      } else if (mappedType === 'COST_PLUS') {
+        let rawFinancialCp: any[] =
+          Array.isArray(editingProject.cbsMapping) && editingProject.cbsMapping.length > 0
+            ? editingProject.cbsMapping.map(normalizeRawMapItem)
+            : Array.isArray(matchingContract?.cbsMapping) && matchingContract!.cbsMapping!.length > 0
+              ? matchingContract!.cbsMapping!.map(normalizeRawMapItem)
+              : [];
+        if (rawFinancialCp.length === 0) {
+          try {
+            const rawNodes = JSON.parse(localStorage.getItem('hamyar_cbs_nodes') || '[]');
+            const projNodes = Array.isArray(rawNodes)
+              ? rawNodes.filter((n: any) => String(n.projectId).trim() === targetPid && !n.isArchived)
+              : [];
+            if (projNodes.length > 0) {
+              rawFinancialCp = projNodes.map((n: any) => ({
+                id: n.id,
+                cbsCode: String(n.code || ''),
+                description: String(n.title || n.description || ''),
+                costCategory: n.costCategory || 'نیروی انسانی و پیمانکاران جزء',
+                allocatedAmount: Number(n.budget || n.totalPrice || 0),
+                directCostAmount: n.directCostAmount,
+                estimatedCeiling: n.directCostAmount ?? n.estimatedCeiling,
+                costPlusBudgetMode: n.costPlusBudgetMode,
+                costPlusFeePercent: n.costPlusFeePercent,
+                isFeeExempt: Boolean(n.isFeeExempt),
+              }));
+            }
+          } catch {}
+        }
+        const cpSource = rawFinancialCp.length > 0 ? rawFinancialCp : existingMapping;
+        const resolveHydratedCpFeePct = (m: any): number => {
+          if (m.isFeeExempt) return 0;
+          if (m.costPlusFeePercent !== undefined && Number.isFinite(Number(m.costPlusFeePercent))) {
+            return Number(m.costPlusFeePercent);
+          }
+          if (hydratedCpFeeModel === 'TIERED_BY_CATEGORY') {
+            const cat = String(m.costCategory || '');
+            if (cat.includes('ماشین') || cat.includes('تجهیز کارگاه')) return Number(hydratedMachFee || 0);
+            if (cat.includes('مصالح') || cat.includes('تجهیزات')) return Number(hydratedMatFee || 0);
+            return Number(hydratedLabFee || 0);
+          }
+          return Number(hydratedMgmtFee || 0);
+        };
+        hydratedCostPlusRows = cpSource.map((m: any, i: number) => {
+          const rowFeePct = resolveHydratedCpFeePct(m);
           const resolvedCeiling =
-            m.estimatedCeiling !== undefined && Number.isFinite(Number(m.estimatedCeiling))
-              ? Number(m.estimatedCeiling)
-              : rowFeePct > 0 && Number(m.allocatedAmount || 0) > 0
-                ? Math.round(Number(m.allocatedAmount) / (1 + rowFeePct / 100))
-                : Number(m.allocatedAmount || 0);
+            m.directCostAmount !== undefined && Number.isFinite(Number(m.directCostAmount))
+              ? Number(m.directCostAmount)
+              : m.estimatedCeiling !== undefined && Number.isFinite(Number(m.estimatedCeiling))
+                ? Number(m.estimatedCeiling)
+                : m.costPlusBudgetMode === 'DIRECT_COST'
+                  ? Number(m.allocatedAmount || 0)
+                  : rowFeePct > 0 && Number(m.allocatedAmount || 0) > 0
+                    ? Math.round(Number(m.allocatedAmount) / (1 + rowFeePct / 100))
+                    : Number(m.allocatedAmount || 0);
           return {
             id: (m as any).id || `cp_${targetPid}_${i + 1}`,
-            sectionCode: m.linkedContractCode || m.cbsCode || '',
+            sectionCode: m.cbsCode || m.linkedContractCode || `SEC-${String(i + 1).padStart(2, '0')}`,
             sectionTitle: m.description || '',
             costCategory: (m.costCategory as any) || 'نیروی انسانی و پیمانکاران جزء',
             estimatedCeiling: resolvedCeiling,
@@ -1315,6 +1467,13 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
           mat: hydratedMatFee,
           lab: hydratedLabFee,
           mach: hydratedMachFee,
+          fixedMonthly: hydratedFixedMonthly,
+          revolving: hydratedRevolving,
+          revolvingReplenish: hydratedRevolvingReplenish,
+          gmp: hydratedGmp,
+          deductionsOnFeeOnly: hydratedDeductionsOnFeeOnly,
+          reimbursablePolicy: hydratedReimbursablePolicy,
+          nonReimbursablePolicy: hydratedNonReimbursablePolicy,
         }),
         scheduleKey: JSON.stringify(hydratedScheduleRows),
       };
@@ -1399,15 +1558,21 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
       setMachineryFeePercent('');
       setFixedMonthlyFeeAmount(0);
       setRevolvingFundAmount(0);
+      setCostPlusRevolvingReplenishPct(70);
       setCostPlusGmpCeiling(0);
+      setCostPlusDeductionsOnFeeOnly(false);
+      setCostPlusReimbursablePolicy('');
+      setCostPlusNonReimbursablePolicy('');
       setAdjustmentBaseQuarter('');
       setAdjustmentBaseYear('');
       setBidSubmissionDate('');
       setLumpSumValuationBasis('BASE_PRICE_LIST');
       setLumpSumRefPriceList('');
       setLumpSumVariationPlusMinusPct(0);
+      setLumpSumVariationCoeff(1);
       setLumpSumMaxVariationPct(10);
       setLumpSumAdjustmentType('FIXED_NO_ADJUSTMENT');
+      setLumpSumMilestonePolicy('');
       setCbsMaxVariationCeilingPct(20);
       setCbsAdjustmentIndexType('INDEX_BASED');
       setCbsAdjustmentFormulaNotes('');
@@ -1488,15 +1653,21 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
     if (d.machineryFeePercent !== undefined) setMachineryFeePercent(d.machineryFeePercent);
     if (d.fixedMonthlyFeeAmount !== undefined) setFixedMonthlyFeeAmount(Number(d.fixedMonthlyFeeAmount) || 0);
     if (d.revolvingFundAmount !== undefined) setRevolvingFundAmount(Number(d.revolvingFundAmount) || 0);
+    if (d.costPlusRevolvingReplenishPct !== undefined) setCostPlusRevolvingReplenishPct(d.costPlusRevolvingReplenishPct);
     if (d.costPlusGmpCeiling !== undefined) setCostPlusGmpCeiling(Number(d.costPlusGmpCeiling) || 0);
+    if (typeof d.costPlusDeductionsOnFeeOnly === 'boolean') setCostPlusDeductionsOnFeeOnly(d.costPlusDeductionsOnFeeOnly);
+    if (d.costPlusReimbursablePolicy !== undefined) setCostPlusReimbursablePolicy(d.costPlusReimbursablePolicy);
+    if (d.costPlusNonReimbursablePolicy !== undefined) setCostPlusNonReimbursablePolicy(d.costPlusNonReimbursablePolicy);
     if (d.adjustmentBaseQuarter !== undefined) setAdjustmentBaseQuarter(d.adjustmentBaseQuarter);
     if (d.adjustmentBaseYear !== undefined) setAdjustmentBaseYear(d.adjustmentBaseYear);
     if (d.bidSubmissionDate !== undefined) setBidSubmissionDate(d.bidSubmissionDate);
     if (d.lumpSumValuationBasis) setLumpSumValuationBasis(d.lumpSumValuationBasis);
     if (d.lumpSumRefPriceList !== undefined) setLumpSumRefPriceList(d.lumpSumRefPriceList);
     if (d.lumpSumVariationPlusMinusPct !== undefined) setLumpSumVariationPlusMinusPct(Number(d.lumpSumVariationPlusMinusPct) || 0);
+    if (d.lumpSumVariationCoeff !== undefined) setLumpSumVariationCoeff(d.lumpSumVariationCoeff);
     if (d.lumpSumMaxVariationPct !== undefined) setLumpSumMaxVariationPct(Number(d.lumpSumMaxVariationPct) || 10);
     if (d.lumpSumAdjustmentType) setLumpSumAdjustmentType(d.lumpSumAdjustmentType);
+    if (d.lumpSumMilestonePolicy !== undefined) setLumpSumMilestonePolicy(d.lumpSumMilestonePolicy);
     if (Array.isArray(d.basePriceLists)) setBasePriceLists(d.basePriceLists);
     if (Array.isArray(d.attachments)) setAttachments(d.attachments);
     if (d.unitPriceBaseListPolicy) setUnitPriceBaseListPolicy(d.unitPriceBaseListPolicy);
@@ -1577,15 +1748,21 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
             machineryFeePercent,
             fixedMonthlyFeeAmount,
             revolvingFundAmount,
+            costPlusRevolvingReplenishPct,
             costPlusGmpCeiling,
+            costPlusDeductionsOnFeeOnly,
+            costPlusReimbursablePolicy,
+            costPlusNonReimbursablePolicy,
             adjustmentBaseQuarter,
             adjustmentBaseYear,
             bidSubmissionDate,
             lumpSumValuationBasis,
             lumpSumRefPriceList,
             lumpSumVariationPlusMinusPct,
+            lumpSumVariationCoeff,
             lumpSumMaxVariationPct,
             lumpSumAdjustmentType,
+            lumpSumMilestonePolicy,
             basePriceLists,
             attachments: attachments.map((a) => ({
               ...a,
@@ -1635,10 +1812,16 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
     machineryFeePercent,
     fixedMonthlyFeeAmount,
     revolvingFundAmount,
+    costPlusRevolvingReplenishPct,
     costPlusGmpCeiling,
+    costPlusDeductionsOnFeeOnly,
+    costPlusReimbursablePolicy,
+    costPlusNonReimbursablePolicy,
     adjustmentBaseQuarter,
     adjustmentBaseYear,
     bidSubmissionDate,
+    lumpSumVariationCoeff,
+    lumpSumMilestonePolicy,
     lumpSumValuationBasis,
     lumpSumRefPriceList,
     lumpSumVariationPlusMinusPct,
@@ -1910,14 +2093,32 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
     return Math.round(base * totalUnitPriceCoefficient * chapMult);
   };
 
-  // Helper to get effective fee % for a Cost-Plus row (respecting isFeeExempt)
+  // Helper to get effective fee % for a Cost-Plus row (respecting isFeeExempt & FIXED_FEE_PLUS_PERCENT)
   const getCostPlusRowFeePct = (row: CostPlusSectionRow): number => {
     if (row.isFeeExempt) return 0;
-    if (costPlusFeeModel === 'FLAT_PERCENT') return Number(managementFeePercent) || 0;
-    if (row.costCategory === 'مصالح و تجهیزات') return Number(materialsFeePercent) || 0;
-    if (row.costCategory === 'ماشین‌آلات و تجهیز کارگاه') return Number(machineryFeePercent) || 0;
-    return Number(laborFeePercent) || 0;
+    if (costPlusFeeModel === 'FLAT_PERCENT' || costPlusFeeModel === 'FIXED_FEE_PLUS_PERCENT') {
+      return Math.max(0, Number(managementFeePercent) || 0);
+    }
+    if (costPlusFeeModel === 'TIERED_BY_CATEGORY') {
+      if (row.costCategory === 'مصالح و تجهیزات') return Math.max(0, Number(materialsFeePercent) || 0);
+      if (row.costCategory === 'ماشین‌آلات و تجهیز کارگاه') return Math.max(0, Number(machineryFeePercent) || 0);
+      return Math.max(0, Number(laborFeePercent) || 0);
+    }
+    return Math.max(0, Number(managementFeePercent) || 0);
   };
+
+  // Approximate contract duration in months for FIXED_FEE_PLUS_PERCENT Cost-Plus fee calculation
+  const costPlusContractMonths = useMemo(() => {
+    const diff = basics.startDate && basics.endDate ? shamsiDiffDays(basics.startDate, basics.endDate) : 365;
+    const safeDays = Number.isFinite(diff) && diff > 0 ? diff : 365;
+    return Math.max(1, Math.round(safeDays / 30));
+  }, [basics.startDate, basics.endDate]);
+
+  const costPlusFixedMonthlyFeeTotal = useMemo(() => {
+    if (contractType !== 'COST_PLUS' || costPlusFeeModel !== 'FIXED_FEE_PLUS_PERCENT') return 0;
+    const monthly = Math.max(0, Number(fixedMonthlyFeeAmount) || 0);
+    return Math.round(monthly * costPlusContractMonths);
+  }, [contractType, costPlusFeeModel, fixedMonthlyFeeAmount, costPlusContractMonths]);
 
   // Hierarchy rollup for CBS rows to prevent double-counting parent rows alongside children
   const cbsHierarchyRollup = useMemo(
@@ -1951,11 +2152,12 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
       return { baseSum: finalTotal, finalTotal, rowCount: lumpSumRows.length, totalWeight: Number(totalWeight.toFixed(2)) };
     }
     if (contractType === 'COST_PLUS') {
-      const baseCeilingSum = costPlusRows.reduce((s, r) => s + (Number(r.estimatedCeiling) || 0), 0);
-      const finalTotal = costPlusRows.reduce((s, r) => {
+      const baseCeilingSum = costPlusRows.reduce((s, r) => s + Math.max(0, Number(r.estimatedCeiling) || 0), 0);
+      const variableTotal = costPlusRows.reduce((s, r) => {
         const feePct = getCostPlusRowFeePct(r);
-        return s + Math.round((Number(r.estimatedCeiling) || 0) * (1 + feePct / 100));
+        return s + Math.round(Math.max(0, Number(r.estimatedCeiling) || 0) * (1 + feePct / 100));
       }, 0);
+      const finalTotal = variableTotal + costPlusFixedMonthlyFeeTotal;
       return { baseSum: baseCeilingSum, finalTotal, rowCount: costPlusRows.length, totalWeight: 100 };
     }
     return { baseSum: 0, finalTotal: 0, rowCount: 0, totalWeight: 0 };
@@ -1974,6 +2176,7 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
     materialsFeePercent,
     laborFeePercent,
     machineryFeePercent,
+    costPlusFixedMonthlyFeeTotal,
   ]);
 
   const handleAddEstimateRow = () => {
@@ -2559,39 +2762,97 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
       });
     }
 
-    // 5. Lump Sum milestones weight = 100%
+    // 5. Lump Sum milestones weight = 100% (strict ±0.01% tolerance), positive initial amount, valid weight bounds
     if (contractType === 'LUMP_SUM') {
+      const lsInitialAmt = Number(basics.initialAmount) || 0;
+      if (lsInitialAmt <= 0) {
+        checks.push({
+          id: 'ls-initial-amount',
+          title: 'مبلغ اولیه پیمان سرجمع باید بزرگ‌تر از صفر باشد',
+          status: 'ERROR',
+          detail: 'در قرارداد سرجمع، مبلغ هر مرحله از ضرب درصد وزنی در مبلغ اولیه پیمان محاسبه می‌شود؛ ابتدا مبلغ اولیه پیمان را در گام ۱ ثبت کنید.',
+          actionLabel: 'ثبت در گام ۱',
+          onFix: () => setCurrentStep(1),
+        });
+      }
+
+      const invalidWeightRow = lumpSumRows.find(
+        (r) => !Number.isFinite(Number(r.weightPercent)) || Number(r.weightPercent) < 0 || Number(r.weightPercent) > 100
+      );
+      if (invalidWeightRow) {
+        checks.push({
+          id: 'ls-weight-bounds',
+          title: 'درصد وزنی نامعتبر در مراحل پرداخت سرجمع',
+          status: 'ERROR',
+          detail: `مرحله «${invalidWeightRow.description || invalidWeightRow.milestoneCode}» دارای درصد وزنی خارج از بازه مجاز ۰ تا ۱۰۰٪ است.`,
+          actionLabel: 'اصلاح در گام ۲',
+          onFix: () => setCurrentStep(2),
+        });
+      }
+
       const lsDiff = Math.abs(estimateSummary.totalWeight - 100);
-      if (lsDiff <= 0.05 && lumpSumRows.length > 0) {
+      if (lsDiff <= 0.01 && lumpSumRows.length > 0 && !invalidWeightRow) {
         checks.push({
           id: 'ls-weight',
-          title: 'تراز مجموع درصد مراحل پرداخت سرجمع (۱۰۰٪)',
+          title: 'تراز دقیق مجموع درصد مراحل پرداخت سرجمع (۱۰۰٪)',
           status: 'PASS',
           detail: `مجموع درصد وزنی ${lumpSumRows.length} مرحله پرداخت دقیقاً برابر ${estimateSummary.totalWeight}٪ است.`,
         });
-      } else {
+      } else if (!invalidWeightRow) {
         checks.push({
           id: 'ls-weight',
           title: 'مغایرت مجموع مراحل پرداخت سرجمع با ۱۰۰٪',
           status: 'ERROR',
-          detail: `مجموع درصد مراحل پرداخت ${estimateSummary.totalWeight}٪ است و باید دقیقاً ۱۰۰٪ باشد.`,
+          detail: `مجموع درصد مراحل پرداخت ${estimateSummary.totalWeight}٪ است و باید با دقت ۱۰۰.۰۰٪ (حداکثر تلرانس ۰.۰۱٪) تراز باشد.`,
           actionLabel: 'تراز مراحل به ۱۰۰٪',
           onFix: () => {
             if (lumpSumRows.length === 0) return;
-            const sum = lumpSumRows.reduce((s, r) => s + (Number(r.weightPercent) || 0), 0);
+            const sum = lumpSumRows.reduce((s, r) => s + Math.max(0, Number(r.weightPercent) || 0), 0);
             let running = 0;
             setLumpSumRows((prev) =>
               prev.map((r, i) => {
                 if (i === prev.length - 1) {
                   return { ...r, weightPercent: Number(Math.max(0, 100 - running).toFixed(2)) };
                 }
-                const w = sum > 0 ? Number(((r.weightPercent / sum) * 100).toFixed(2)) : Number((100 / prev.length).toFixed(2));
+                const w = sum > 0 ? Number(((Math.max(0, Number(r.weightPercent) || 0) / sum) * 100).toFixed(2)) : Number((100 / prev.length).toFixed(2));
                 running += w;
                 return { ...r, weightPercent: w };
               })
             );
           },
         });
+      }
+
+      if (lumpSumAdjustmentType !== 'FIXED_NO_ADJUSTMENT' && (!adjustmentBaseQuarter || !adjustmentBaseYear)) {
+        checks.push({
+          id: 'ls-adj-base',
+          title: 'ثبت‌نشدن فصل و سال شاخص مبنای تعدیل سرجمع',
+          status: 'WARN',
+          detail: 'پیمان سرجمع مشمول تعدیل انتخاب شده اما فصل/سال شاخص مبنا در گام ۲ ثبت نشده است.',
+          actionLabel: 'ثبت مبنای تعدیل',
+          onFix: () => {
+            setCurrentStep(2);
+            setActiveStep2Drawer('ADJUSTMENT');
+          },
+        });
+      }
+
+      if (basics.startDate && basics.endDate) {
+        const outOfRangeMilestone = lumpSumRows.find((r) => {
+          const td = String(r.targetDate || '').trim();
+          if (!td) return false;
+          return shamsiDiffDays(basics.startDate, td) < 0 || shamsiDiffDays(td, basics.endDate) < 0;
+        });
+        if (outOfRangeMilestone) {
+          checks.push({
+            id: 'ls-target-date-bounds',
+            title: 'خروج تاریخ هدف مرحله پرداخت از بازه زمانی پیمان',
+            status: 'WARN',
+            detail: `تاریخ هدف مرحله «${outOfRangeMilestone.description || outOfRangeMilestone.milestoneCode}» (${outOfRangeMilestone.targetDate}) خارج از بازه پیمان (${basics.startDate} تا ${basics.endDate}) است.`,
+            actionLabel: 'اصلاح در گام ۲',
+            onFix: () => setCurrentStep(2),
+          });
+        }
       }
     }
 
@@ -2642,16 +2903,91 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
       }
     }
 
-    // 7. Cost-Plus GMP Ceiling Check
-    if (contractType === 'COST_PLUS' && costPlusGmpCeiling > 0 && estimateSummary.finalTotal > costPlusGmpCeiling) {
-      checks.push({
-        id: 'costplus-gmp',
-        title: 'عبور برآورد مدیریت پیمان از سقف تضمین‌شده (GMP)',
-        status: 'WARN',
-        detail: `جمع برآورد (${formatThreeByThree(estimateSummary.finalTotal)}) از سقف GMP (${formatThreeByThree(costPlusGmpCeiling)} ${curLabel}) بیشتر است.`,
-        actionLabel: 'اصلاح در گام ۲',
-        onFix: () => setCurrentStep(2),
-      });
+    // 7. Cost-Plus Fee Model, Bounds, Revolving Fund & Blocking GMP Ceiling Checks
+    if (contractType === 'COST_PLUS') {
+      if (!costPlusFeeModel) {
+        checks.push({
+          id: 'costplus-fee-model',
+          title: 'مدل محاسبه حق‌الزحمه مدیریت پیمان انتخاب نشده است',
+          status: 'ERROR',
+          detail: 'انتخاب یکی از مدل‌های حق‌الزحمه (درصد واحد، درصد تفکیکی یا ثابت ماهانه + درصد) در گام ۲ الزامی است.',
+          actionLabel: 'انتخاب مدل در گام ۲',
+          onFix: () => {
+            setCurrentStep(2);
+            setActiveStep2Drawer('COST_PLUS_FEE');
+          },
+        });
+      }
+
+      const feeValuesToCheck =
+        costPlusFeeModel === 'TIERED_BY_CATEGORY'
+          ? [Number(materialsFeePercent || 0), Number(laborFeePercent || 0), Number(machineryFeePercent || 0)]
+          : [Number(managementFeePercent || 0)];
+      const hasInvalidFee = feeValuesToCheck.some((v) => !Number.isFinite(v) || v < 0 || v > 100);
+      if (hasInvalidFee) {
+        checks.push({
+          id: 'costplus-fee-bounds',
+          title: 'درصد حق‌الزحمه مدیریت پیمان خارج از بازه مجاز (۰ تا ۱۰۰٪)',
+          status: 'ERROR',
+          detail: 'کلیه نرخ‌های حق‌الزحمه مدیریت پیمان باید غیرمنفی و حداکثر ۱۰۰٪ باشند.',
+          actionLabel: 'اصلاح در گام ۲',
+          onFix: () => {
+            setCurrentStep(2);
+            setActiveStep2Drawer('COST_PLUS_FEE');
+          },
+        });
+      }
+
+      if (revolvingFundAmount > 0 && costPlusGmpCeiling > 0 && revolvingFundAmount > costPlusGmpCeiling) {
+        checks.push({
+          id: 'costplus-revolving-gmp',
+          title: 'عبور سقف تنخواه گردان از سقف تضمین‌شده (GMP)',
+          status: 'ERROR',
+          detail: `مبلغ تنخواه گردان (${formatThreeByThree(revolvingFundAmount)} ${curLabel}) نمی‌تواند از سقف GMP (${formatThreeByThree(costPlusGmpCeiling)} ${curLabel}) بیشتر باشد.`,
+          actionLabel: 'اصلاح تنخواه',
+          onFix: () => {
+            setCurrentStep(2);
+            setActiveStep2Drawer('COST_PLUS_FEE');
+          },
+        });
+      } else if (revolvingFundAmount > 0 && estimateSummary.finalTotal > 0 && revolvingFundAmount > estimateSummary.finalTotal) {
+        checks.push({
+          id: 'costplus-revolving-total',
+          title: 'عبور سقف تنخواه گردان از جمع برآورد پیمان',
+          status: 'ERROR',
+          detail: `مبلغ تنخواه گردان (${formatThreeByThree(revolvingFundAmount)} ${curLabel}) از کل برآورد پیمان (${formatThreeByThree(estimateSummary.finalTotal)} ${curLabel}) بیشتر است.`,
+          actionLabel: 'اصلاح تنخواه',
+          onFix: () => {
+            setCurrentStep(2);
+            setActiveStep2Drawer('COST_PLUS_FEE');
+          },
+        });
+      }
+
+      if (costPlusGmpCeiling > 0 && estimateSummary.finalTotal > costPlusGmpCeiling) {
+        checks.push({
+          id: 'costplus-gmp',
+          title: 'عبور برآورد مدیریت پیمان از سقف تضمین‌شده (GMP)',
+          status: 'ERROR',
+          detail: `جمع برآورد با کارمزد (${formatThreeByThree(estimateSummary.finalTotal)} ${curLabel}) از سقف تضمین‌شده GMP (${formatThreeByThree(costPlusGmpCeiling)} ${curLabel}) بیشتر است؛ پیش از ثبت باید بودجه بخش‌ها یا سقف GMP اصلاح شود.`,
+          actionLabel: 'اصلاح در گام ۲',
+          onFix: () => {
+            setCurrentStep(2);
+            setActiveStep2Drawer('COST_PLUS_FEE');
+          },
+        });
+      }
+
+      if (costPlusDeductionsOnFeeOnly && Number(basics.advancePaymentPercent || 0) > 0) {
+        checks.push({
+          id: 'costplus-advance-fee-conflict',
+          title: 'تداخل پیش‌پرداخت درصدی با مبنای «کسور صرفاً بر کارمزد»',
+          status: 'WARN',
+          detail: `در این قرارداد پیش‌پرداخت (${basics.advancePaymentPercent}٪) از کل مبلغ پیمان محاسبه می‌شود اما استهلاک آن صرفاً از حق‌الزحمه مدیریت کسر می‌گردد که ممکن است تا پایان پیمان به طور کامل مستهلک نشود. در مدیریت پیمان، استفاده از تنخواه‌گردان به‌جای پیش‌پرداخت توصیه می‌شود.`,
+          actionLabel: 'بررسی در گام ۱',
+          onFix: () => setCurrentStep(1),
+        });
+      }
     }
 
     // 8. Schedule Weights & Presence
@@ -2895,7 +3231,7 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
       const map = new Map<string, { code: string; title: string; subtitle: string; count: number; baseAmount: number; finalAmount: number }>();
       costPlusRows.forEach((r) => {
         const cat = r.costCategory || 'سایر دسته‌ها';
-        const base = Number(r.estimatedCeiling) || 0;
+        const base = Math.max(0, Number(r.estimatedCeiling) || 0);
         const feePct = getCostPlusRowFeePct(r);
         const withFee = Math.round(base * (1 + feePct / 100));
         const prev = map.get(cat) || { code: 'MC', title: cat, subtitle: r.isFeeExempt ? 'معاف از کارمزد' : `با کارمزد مدیریت`, count: 0, baseAmount: 0, finalAmount: 0 };
@@ -2904,6 +3240,16 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
         prev.finalAmount += withFee;
         map.set(cat, prev);
       });
+      if (costPlusFixedMonthlyFeeTotal > 0) {
+        map.set('__FIXED_MONTHLY_FEE__', {
+          code: 'FIX',
+          title: 'حق‌الزحمه ثابت ماهانه مدیریت پیمان',
+          subtitle: `${costPlusContractMonths} ماه × ${Number(fixedMonthlyFeeAmount || 0).toLocaleString('fa-IR')}`,
+          count: costPlusContractMonths,
+          baseAmount: 0,
+          finalAmount: costPlusFixedMonthlyFeeTotal,
+        });
+      }
       return Array.from(map.values()).map((it) => ({
         ...it,
         sharePct: Number(((it.finalAmount / total) * 100).toFixed(1)),
@@ -2926,6 +3272,9 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
     materialsFeePercent,
     laborFeePercent,
     machineryFeePercent,
+    costPlusFixedMonthlyFeeTotal,
+    costPlusContractMonths,
+    fixedMonthlyFeeAmount,
   ]);
 
   // Smart Currency Scale for S-Curve Cashflow Chart
@@ -3063,6 +3412,21 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
       ['تعداد فعالیت‌های بحرانی (CPM)', scheduleSummary.criticalCount],
       ['تاریخ پایان پیش‌بینی‌شده شبکه CPM', scheduleHealth.projectedEndDate || '—'],
       ['مجموع نفر-ساعت برآوردی', scheduleHealth.totalManHours],
+      ...(contractType === 'LUMP_SUM'
+        ? [
+            ['سقف مجاز تغییرات سرجمع (بخشنامه ۶۴۰۵)', `±${lumpSumMaxVariationPct}%`],
+            ['مبنای قیمت‌گذاری تغییرات / فهرست‌بهای مرجع', `${lumpSumValuationBasis === 'CONTRACT_BREAKDOWN' ? 'ریزبرآورد پیمان' : lumpSumValuationBasis === 'AGREED_INVOICE' ? 'فاکتور توافقی' : 'فهرست‌بهای پایه'}${lumpSumRefPriceList ? ` (${lumpSumRefPriceList})` : ''}`],
+            ['ضریب تغییرات / پلاس‌ومینوس', `ضریب ${lumpSumVariationCoeff || 1} | ${lumpSumVariationPlusMinusPct || 0}%`],
+            ['وضعیت تعدیل سرجمع', lumpSumAdjustmentType === 'FIXED_NO_ADJUSTMENT' ? 'مقطوع (فاقد تعدیل)' : `${lumpSumAdjustmentType === 'INDEX_BASED' ? 'شاخصی' : 'فرمولی'}${adjustmentBaseQuarter && adjustmentBaseYear ? ` — مبنا: ${adjustmentBaseQuarter} ${adjustmentBaseYear}` : ''}`],
+          ]
+        : contractType === 'COST_PLUS'
+          ? [
+              ['مدل حق‌الزحمه مدیریت پیمان', costPlusFeeModel === 'TIERED_BY_CATEGORY' ? `تفکیکی (مصالح ${materialsFeePercent || 0}% / دستمزد ${laborFeePercent || 0}% / ماشین‌آلات ${machineryFeePercent || 0}%)` : costPlusFeeModel === 'FIXED_FEE_PLUS_PERCENT' ? `ثابت ماهانه ${formatThreeByThree(fixedMonthlyFeeAmount) || '0'} ${curLabel} + ${managementFeePercent || 0}%` : `درصد واحد ${managementFeePercent || 0}%`],
+              ['سقف تضمین‌شده (GMP)', costPlusGmpCeiling > 0 ? `${formatThreeByThree(costPlusGmpCeiling)} ${curLabel}` : 'ثبت نشده'],
+              ['سقف تنخواه کارگاهی و حد شارژ مجدد', `${formatThreeByThree(revolvingFundAmount) || '0'} ${curLabel} (حد شارژ: ${costPlusRevolvingReplenishPct || 70}%)`],
+              ['مبنای اعمال کسور قانونی و ارزش افزوده', costPlusDeductionsOnFeeOnly ? 'صرفاً روی حق‌الزحمه مدیریت پیمان' : 'روی کل ناخالص کارکرد'],
+            ]
+          : []),
       ['وضعیت اعتبارسنجی', `${validationSummary.errors.length} خطای بحرانی | ${validationSummary.warnings.length} هشدار | ${validationSummary.passed.length} تاییدشده`],
     ];
     const ws1 = XLSX.utils.aoa_to_sheet(summaryRows);
@@ -3846,7 +4210,9 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
           return;
         }
         if (contractType === 'COST_PLUS' && costPlusRows[idx]) {
-          rawValues[idx] = Math.max(1, Number(costPlusRows[idx].estimatedCeiling) || 1);
+          const cpRow = costPlusRows[idx];
+          const cpFee = getCostPlusRowFeePct(cpRow);
+          rawValues[idx] = Math.max(1, Math.round((Number(cpRow.estimatedCeiling) || 1) * (1 + cpFee / 100)));
           primaryMatchedCount++;
           return;
         }
@@ -4097,7 +4463,11 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
         };
       });
     } else {
-      const totalB = costPlusRows.reduce((s, r) => s + (Number(r.estimatedCeiling) || 0), 0) || 1;
+      const cpRowTotals = costPlusRows.map((r) => {
+        const feePct = getCostPlusRowFeePct(r);
+        return Math.round(Math.max(0, Number(r.estimatedCeiling) || 0) * (1 + feePct / 100));
+      });
+      const totalB = cpRowTotals.reduce((s, v) => s + v, 0) || 1;
       const sliceDays = Math.max(10, Math.floor(totalWorkingDays / Math.max(1, costPlusRows.length)));
       let runningW = 0;
       generated = costPlusRows.map((r, idx) => {
@@ -4109,7 +4479,7 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
         const w =
           idx === costPlusRows.length - 1
             ? Number(Math.max(0, 100 - runningW).toFixed(2))
-            : Number((((Number(r.estimatedCeiling) || 0) / totalB) * 100).toFixed(2));
+            : Number(((cpRowTotals[idx] / totalB) * 100).toFixed(2));
         runningW += w;
         return {
           id: `act_gen_${r.id || idx}`,
@@ -4812,7 +5182,76 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
               durationDays: previewDuration,
             };
           })
-        : [];
+        : contractType === 'LUMP_SUM'
+          ? (() => {
+              const lsTotalWeight = lumpSumRows.reduce((s, r) => s + (Number(r.weightPercent) || 0), 0);
+              const absorbRem = lumpSumRows.length > 0 && Math.abs(lsTotalWeight - 100) <= 0.01;
+              let runningAmt = 0;
+              return lumpSumRows.map((r, idx) => {
+                const isLast = idx === lumpSumRows.length - 1;
+                const amt =
+                  isLast && absorbRem
+                    ? Math.max(0, previewInitialBudget - runningAmt)
+                    : Math.round((previewInitialBudget * (Number(r.weightPercent) || 0)) / 100);
+                runningAmt += amt;
+                return {
+                  cbsCode: r.milestoneCode || `M-0${idx + 1}`,
+                  wbsCode: r.wbsCode ? String(r.wbsCode).trim() : undefined,
+                  targetDate: r.targetDate ? String(r.targetDate).trim() : undefined,
+                  description: r.description || `مرحله ${idx + 1}`,
+                  milestoneCondition: r.paymentCondition || '',
+                  unit: 'مرحله (Milestone)',
+                  quantity: 1,
+                  unitPrice: amt,
+                  allocatedAmount: amt,
+                  weightPercent: Number(r.weightPercent) || 0,
+                  financialWeightPercent: Number(r.weightPercent) || 0,
+                  baselineStartDate: basics.startDate,
+                  baselineEndDate: r.targetDate || basics.endDate,
+                  durationDays: 0,
+                  activityType: 'MILESTONE' as const,
+                };
+              });
+            })()
+          : contractType === 'COST_PLUS'
+            ? (() => {
+                const cpDirectTotal = costPlusRows.reduce((s, r) => s + Math.max(0, Number(r.estimatedCeiling) || 0), 0);
+                let runningW = 0;
+                return costPlusRows.map((r, idx) => {
+                  const isLast = idx === costPlusRows.length - 1;
+                  const feePct = getCostPlusRowFeePct(r);
+                  const directCost = Math.round(Math.max(0, Number(r.estimatedCeiling) || 0));
+                  const amtWithFee = Math.round(directCost * (1 + feePct / 100));
+                  const wt =
+                    cpDirectTotal > 0
+                      ? isLast
+                        ? Number(Math.max(0, 100 - runningW).toFixed(2))
+                        : Number(((directCost / cpDirectTotal) * 100).toFixed(2))
+                      : 0;
+                  runningW += wt;
+                  return {
+                    cbsCode: r.sectionCode || `SEC-0${idx + 1}`,
+                    description: r.sectionTitle || `بخش ${idx + 1}`,
+                    costCategory: r.costCategory || 'نیروی انسانی و پیمانکاران جزء',
+                    costPlusFeePercent: feePct,
+                    isFeeExempt: Boolean(r.isFeeExempt),
+                    estimatedCeiling: directCost,
+                    directCostAmount: directCost,
+                    allocatedAmountWithFee: amtWithFee,
+                    costPlusBudgetMode: 'DIRECT_COST' as const,
+                    unit: 'سقف بودجه بخش',
+                    quantity: 1,
+                    unitPrice: directCost,
+                    allocatedAmount: directCost,
+                    weightPercent: wt,
+                    financialWeightPercent: wt,
+                    baselineStartDate: basics.startDate,
+                    baselineEndDate: basics.endDate,
+                    durationDays: previewDuration,
+                  };
+                });
+              })()
+            : [];
 
     const previewWbsMapping: CbsMappingItem[] = scheduleRows.map((s, idx) => ({
       cbsCode: s.wbsCode || s.activityId || `WBS-${idx + 1}`,
@@ -4900,7 +5339,76 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
             : `تعدیل شاخصی EPC (نشریه ۵۴۹۰)${adjustmentBaseQuarter && adjustmentBaseYear ? ` - مبنا: ${adjustmentBaseQuarter} ${adjustmentBaseYear}` : ''}`
           : contractType === 'UNIT_PRICE'
             ? `سه ماهه (شاخص تعدیل فهرست‌بها${adjustmentBaseQuarter && adjustmentBaseYear ? ` - مبنا: ${adjustmentBaseQuarter} ${adjustmentBaseYear}` : ''})`
-            : 'فاقد تعدیل',
+            : contractType === 'LUMP_SUM' && lumpSumAdjustmentType !== 'FIXED_NO_ADJUSTMENT'
+              ? `${lumpSumAdjustmentType === 'INDEX_BASED' ? 'تعدیل سرجمع بر اساس شاخص کل' : 'تعدیل سرجمع فرمولی'}${adjustmentBaseQuarter && adjustmentBaseYear ? ` - مبنا: ${adjustmentBaseQuarter} ${adjustmentBaseYear}` : ''}`
+              : 'فاقد تعدیل',
+      lumpSumTerms:
+        contractType === 'LUMP_SUM'
+          ? {
+              variationValuationBasis: lumpSumValuationBasis,
+              variationReferencePriceList: lumpSumRefPriceList.trim() || undefined,
+              variationPlusMinusPercent: Number(lumpSumVariationPlusMinusPct) || 0,
+              variationCoefficient:
+                lumpSumVariationCoeff !== '' && !Number.isNaN(Number(lumpSumVariationCoeff))
+                  ? Number(lumpSumVariationCoeff)
+                  : 1,
+              maxVariationCeilingPercent: Number(lumpSumMaxVariationPct) || 0,
+              adjustmentType: lumpSumAdjustmentType,
+              adjustmentFormulaNotes:
+                lumpSumAdjustmentType === 'FORMULA_BASED' && lumpSumAdjustmentFormulaNotes.trim()
+                  ? lumpSumAdjustmentFormulaNotes.trim()
+                  : undefined,
+              adjustmentFixedCoeff:
+                lumpSumAdjustmentType === 'FORMULA_BASED' &&
+                lumpSumAdjFixedCoeff !== '' &&
+                !Number.isNaN(Number(lumpSumAdjFixedCoeff))
+                  ? Math.max(0, Math.min(1, Number(lumpSumAdjFixedCoeff)))
+                  : undefined,
+              adjustmentDefaultCoeff:
+                lumpSumAdjustmentType !== 'FIXED_NO_ADJUSTMENT' &&
+                lumpSumAdjDefaultCoeff !== '' &&
+                !Number.isNaN(Number(lumpSumAdjDefaultCoeff))
+                  ? Math.max(0.01, Math.min(1, Number(lumpSumAdjDefaultCoeff)))
+                  : undefined,
+              hasForeignCurrencyPortion: Boolean(lumpSumHasForeignCurrency),
+              foreignCurrencyCode: lumpSumHasForeignCurrency
+                ? lumpSumForeignCurrencyCode.trim() || 'EUR'
+                : undefined,
+              foreignCurrencyPortionPercent:
+                lumpSumHasForeignCurrency &&
+                lumpSumForeignPortionPct !== '' &&
+                !Number.isNaN(Number(lumpSumForeignPortionPct))
+                  ? Math.max(0, Math.min(100, Number(lumpSumForeignPortionPct)))
+                  : undefined,
+              baseExchangeRate:
+                lumpSumHasForeignCurrency &&
+                lumpSumBaseExchangeRate !== '' &&
+                Number(lumpSumBaseExchangeRate) > 0
+                  ? Number(lumpSumBaseExchangeRate)
+                  : undefined,
+              milestonePaymentPolicy: lumpSumMilestonePolicy.trim() || undefined,
+            }
+          : undefined,
+      costPlusTerms:
+        contractType === 'COST_PLUS'
+          ? {
+              feeModel: (costPlusFeeModel as any) || 'FLAT_PERCENT',
+              baseManagementFeePercent: Number(managementFeePercent) || 0,
+              materialsFeePercent: Number(materialsFeePercent) || Number(managementFeePercent) || 0,
+              laborSubcontractorFeePercent: Number(laborFeePercent) || Number(managementFeePercent) || 0,
+              machineryEquipmentFeePercent: Number(machineryFeePercent) || Number(managementFeePercent) || 0,
+              fixedMonthlyFeeAmount: Number(fixedMonthlyFeeAmount) || undefined,
+              revolvingFundAmount: Number(revolvingFundAmount) || 0,
+              revolvingFundReplenishPercent:
+                costPlusRevolvingReplenishPct !== '' && !Number.isNaN(Number(costPlusRevolvingReplenishPct))
+                  ? Number(costPlusRevolvingReplenishPct)
+                  : 70,
+              gmpCeiling: Number(costPlusGmpCeiling) || undefined,
+              deductionsOnFeeOnly: Boolean(costPlusDeductionsOnFeeOnly),
+              reimbursableCostsPolicy: costPlusReimbursablePolicy.trim() || undefined,
+              nonReimbursableCostsPolicy: costPlusNonReimbursablePolicy.trim() || undefined,
+            }
+          : undefined,
       cbsTerms:
         contractType === 'CBS'
           ? {
@@ -4969,6 +5477,7 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
     const parts = buildContractDatasheetReportParts(previewProject, 'portrait', false);
     const html = parts.standaloneHtml;
     const iframe = document.createElement('iframe');
+    iframe.setAttribute('sandbox', 'allow-modals allow-same-origin');
     iframe.style.position = 'fixed';
     iframe.style.width = '0';
     iframe.style.height = '0';
@@ -5019,6 +5528,13 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
       mat: materialsFeePercent,
       lab: laborFeePercent,
       mach: machineryFeePercent,
+      fixedMonthly: Number(fixedMonthlyFeeAmount) || 0,
+      revolving: Number(revolvingFundAmount) || 0,
+      revolvingReplenish: costPlusRevolvingReplenishPct,
+      gmp: Number(costPlusGmpCeiling) || 0,
+      deductionsOnFeeOnly: Boolean(costPlusDeductionsOnFeeOnly),
+      reimbursablePolicy: costPlusReimbursablePolicy,
+      nonReimbursablePolicy: costPlusNonReimbursablePolicy,
     });
     const currentCalendarKey = JSON.stringify({
       workingDays: workingDays.length > 0 ? workingDays : ['SAT', 'SUN', 'MON', 'TUE', 'WED', 'THU'],
@@ -5193,11 +5709,22 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
         }
       }
     } else if (contractType === 'LUMP_SUM') {
+      const lsTotalBase = Number(finalContractAmount || basics.initialAmount) || 0;
+      const lsTotalWeight = lumpSumRows.reduce((s, r) => s + (Number(r.weightPercent) || 0), 0);
+      const shouldAbsorbRemainder = lumpSumRows.length > 0 && Math.abs(lsTotalWeight - 100) <= 0.01;
+      let runningLsAmt = 0;
       step2Mapping = lumpSumRows.map((r, idx) => {
-        const amt = Math.round(((Number(finalContractAmount || basics.initialAmount) || 0) * (Number(r.weightPercent) || 0)) / 100);
+        const isLast = idx === lumpSumRows.length - 1;
+        const amt =
+          isLast && shouldAbsorbRemainder
+            ? Math.max(0, lsTotalBase - runningLsAmt)
+            : Math.round((lsTotalBase * (Number(r.weightPercent) || 0)) / 100);
+        runningLsAmt += amt;
         return {
           _sourceId: r.id,
           cbsCode: r.milestoneCode || `M-0${idx + 1}`,
+          wbsCode: r.wbsCode ? String(r.wbsCode).trim() : undefined,
+          targetDate: r.targetDate ? String(r.targetDate).trim() : undefined,
           description: r.description,
           milestoneCondition: r.paymentCondition,
           unit: 'مرحله (Milestone)',
@@ -5207,17 +5734,27 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
           weightPercent: Number(r.weightPercent) || 0,
           financialWeightPercent: Number(r.weightPercent) || 0,
           baselineStartDate: basics.startDate,
-          baselineEndDate: basics.endDate,
+          baselineEndDate: r.targetDate || basics.endDate,
           durationDays: 0,
           activityType: 'MILESTONE',
           predecessorCodes: '',
         };
       });
     } else {
+      const cpDirectTotal = costPlusRows.reduce((s, r) => s + Math.max(0, Number(r.estimatedCeiling) || 0), 0);
+      let runningCpWeight = 0;
       step2Mapping = costPlusRows.map((r, idx) => {
+        const isLast = idx === costPlusRows.length - 1;
         const feePct = getCostPlusRowFeePct(r);
-        const amt = Math.round((Number(r.estimatedCeiling) || 0) * (1 + feePct / 100));
-        const finWeight = finalContractAmount > 0 ? Number(((amt / finalContractAmount) * 100).toFixed(2)) : 0;
+        const directCost = Math.round(Math.max(0, Number(r.estimatedCeiling) || 0));
+        const amtWithFee = Math.round(directCost * (1 + feePct / 100));
+        const finWeight =
+          cpDirectTotal > 0
+            ? isLast
+              ? Number(Math.max(0, 100 - runningCpWeight).toFixed(2))
+              : Number(((directCost / cpDirectTotal) * 100).toFixed(2))
+            : 0;
+        runningCpWeight += finWeight;
         return {
           _sourceId: r.id,
           cbsCode: r.sectionCode || `SEC-0${idx + 1}`,
@@ -5225,11 +5762,14 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
           costCategory: r.costCategory || 'نیروی انسانی و پیمانکاران جزء',
           costPlusFeePercent: feePct,
           isFeeExempt: Boolean(r.isFeeExempt),
-          estimatedCeiling: Number(r.estimatedCeiling) || 0,
+          estimatedCeiling: directCost,
+          directCostAmount: directCost,
+          allocatedAmountWithFee: amtWithFee,
+          costPlusBudgetMode: 'DIRECT_COST' as const,
           unit: 'سقف بودجه بخش',
           quantity: 1,
-          unitPrice: amt,
-          allocatedAmount: amt,
+          unitPrice: directCost,
+          allocatedAmount: directCost,
           weightPercent: finWeight,
           financialWeightPercent: finWeight,
           baselineStartDate: basics.startDate,
@@ -5297,11 +5837,24 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
         });
       });
 
+      // Track LUMP_SUM milestone rows referencing codes NOT already allocated to normal activities, preventing double-counting
+      const lumpSumMilestoneUsageMap = new Map<string, number[]>();
+      if (contractType === 'LUMP_SUM') {
+        resolvedMatchesPerRow.forEach((meta, idx) => {
+          if (meta.isSummary || scheduleRows[idx].activityType !== 'MILESTONE') return;
+          const k = normMatchKey(meta.matched?.cbsCode);
+          if (!k || cbsCodeUsageMap.has(k)) return;
+          const list = lumpSumMilestoneUsageMap.get(k) || [];
+          list.push(idx);
+          lumpSumMilestoneUsageMap.set(k, list);
+        });
+      }
+
       // Pre-compute exact pro-rated shares per (cbsCode, rowIndex) so remainder goes to last linked activity
       const proratedShareByCodeAndIdx = new Map<string, Map<number, number>>();
       cbsCodeUsageMap.forEach((usage, codeKey) => {
         const item = step2ByCode.get(codeKey);
-        const totalAmt = Number(item?.allocatedAmount || 0);
+        const totalAmt = Number(item?.allocatedAmountWithFee ?? item?.allocatedAmount ?? 0);
         const shareMap = new Map<number, number>();
         if (usage.indices.length <= 1) {
           if (usage.indices.length === 1) shareMap.set(usage.indices[0], totalAmt);
@@ -5350,13 +5903,27 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
               if (!k || seenForSum.has(k)) return;
               seenForSum.add(k);
               const share = proratedShareByCodeAndIdx.get(k)?.get(idx);
-              matchedAllocation += share !== undefined ? share : Number(it.allocatedAmount || 0);
+              matchedAllocation += share !== undefined ? share : Number(it.allocatedAmountWithFee ?? it.allocatedAmount ?? 0);
             });
           } else if (finalContractAmount > 0 && weight > 0) {
             matchedAllocation = Math.round((finalContractAmount * weight) / 100);
           }
         } else if (act.activityType === 'MILESTONE' && contractType === 'LUMP_SUM') {
-          matchedAllocation = Number(matched?.allocatedAmount || 0);
+          const mk = normMatchKey(matched?.cbsCode);
+          if (mk && !cbsCodeUsageMap.has(mk)) {
+            const mIndices = lumpSumMilestoneUsageMap.get(mk) || [];
+            if (mIndices.length <= 1) {
+              matchedAllocation = Number(matched?.allocatedAmount || 0);
+            } else {
+              const pos = mIndices.indexOf(idx);
+              const totalMsAmt = Number(matched?.allocatedAmount || 0);
+              const baseSplit = Math.floor(totalMsAmt / mIndices.length);
+              matchedAllocation =
+                pos === mIndices.length - 1
+                  ? Math.max(0, totalMsAmt - baseSplit * (mIndices.length - 1))
+                  : baseSplit;
+            }
+          }
         }
 
         const finWeight =
@@ -5680,6 +6247,73 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                   : undefined,
             }
           : undefined,
+      lumpSumTerms:
+        contractType === 'LUMP_SUM'
+          ? {
+              variationValuationBasis: lumpSumValuationBasis,
+              variationReferencePriceList: lumpSumRefPriceList.trim() || undefined,
+              variationPlusMinusPercent: Number(lumpSumVariationPlusMinusPct) || 0,
+              variationCoefficient:
+                lumpSumVariationCoeff !== '' && !Number.isNaN(Number(lumpSumVariationCoeff))
+                  ? Number(lumpSumVariationCoeff)
+                  : 1,
+              maxVariationCeilingPercent: Number(lumpSumMaxVariationPct) || 0,
+              adjustmentType: lumpSumAdjustmentType,
+              adjustmentFormulaNotes:
+                lumpSumAdjustmentType === 'FORMULA_BASED' && lumpSumAdjustmentFormulaNotes.trim()
+                  ? lumpSumAdjustmentFormulaNotes.trim()
+                  : undefined,
+              adjustmentFixedCoeff:
+                lumpSumAdjustmentType === 'FORMULA_BASED' &&
+                lumpSumAdjFixedCoeff !== '' &&
+                !Number.isNaN(Number(lumpSumAdjFixedCoeff))
+                  ? Math.max(0, Math.min(1, Number(lumpSumAdjFixedCoeff)))
+                  : undefined,
+              adjustmentDefaultCoeff:
+                lumpSumAdjustmentType !== 'FIXED_NO_ADJUSTMENT' &&
+                lumpSumAdjDefaultCoeff !== '' &&
+                !Number.isNaN(Number(lumpSumAdjDefaultCoeff))
+                  ? Math.max(0.01, Math.min(1, Number(lumpSumAdjDefaultCoeff)))
+                  : undefined,
+              hasForeignCurrencyPortion: Boolean(lumpSumHasForeignCurrency),
+              foreignCurrencyCode: lumpSumHasForeignCurrency
+                ? lumpSumForeignCurrencyCode.trim() || 'EUR'
+                : undefined,
+              foreignCurrencyPortionPercent:
+                lumpSumHasForeignCurrency &&
+                lumpSumForeignPortionPct !== '' &&
+                !Number.isNaN(Number(lumpSumForeignPortionPct))
+                  ? Math.max(0, Math.min(100, Number(lumpSumForeignPortionPct)))
+                  : undefined,
+              baseExchangeRate:
+                lumpSumHasForeignCurrency &&
+                lumpSumBaseExchangeRate !== '' &&
+                Number(lumpSumBaseExchangeRate) > 0
+                  ? Number(lumpSumBaseExchangeRate)
+                  : undefined,
+              milestonePaymentPolicy: lumpSumMilestonePolicy.trim() || undefined,
+            }
+          : undefined,
+      costPlusTerms:
+        contractType === 'COST_PLUS'
+          ? {
+              feeModel: (costPlusFeeModel as any) || 'FLAT_PERCENT',
+              baseManagementFeePercent: Number(managementFeePercent) || 0,
+              materialsFeePercent: Number(materialsFeePercent) || Number(managementFeePercent) || 0,
+              laborSubcontractorFeePercent: Number(laborFeePercent) || Number(managementFeePercent) || 0,
+              machineryEquipmentFeePercent: Number(machineryFeePercent) || Number(managementFeePercent) || 0,
+              fixedMonthlyFeeAmount: Number(fixedMonthlyFeeAmount) || undefined,
+              revolvingFundAmount: Number(revolvingFundAmount) || 0,
+              revolvingFundReplenishPercent:
+                costPlusRevolvingReplenishPct !== '' && !Number.isNaN(Number(costPlusRevolvingReplenishPct))
+                  ? Number(costPlusRevolvingReplenishPct)
+                  : 70,
+              gmpCeiling: Number(costPlusGmpCeiling) || undefined,
+              deductionsOnFeeOnly: Boolean(costPlusDeductionsOnFeeOnly),
+              reimbursableCostsPolicy: costPlusReimbursablePolicy.trim() || undefined,
+              nonReimbursableCostsPolicy: costPlusNonReimbursablePolicy.trim() || undefined,
+            }
+          : undefined,
       paymentTerms: basics.paymentTerms,
       billingPeriod: contractType === 'LUMP_SUM' ? 'بر اساس تحقق مراحل (Milestones)' : 'ماهانه',
       adjustmentPeriod:
@@ -5690,9 +6324,7 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
             ? `تعدیل فرمولی EPC (نشریه ۵۴۹۰)${cbsAdjustmentFormulaNotes ? ` - ${cbsAdjustmentFormulaNotes}` : ''}`
             : `تعدیل شاخصی EPC (نشریه ۵۴۹۰)${adjustmentBaseQuarter && adjustmentBaseYear ? ` - مبنا: ${adjustmentBaseQuarter} ${adjustmentBaseYear}` : ''}`
           : contractType === 'LUMP_SUM' && lumpSumAdjustmentType !== 'FIXED_NO_ADJUSTMENT'
-          ? lumpSumAdjustmentType === 'INDEX_BASED'
-            ? 'تعدیل سرجمع بر اساس شاخص کل'
-            : 'تعدیل سرجمع فرمولی'
+          ? `${lumpSumAdjustmentType === 'INDEX_BASED' ? 'تعدیل سرجمع بر اساس شاخص کل' : 'تعدیل سرجمع فرمولی'}${adjustmentBaseQuarter && adjustmentBaseYear ? ` - مبنا: ${adjustmentBaseQuarter} ${adjustmentBaseYear}` : ''}`
           : 'فاقد تعدیل',
       adjustmentBaseQuarter: adjustmentBaseQuarter || undefined,
       adjustmentBaseYear: adjustmentBaseYear || undefined,
@@ -5746,16 +6378,34 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
       otherDeductions:
         contractType === 'CBS'
           ? 'طبق شرایط عمومی پیمان EPC (نشریه ۵۴۹۰)'
+          : contractType === 'LUMP_SUM'
+          ? 'طبق شرایط عمومی پیمان سرجمع (بخشنامه ۶۴۰۵)'
+          : contractType === 'COST_PLUS'
+          ? costPlusDeductionsOnFeeOnly
+            ? 'طبق قرارداد مدیریت پیمان (مبنای کسور قانونی: صرفاً حق‌الزحمه مدیریت)'
+            : 'طبق قرارداد مدیریت پیمان (مبنای کسور قانونی: کل ناخالص کارکرد)'
           : 'طبق شرایط عمومی پیمان (نشریه ۴۳۱۱)',
       specialConditions:
         contractType === 'UNIT_PRICE'
           ? `ضریب کل پیمان: ${totalUnitPriceCoefficient.toFixed(4)} (${coefficients.map((c) => `${c.title}: ${c.factor}`).join(' × ')})`
           : contractType === 'CBS'
           ? `پیمان EPC / CBS (نشریه ۵۴۹۰) | سقف تغییر محدوده: ±${cbsMaxVariationCeilingPct}٪ | سقف جریمه تأخیر: ${cbsLiquidatedDamagesCapPct !== '' ? cbsLiquidatedDamagesCapPct : 10}٪${cbsHasForeignCurrency ? ` | بخش ارزی: ${cbsForeignCurrencyCode}` : ''}`
+          : contractType === 'LUMP_SUM'
+          ? `پیمان سرجمع (بخشنامه ۶۴۰۵) | سقف تغییرات: ±${lumpSumMaxVariationPct}٪ | ضریب تغییرات: ${lumpSumVariationCoeff || 1}${lumpSumRefPriceList ? ` | مرجع: ${lumpSumRefPriceList}` : ''}${lumpSumAdjustmentType === 'FIXED_NO_ADJUSTMENT' ? ' | مقطوع بدون تعدیل' : ` | مشمول تعدیل${adjustmentBaseQuarter && adjustmentBaseYear ? ` (${adjustmentBaseQuarter} ${adjustmentBaseYear})` : ''}`}`
           : contractType === 'COST_PLUS'
-          ? `مدیریت پیمان با حق‌الزحمه ${managementFeePercent}٪${costPlusGmpCeiling > 0 ? ` | سقف GMP: ${costPlusGmpCeiling.toLocaleString('fa-IR')}` : ''}`
+          ? `مدیریت پیمان (${
+              costPlusFeeModel === 'TIERED_BY_CATEGORY'
+                ? `کارمزد تفکیکی: مصالح ${materialsFeePercent || 0}٪ / دستمزد ${laborFeePercent || 0}٪ / ماشین‌آلات ${machineryFeePercent || 0}٪`
+                : costPlusFeeModel === 'FIXED_FEE_PLUS_PERCENT'
+                ? `ثابت ماهانه ${Number(fixedMonthlyFeeAmount || 0).toLocaleString('fa-IR')} ${basics.currency || 'ریال'} + ${managementFeePercent || 0}٪`
+                : `کارمزد ثابت ${managementFeePercent || 0}٪`
+            })${costPlusGmpCeiling > 0 ? ` | سقف GMP: ${costPlusGmpCeiling.toLocaleString('fa-IR')}` : ''}${costPlusDeductionsOnFeeOnly ? ' | کسور قانونی صرفاً بر حق‌الزحمه' : ''}`
           : '',
-      cbsMapping: contractType === 'CBS' && financialCbsClean.length > 0 ? financialCbsClean : unifiedMapping,
+      cbsMapping:
+        (contractType === 'CBS' || contractType === 'LUMP_SUM' || contractType === 'COST_PLUS') &&
+        financialCbsClean.length > 0
+          ? financialCbsClean
+          : unifiedMapping,
       contractCoefficients: contractType === 'UNIT_PRICE' ? coefficients : undefined,
       managementFeePercent: contractType === 'COST_PLUS' ? Number(managementFeePercent) || 0 : undefined,
       calendarConfig: calendarConfigPayload,
@@ -5852,14 +6502,58 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
         machineryFeePercent: Number(machineryFeePercent) || 0,
         fixedMonthlyFeeAmount: Number(fixedMonthlyFeeAmount) || 0,
         revolvingFundAmount: Number(revolvingFundAmount) || 0,
+        revolvingFundReplenishPercent:
+          costPlusRevolvingReplenishPct !== '' && !Number.isNaN(Number(costPlusRevolvingReplenishPct))
+            ? Number(costPlusRevolvingReplenishPct)
+            : 70,
         gmpCeiling: Number(costPlusGmpCeiling) || 0,
+        deductionsOnFeeOnly: Boolean(costPlusDeductionsOnFeeOnly),
+        reimbursableCostsPolicy: costPlusReimbursablePolicy.trim() || undefined,
+        nonReimbursableCostsPolicy: costPlusNonReimbursablePolicy.trim() || undefined,
       },
       lumpSumDetails: {
         variationValuationBasis: lumpSumValuationBasis,
         variationReferencePriceList: lumpSumRefPriceList,
         variationPlusMinusPercent: Number(lumpSumVariationPlusMinusPct) || 0,
+        variationCoefficient:
+          lumpSumVariationCoeff !== '' && !Number.isNaN(Number(lumpSumVariationCoeff))
+            ? Number(lumpSumVariationCoeff)
+            : 1,
         maxVariationCeilingPercent: Number(lumpSumMaxVariationPct) || 0,
         adjustmentType: lumpSumAdjustmentType,
+        adjustmentFormulaNotes:
+          lumpSumAdjustmentType === 'FORMULA_BASED' && lumpSumAdjustmentFormulaNotes.trim()
+            ? lumpSumAdjustmentFormulaNotes.trim()
+            : undefined,
+        adjustmentFixedCoeff:
+          lumpSumAdjustmentType === 'FORMULA_BASED' &&
+          lumpSumAdjFixedCoeff !== '' &&
+          !Number.isNaN(Number(lumpSumAdjFixedCoeff))
+            ? Math.max(0, Math.min(1, Number(lumpSumAdjFixedCoeff)))
+            : undefined,
+        adjustmentDefaultCoeff:
+          lumpSumAdjustmentType !== 'FIXED_NO_ADJUSTMENT' &&
+          lumpSumAdjDefaultCoeff !== '' &&
+          !Number.isNaN(Number(lumpSumAdjDefaultCoeff))
+            ? Math.max(0.01, Math.min(1, Number(lumpSumAdjDefaultCoeff)))
+            : undefined,
+        hasForeignCurrencyPortion: Boolean(lumpSumHasForeignCurrency),
+        foreignCurrencyCode: lumpSumHasForeignCurrency
+          ? lumpSumForeignCurrencyCode.trim() || 'EUR'
+          : undefined,
+        foreignCurrencyPortionPercent:
+          lumpSumHasForeignCurrency &&
+          lumpSumForeignPortionPct !== '' &&
+          !Number.isNaN(Number(lumpSumForeignPortionPct))
+            ? Math.max(0, Math.min(100, Number(lumpSumForeignPortionPct)))
+            : undefined,
+        baseExchangeRate:
+          lumpSumHasForeignCurrency &&
+          lumpSumBaseExchangeRate !== '' &&
+          Number(lumpSumBaseExchangeRate) > 0
+            ? Number(lumpSumBaseExchangeRate)
+            : undefined,
+        milestonePaymentPolicy: lumpSumMilestonePolicy.trim() || undefined,
       },
       cbsDetails: {
         isAdjustable: Boolean(basics.cbsIsAdjustable),
@@ -5927,7 +6621,11 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
             : 10
           : 0,
       },
-      financialCbsMapping: contractType === 'CBS' && financialCbsClean.length > 0 ? financialCbsClean : undefined,
+      financialCbsMapping:
+        (contractType === 'CBS' || contractType === 'LUMP_SUM' || contractType === 'COST_PLUS') &&
+        financialCbsClean.length > 0
+          ? financialCbsClean
+          : undefined,
       unitPriceDetails:
         contractType === 'UNIT_PRICE'
           ? {
@@ -6832,10 +7530,19 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                       <div className="flex items-center gap-2 min-w-0">
                         <History size={15} className="text-amber-600 shrink-0" />
                         <div className="min-w-0">
-                          <div className="text-xs font-black truncate">الحاقیه‌ها و ماده ۲۹ (۲۵٪)</div>
+                          <div className="text-xs font-black truncate">
+                            {contractType === 'COST_PLUS'
+                              ? 'الحاقیه‌ها و سقف GMP'
+                              : contractType === 'LUMP_SUM'
+                                ? 'الحاقیه‌ها و سقف تغییرات سرجمع'
+                                : contractType === 'CBS'
+                                  ? 'الحاقیه‌ها و سقف ساختار شکست'
+                                  : 'الحاقیه‌ها و ماده ۲۹ (۲۵٪)'}
+                          </div>
                           <div
                             className={`text-[10.5px] tabular-nums truncate ${
-                              article29Metrics.isOver25 || article29Metrics.isNewWorkOver10
+                              contractType !== 'COST_PLUS' &&
+                              (article29Metrics.isOver25 || article29Metrics.isNewWorkOver10)
                                 ? 'text-rose-600 dark:text-rose-400 font-bold'
                                 : 'text-stone-500 dark:text-slate-400'
                             }`}
@@ -7035,26 +7742,28 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                             />
                           </div>
 
-                          <div className="space-y-1">
-                            <label className="text-[11px] font-bold text-stone-600 dark:text-slate-300 block">
-                              مصالح پای‌کار — ماده ۳۷ (٪)
-                            </label>
-                            <input
-                              type="number"
-                              min={0}
-                              max={100}
-                              step="1"
-                              value={basics.materialsOnSitePercent}
-                              onChange={(e) =>
-                                setBasics({
-                                  ...basics,
-                                  materialsOnSitePercent: e.target.value === '' ? ('' as any) : Number(e.target.value),
-                                })
-                              }
-                              placeholder="پیش‌فرض: 70"
-                              className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 rounded-xl text-xs font-bold tabular-nums"
-                            />
-                          </div>
+                          {contractType !== 'LUMP_SUM' && contractType !== 'COST_PLUS' && (
+                            <div className="space-y-1">
+                              <label className="text-[11px] font-bold text-stone-600 dark:text-slate-300 block">
+                                مصالح پای‌کار — ماده ۳۷ (٪)
+                              </label>
+                              <input
+                                type="number"
+                                min={0}
+                                max={100}
+                                step="1"
+                                value={basics.materialsOnSitePercent}
+                                onChange={(e) =>
+                                  setBasics({
+                                    ...basics,
+                                    materialsOnSitePercent: e.target.value === '' ? ('' as any) : Number(e.target.value),
+                                  })
+                                }
+                                placeholder="پیش‌فرض: 70"
+                                className="w-full px-3 py-2 bg-white dark:bg-slate-900 border border-stone-200 dark:border-slate-700 rounded-xl text-xs font-bold tabular-nums"
+                              />
+                            </div>
+                          )}
 
                           <div className="space-y-1">
                             <label className="text-[11px] font-bold text-stone-600 dark:text-slate-300 block">
@@ -8066,6 +8775,11 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                               const amt = Number(rev.amountDifference) || 0;
                               const isNeg = amt < 0;
                               const dur = Number(rev.durationDifference) || 0;
+                              const isGmpRev =
+                                contractType === 'COST_PLUS' &&
+                                (String((rev as any).variationType || '').toUpperCase() === 'CEILING_AMENDMENT' ||
+                                  ((rev as any).gmpCeilingDelta !== undefined && Number((rev as any).gmpCeilingDelta) !== 0));
+                              const gmpDeltaVal = Number((rev as any).gmpCeilingDelta ?? amt);
                               return (
                                 <div
                                   key={rev.id}
@@ -8075,7 +8789,7 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                                     <span className="font-black text-amber-700 dark:text-amber-400">{rev.version}</span>
                                     <span className="text-stone-300 dark:text-slate-700">·</span>
                                     <span className="text-[11px] font-bold text-stone-500 dark:text-slate-400">
-                                      {revTypeLabels[rev.type] || 'الحاقیه'}
+                                      {isGmpRev ? 'الحاقیه اصلاح سقف GMP' : (revTypeLabels[rev.type] || 'الحاقیه')}
                                     </span>
                                     {rev.date && (
                                       <span className="text-[11px] font-mono text-stone-400">{rev.date}</span>
@@ -8091,6 +8805,11 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                                       >
                                         {isNeg ? '-' : '+'}
                                         {formatThreeByThree(Math.abs(amt))} {basics.currency || 'ریال'}
+                                      </span>
+                                    )}
+                                    {isGmpRev && gmpDeltaVal !== 0 && (
+                                      <span className="px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 text-[10px] font-black tabular-nums">
+                                        GMP: {gmpDeltaVal > 0 ? '+' : '-'}{formatThreeByThree(Math.abs(gmpDeltaVal))}
                                       </span>
                                     )}
                                     {dur !== 0 && (
@@ -8294,6 +9013,8 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
             const costPlusModelLabel =
               costPlusFeeModel === 'TIERED_BY_CATEGORY'
                 ? 'تفکیکی'
+                : costPlusFeeModel === 'FIXED_FEE_PLUS_PERCENT'
+                ? `ثابت ماهانه + ${managementFeePercent !== '' ? `${managementFeePercent}٪` : '۰٪'}`
                 : managementFeePercent !== ''
                 ? `ثابت ${managementFeePercent}٪`
                 : 'تعیین‌نشده';
@@ -8725,18 +9446,35 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                         )}
 
                         {contractType === 'LUMP_SUM' && (
-                          <button
-                            type="button"
-                            onClick={() => toggleStep2Drawer('LUMP_SUM_TERMS')}
-                            className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
-                              activeStep2Drawer === 'LUMP_SUM_TERMS'
-                                ? 'bg-stone-900 dark:bg-amber-500 text-white dark:text-stone-950 border-stone-900 dark:border-amber-500'
-                                : 'bg-white dark:bg-slate-900 text-stone-700 dark:text-slate-200 border-stone-200 dark:border-slate-700 hover:border-stone-300'
-                            }`}
-                          >
-                            <span>شرایط تغییرات و تعدیل</span>
-                            {activeStep2Drawer === 'LUMP_SUM_TERMS' ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => toggleStep2Drawer('LUMP_SUM_TERMS')}
+                              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
+                                activeStep2Drawer === 'LUMP_SUM_TERMS'
+                                  ? 'bg-stone-900 dark:bg-amber-500 text-white dark:text-stone-950 border-stone-900 dark:border-amber-500'
+                                  : 'bg-white dark:bg-slate-900 text-stone-700 dark:text-slate-200 border-stone-200 dark:border-slate-700 hover:border-stone-300'
+                              }`}
+                            >
+                              <span>شرایط تغییرات و تعدیل</span>
+                              {activeStep2Drawer === 'LUMP_SUM_TERMS' ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                            </button>
+
+                            {lumpSumAdjustmentType !== 'FIXED_NO_ADJUSTMENT' && (
+                              <button
+                                type="button"
+                                onClick={() => toggleStep2Drawer('ADJUSTMENT')}
+                                className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
+                                  activeStep2Drawer === 'ADJUSTMENT'
+                                    ? 'bg-stone-900 dark:bg-amber-500 text-white dark:text-stone-950 border-stone-900 dark:border-amber-500'
+                                    : 'bg-white dark:bg-slate-900 text-stone-700 dark:text-slate-200 border-stone-200 dark:border-slate-700 hover:border-stone-300'
+                                }`}
+                              >
+                                <span>مبنای تعدیل سرجمع ({adjustmentSummaryLabel})</span>
+                                {activeStep2Drawer === 'ADJUSTMENT' ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                              </button>
+                            )}
+                          </>
                         )}
 
                         {contractType === 'CBS' && basics.cbsIsAdjustable && (
@@ -9020,7 +9758,9 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                     )}
 
                     {activeStep2Drawer === 'ADJUSTMENT' &&
-                      (contractType === 'UNIT_PRICE' || (contractType === 'CBS' && basics.cbsIsAdjustable)) && (
+                      (contractType === 'UNIT_PRICE' ||
+                        (contractType === 'CBS' && basics.cbsIsAdjustable) ||
+                        (contractType === 'LUMP_SUM' && lumpSumAdjustmentType !== 'FIXED_NO_ADJUSTMENT')) && (
                         <div className="p-4 border-t border-stone-200 dark:border-slate-800 space-y-3 animate-fadeIn">
                           <div className="flex items-center justify-between gap-2">
                             <div>
@@ -9083,6 +9823,109 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                               />
                             </div>
                           </div>
+
+                          {contractType === 'LUMP_SUM' && (
+                            <div className="pt-3 border-t border-stone-200/80 dark:border-slate-800 space-y-3">
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                {lumpSumAdjustmentType === 'FORMULA_BASED' && (
+                                  <div>
+                                    <label className="text-[11px] font-bold text-stone-600 dark:text-slate-300 block mb-1">
+                                      ضریب ثابت غیرمشمول تعدیل (a)
+                                    </label>
+                                    <input
+                                      type="number"
+                                      min={0}
+                                      max={1}
+                                      step="0.01"
+                                      value={lumpSumAdjFixedCoeff}
+                                      onChange={(e) => setLumpSumAdjFixedCoeff(e.target.value)}
+                                      placeholder="مثال: 0.15"
+                                      className="w-full px-2.5 py-1.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-black ltr text-left tabular-nums"
+                                    />
+                                  </div>
+                                )}
+                                <div>
+                                  <label className="text-[11px] font-bold text-stone-600 dark:text-slate-300 block mb-1">
+                                    ضریب قراردادی تعدیل (حداکثر ۱٫۰۰)
+                                  </label>
+                                  <input
+                                    type="number"
+                                    min={0.01}
+                                    max={1}
+                                    step="0.005"
+                                    value={lumpSumAdjDefaultCoeff}
+                                    onChange={(e) => setLumpSumAdjDefaultCoeff(e.target.value)}
+                                    placeholder={lumpSumAdjustmentType === 'FORMULA_BASED' ? '1.00' : '0.95'}
+                                    className="w-full px-2.5 py-1.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-black ltr text-left tabular-nums"
+                                  />
+                                </div>
+                                {lumpSumAdjustmentType === 'FORMULA_BASED' && (
+                                  <div>
+                                    <label className="text-[11px] font-bold text-stone-600 dark:text-slate-300 block mb-1">
+                                      شرح فرمول اختصاصی تعدیل سرجمع
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={lumpSumAdjustmentFormulaNotes}
+                                      onChange={(e) => setLumpSumAdjustmentFormulaNotes(e.target.value)}
+                                      placeholder="مثال: P = P0 * (0.15 + 0.85 * (I / I0))"
+                                      className="w-full px-2.5 py-1.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-medium ltr text-left"
+                                    />
+                                  </div>
+                                )}
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-3 pt-1">
+                                <label className="flex items-center gap-2 text-xs font-bold text-stone-700 dark:text-slate-200 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={lumpSumHasForeignCurrency}
+                                    onChange={(e) => setLumpSumHasForeignCurrency(e.target.checked)}
+                                    className="w-4 h-4 accent-amber-600 rounded"
+                                  />
+                                  <span>قرارداد سرجمع دارای بخش ارزی (غیرمشمول تعدیل ریالی) است</span>
+                                </label>
+                                {lumpSumHasForeignCurrency && (
+                                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 w-full">
+                                    <div>
+                                      <label className="text-[10px] font-bold text-stone-500 block mb-1">کد ارز</label>
+                                      <input
+                                        type="text"
+                                        value={lumpSumForeignCurrencyCode}
+                                        onChange={(e) => setLumpSumForeignCurrencyCode(e.target.value.toUpperCase())}
+                                        placeholder="EUR / USD"
+                                        className="w-full px-2.5 py-1.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-black ltr text-left"
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="text-[10px] font-bold text-stone-500 block mb-1">سهم ارزی عمومی (٪)</label>
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        max={100}
+                                        step="1"
+                                        value={lumpSumForeignPortionPct}
+                                        onChange={(e) => setLumpSumForeignPortionPct(e.target.value)}
+                                        placeholder="مثال: 30"
+                                        className="w-full px-2.5 py-1.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-black ltr text-left tabular-nums"
+                                      />
+                                    </div>
+                                    <div>
+                                      <label className="text-[10px] font-bold text-stone-500 block mb-1">نرخ ارز مبنا (ریال)</label>
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        value={lumpSumBaseExchangeRate}
+                                        onChange={(e) => setLumpSumBaseExchangeRate(e.target.value)}
+                                        placeholder="مثال: 500000"
+                                        className="w-full px-2.5 py-1.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-black ltr text-left tabular-nums"
+                                      />
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          )}
                         </div>
                       )}
 
@@ -9436,6 +10279,8 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                                   </label>
                                   <input
                                     type="number"
+                                    min={0}
+                                    max={100}
                                     step="0.5"
                                     value={managementFeePercent}
                                     onChange={(e) =>
@@ -9469,6 +10314,8 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                                   <label className="text-[11px] font-bold text-stone-500 block mb-1">مصالح (٪)</label>
                                   <input
                                     type="number"
+                                    min={0}
+                                    max={100}
                                     step="0.5"
                                     value={materialsFeePercent}
                                     onChange={(e) =>
@@ -9482,6 +10329,8 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                                   <label className="text-[11px] font-bold text-stone-500 block mb-1">دستمزد (٪)</label>
                                   <input
                                     type="number"
+                                    min={0}
+                                    max={100}
                                     step="0.5"
                                     value={laborFeePercent}
                                     onChange={(e) =>
@@ -9495,6 +10344,8 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                                   <label className="text-[11px] font-bold text-stone-500 block mb-1">ماشین‌آلات (٪)</label>
                                   <input
                                     type="number"
+                                    min={0}
+                                    max={100}
                                     step="0.5"
                                     value={machineryFeePercent}
                                     onChange={(e) =>
@@ -9506,6 +10357,18 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                                 </div>
                               </div>
                             )}
+
+                            <label className="flex items-start gap-2 pt-1 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={costPlusDeductionsOnFeeOnly}
+                                onChange={(e) => setCostPlusDeductionsOnFeeOnly(e.target.checked)}
+                                className="mt-0.5 w-3.5 h-3.5 rounded accent-amber-600"
+                              />
+                              <span className="text-[11px] font-bold text-stone-700 dark:text-slate-300 leading-relaxed">
+                                اعمال کسور قانونی (بیمه، مالیات، حسن انجام کار، ارزش افزوده) صرفاً روی حق‌الزحمه مدیریت پیمان
+                              </span>
+                            </label>
                           </div>
 
                           {/* Section B: GMP & Revolving Fund */}
@@ -9513,7 +10376,7 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                             <div className="text-[11px] font-black text-stone-700 dark:text-slate-200">
                               ۲. سقف تضمین‌شده (GMP) و تنخواه گردان
                             </div>
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                               <div>
                                 <label className="text-[11px] font-bold text-stone-500 block mb-1">
                                   سقف تضمین‌شده GMP ({currencyLabel})
@@ -9544,7 +10407,52 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                                   className="w-full px-2.5 py-1.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-bold ltr text-left tabular-nums"
                                 />
                               </div>
+                              <div>
+                                <label className="text-[11px] font-bold text-stone-500 block mb-1">
+                                  حد شارژ مجدد تنخواه (٪)
+                                </label>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={100}
+                                  step="5"
+                                  value={costPlusRevolvingReplenishPct}
+                                  onChange={(e) =>
+                                    setCostPlusRevolvingReplenishPct(e.target.value === '' ? '' : Number(e.target.value))
+                                  }
+                                  placeholder="70"
+                                  className="w-full px-2.5 py-1.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-bold ltr text-left tabular-nums"
+                                />
+                              </div>
                             </div>
+                          </div>
+                        </div>
+
+                        {/* Section C: Reimbursable & Non-Reimbursable Policies */}
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2 border-t border-stone-100 dark:border-slate-800">
+                          <div>
+                            <label className="text-[11px] font-bold text-stone-500 block mb-1">
+                              ضابطه هزینه‌های قابل بازپرداخت (Reimbursable Costs)
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={costPlusReimbursablePolicy}
+                              onChange={(e) => setCostPlusReimbursablePolicy(e.target.value)}
+                              placeholder="مثال: کلیه خریدهای مستقیم مصالح، دستمزد کارگاهی و اجاره ماشین‌آلات با فاکتور رسمی و تأیید مشاور..."
+                              className="w-full px-2.5 py-1.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-medium resize-none"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[11px] font-bold text-stone-500 block mb-1">
+                              ضابطه هزینه‌های غیرقابل بازپرداخت (Non-Reimbursable)
+                            </label>
+                            <textarea
+                              rows={2}
+                              value={costPlusNonReimbursablePolicy}
+                              onChange={(e) => setCostPlusNonReimbursablePolicy(e.target.value)}
+                              placeholder="مثال: هزینه‌های دفتر مرکزی مدیر پیمان، دوباره‌کاری ناشی از قصور، جرایم قانونی و هزینه‌های بدون مستند..."
+                              className="w-full px-2.5 py-1.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-medium resize-none"
+                            />
                           </div>
                         </div>
                       </div>
@@ -9555,10 +10463,10 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                         <div className="flex items-center justify-between gap-2">
                           <div>
                             <h4 className="text-xs font-black text-stone-900 dark:text-white">
-                              شرایط تغییرات مقادیر و تعدیل پیمان سرجمع
+                              شرایط تغییرات مقادیر و تعدیل پیمان سرجمع (بخشنامه ۶۴۰۵)
                             </h4>
                             <p className="text-[11px] text-stone-500 dark:text-slate-400">
-                              مبنای قیمت‌گذاری کارهای جدید و سقف مجاز تغییرات جهت ارجاع به دفتر فنی.
+                              مبنای قیمت‌گذاری کارهای جدید، ضریب تغییرات، سقف مجاز و نحوه پرداخت مراحل جهت ارجاع به دفتر فنی.
                             </p>
                           </div>
                           <button
@@ -9571,7 +10479,7 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                           </button>
                         </div>
 
-                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
                           <div>
                             <label className="text-[11px] font-bold text-stone-500 block mb-1">مبنای قیمت‌گذاری تغییرات</label>
                             <select
@@ -9595,7 +10503,7 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                             />
                           </div>
                           <div>
-                            <label className="text-[11px] font-bold text-stone-500 block mb-1">ضریب تغییرات (٪)</label>
+                            <label className="text-[11px] font-bold text-stone-500 block mb-1">پلاس/مینوس تغییرات (٪)</label>
                             <input
                               type="number"
                               step="0.5"
@@ -9606,12 +10514,28 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                             />
                           </div>
                           <div>
+                            <label className="text-[11px] font-bold text-stone-500 block mb-1">ضریب کلی تغییرات</label>
+                            <input
+                              type="number"
+                              min={0}
+                              step="0.01"
+                              value={lumpSumVariationCoeff}
+                              onChange={(e) =>
+                                setLumpSumVariationCoeff(e.target.value === '' ? '' : Number(e.target.value))
+                              }
+                              placeholder="1.00"
+                              className="w-full px-2.5 py-1.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-black ltr text-left tabular-nums"
+                            />
+                          </div>
+                          <div>
                             <label className="text-[11px] font-bold text-stone-500 block mb-1">سقف مجاز تغییرات (٪)</label>
                             <input
                               type="number"
+                              min={0}
+                              max={100}
                               step="1"
                               value={lumpSumMaxVariationPct}
-                              onChange={(e) => setLumpSumMaxVariationPct(Number(e.target.value) || 0)}
+                              onChange={(e) => setLumpSumMaxVariationPct(Math.max(0, Math.min(100, Number(e.target.value) || 0)))}
                               placeholder="10"
                               className="w-full px-2.5 py-1.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-black ltr text-left tabular-nums"
                             />
@@ -9628,6 +10552,30 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                               <option value="FORMULA_BASED">فرمول اختصاصی</option>
                             </select>
                           </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 items-end pt-1">
+                          <div className="lg:col-span-2">
+                            <label className="text-[11px] font-bold text-stone-500 block mb-1">
+                              ضابطه پرداخت مراحل (Milestone Payment Policy)
+                            </label>
+                            <input
+                              type="text"
+                              value={lumpSumMilestonePolicy}
+                              onChange={(e) => setLumpSumMilestonePolicy(e.target.value)}
+                              placeholder="مثال: پرداخت هر مرحله منوط به تکمیل ۱۰۰٪ شرح کار، ارائه مستندات کنترل کیفیت و تأیید صورت‌جلسه تحویل مرحله توسط دستگاه نظارت"
+                              className="w-full px-2.5 py-1.5 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-medium"
+                            />
+                          </div>
+                          {lumpSumAdjustmentType !== 'FIXED_NO_ADJUSTMENT' && (
+                            <button
+                              type="button"
+                              onClick={() => setActiveStep2Drawer('ADJUSTMENT')}
+                              className="px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/50 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 text-xs font-black cursor-pointer transition-colors"
+                            >
+                              تنظیم دوره مبنای تعدیل ({adjustmentSummaryLabel})
+                            </button>
+                          )}
                         </div>
                       </div>
                     )}
@@ -10341,93 +11289,139 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                           <thead className="bg-stone-50 dark:bg-slate-800/90 text-stone-600 dark:text-slate-300 font-black sticky top-0 z-10 border-b border-stone-200 dark:border-slate-700">
                             <tr>
                               <th className="p-2.5">کد مرحله</th>
-                              <th className="p-2.5 min-w-[220px]">شرح مرحله کاری</th>
+                              <th className="p-2.5">کد WBS</th>
+                              <th className="p-2.5 min-w-[200px]">شرح مرحله کاری</th>
                               <th className="p-2.5">درصد وزنی (٪)</th>
-                              <th className="p-2.5 min-w-[220px]">شرط پرداخت</th>
+                              <th className="p-2.5">تاریخ هدف</th>
+                              <th className="p-2.5 min-w-[190px]">شرط پرداخت</th>
                               <th className="p-2.5">مبلغ مرحله ({currencyLabel})</th>
                               <th className="p-2.5 w-10"></th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-stone-100 dark:divide-slate-800">
-                            {filteredLumpSumRows.map((row) => {
-                              const stageAmount = Math.round(
-                                ((Number(basics.initialAmount) || 0) * (Number(row.weightPercent) || 0)) / 100
-                              );
-                              return (
-                                <tr key={row.id} className="hover:bg-stone-50/80 dark:hover:bg-slate-800/40">
-                                  <td className="p-2">
-                                    <input
-                                      type="text"
-                                      value={row.milestoneCode}
-                                      placeholder="M-01"
-                                      onChange={(e) =>
-                                        setLumpSumRows((prev) =>
-                                          prev.map((r) => (r.id === row.id ? { ...r, milestoneCode: e.target.value } : r))
-                                        )
-                                      }
-                                      className="w-24 px-2 py-1 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-bold tabular-nums"
-                                    />
-                                  </td>
-                                  <td className="p-2">
-                                    <input
-                                      type="text"
-                                      value={row.description}
-                                      placeholder="شرح مرحله کاری..."
-                                      onChange={(e) =>
-                                        setLumpSumRows((prev) =>
-                                          prev.map((r) => (r.id === row.id ? { ...r, description: e.target.value } : r))
-                                        )
-                                      }
-                                      className="w-full px-2 py-1 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-bold"
-                                    />
-                                  </td>
-                                  <td className="p-2">
-                                    <input
-                                      type="number"
-                                      step="0.5"
-                                      value={row.weightPercent || ''}
-                                      placeholder="0"
-                                      onChange={(e) =>
-                                        setLumpSumRows((prev) =>
-                                          prev.map((r) =>
-                                            r.id === row.id ? { ...r, weightPercent: Number(e.target.value) } : r
+                            {(() => {
+                              const lsInitAmt = Number(basics.initialAmount) || 0;
+                              const lsAbsorbRem =
+                                lumpSumRows.length > 0 && Math.abs(estimateSummary.totalWeight - 100) <= 0.01;
+                              const exactAmountById = new Map<string, number>();
+                              let runningLs = 0;
+                              lumpSumRows.forEach((r, idx) => {
+                                const isLast = idx === lumpSumRows.length - 1;
+                                const amt =
+                                  isLast && lsAbsorbRem
+                                    ? Math.max(0, lsInitAmt - runningLs)
+                                    : Math.round((lsInitAmt * (Number(r.weightPercent) || 0)) / 100);
+                                runningLs += amt;
+                                exactAmountById.set(r.id, amt);
+                              });
+                              return filteredLumpSumRows.map((row) => {
+                                const stageAmount = exactAmountById.get(row.id) ?? 0;
+                                return (
+                                  <tr key={row.id} className="hover:bg-stone-50/80 dark:hover:bg-slate-800/40">
+                                    <td className="p-2">
+                                      <input
+                                        type="text"
+                                        value={row.milestoneCode}
+                                        placeholder="M-01"
+                                        onChange={(e) =>
+                                          setLumpSumRows((prev) =>
+                                            prev.map((r) => (r.id === row.id ? { ...r, milestoneCode: e.target.value } : r))
                                           )
-                                        )
-                                      }
-                                      className="w-24 px-2 py-1 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-bold tabular-nums"
-                                    />
-                                  </td>
-                                  <td className="p-2">
-                                    <input
-                                      type="text"
-                                      value={row.paymentCondition}
-                                      placeholder="شرط پرداخت مرحله..."
-                                      onChange={(e) =>
-                                        setLumpSumRows((prev) =>
-                                          prev.map((r) =>
-                                            r.id === row.id ? { ...r, paymentCondition: e.target.value } : r
+                                        }
+                                        className="w-20 px-2 py-1 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-bold tabular-nums"
+                                      />
+                                    </td>
+                                    <td className="p-2">
+                                      <input
+                                        type="text"
+                                        value={row.wbsCode || ''}
+                                        placeholder="01.01"
+                                        onChange={(e) =>
+                                          setLumpSumRows((prev) =>
+                                            prev.map((r) => (r.id === row.id ? { ...r, wbsCode: e.target.value } : r))
                                           )
-                                        )
-                                      }
-                                      className="w-full px-2 py-1 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-bold"
-                                    />
-                                  </td>
-                                  <td className="p-2 font-black text-emerald-700 dark:text-emerald-400 tabular-nums">
-                                    {formatThreeByThree(stageAmount) || '0'}
-                                  </td>
-                                  <td className="p-2">
-                                    <button
-                                      type="button"
-                                      onClick={() => setLumpSumRows((prev) => prev.filter((r) => r.id !== row.id))}
-                                      className="p-1 text-stone-400 hover:text-rose-600 cursor-pointer"
-                                      title="حذف مرحله"
-                                    >
-                                      <Trash2 size={14} />
-                                    </button>
-                                  </td>
-                                </tr>
-                              );
-                            })}
+                                        }
+                                        className="w-20 px-2 py-1 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-mono font-bold ltr text-left"
+                                      />
+                                    </td>
+                                    <td className="p-2">
+                                      <input
+                                        type="text"
+                                        value={row.description}
+                                        placeholder="شرح مرحله کاری..."
+                                        onChange={(e) =>
+                                          setLumpSumRows((prev) =>
+                                            prev.map((r) => (r.id === row.id ? { ...r, description: e.target.value } : r))
+                                          )
+                                        }
+                                        className="w-full px-2 py-1 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-bold"
+                                      />
+                                    </td>
+                                    <td className="p-2">
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        max={100}
+                                        step="0.5"
+                                        value={row.weightPercent || ''}
+                                        placeholder="0"
+                                        onChange={(e) =>
+                                          setLumpSumRows((prev) =>
+                                            prev.map((r) =>
+                                              r.id === row.id ? { ...r, weightPercent: Number(e.target.value) } : r
+                                            )
+                                          )
+                                        }
+                                        className="w-20 px-2 py-1 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-bold tabular-nums"
+                                      />
+                                    </td>
+                                    <td className="p-2">
+                                      <input
+                                        type="text"
+                                        value={row.targetDate || ''}
+                                        placeholder="1404/06/31"
+                                        onChange={(e) =>
+                                          setLumpSumRows((prev) =>
+                                            prev.map((r) =>
+                                              r.id === row.id ? { ...r, targetDate: toEnglishDigits(e.target.value) } : r
+                                            )
+                                          )
+                                        }
+                                        className="w-24 px-2 py-1 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-mono font-bold ltr text-left"
+                                      />
+                                    </td>
+                                    <td className="p-2">
+                                      <input
+                                        type="text"
+                                        value={row.paymentCondition}
+                                        placeholder="شرط پرداخت مرحله..."
+                                        onChange={(e) =>
+                                          setLumpSumRows((prev) =>
+                                            prev.map((r) =>
+                                              r.id === row.id ? { ...r, paymentCondition: e.target.value } : r
+                                            )
+                                          )
+                                        }
+                                        className="w-full px-2 py-1 bg-stone-50 dark:bg-slate-800 border border-stone-200 dark:border-slate-700 rounded-lg text-xs font-bold"
+                                      />
+                                    </td>
+                                    <td className="p-2 font-black text-emerald-700 dark:text-emerald-400 tabular-nums">
+                                      {formatThreeByThree(stageAmount) || '0'}
+                                    </td>
+                                    <td className="p-2">
+                                      <button
+                                        type="button"
+                                        onClick={() => setLumpSumRows((prev) => prev.filter((r) => r.id !== row.id))}
+                                        className="p-1 text-stone-400 hover:text-rose-600 cursor-pointer"
+                                        title="حذف مرحله"
+                                      >
+                                        <Trash2 size={14} />
+                                      </button>
+                                    </td>
+                                  </tr>
+                                );
+                              });
+                            })()}
                           </tbody>
                         </table>
                       )}
@@ -10561,9 +11555,9 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                     </div>
                   )}
 
-                  {/* Quiet Table Footer Note (CBS Tree Coding Hint or Lump-Sum Summary) */}
-                  {estimateSummary.rowCount > 0 && (contractType === 'CBS' || contractType === 'LUMP_SUM') && (
-                    <div className="px-4 py-2 border-t border-stone-100 dark:border-slate-800 bg-stone-50/50 dark:bg-slate-800/30 flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-500 dark:text-slate-400">
+                  {/* Quiet Table Footer Note (CBS Tree Coding Hint, Lump-Sum Auto-Balance, or Cost-Plus GMP Summary) */}
+                  {estimateSummary.rowCount > 0 && (contractType === 'CBS' || contractType === 'LUMP_SUM' || contractType === 'COST_PLUS') && (
+                    <div className="px-4 py-2.5 border-t border-stone-100 dark:border-slate-800 bg-stone-50/50 dark:bg-slate-800/30 flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-500 dark:text-slate-400">
                       {contractType === 'CBS' && (
                         <span>
                           راهنمای ساختار درختی: از کد نقطه‌ای مانند <span className="font-mono text-stone-700 dark:text-slate-300">01</span> و{' '}
@@ -10572,10 +11566,74 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                       )}
                       {contractType === 'LUMP_SUM' && (
                         <>
-                          <span>مجموع درصد وزنی مراحل باید برابر ۱۰۰٪ باشد.</span>
-                          <span className="font-black text-stone-700 dark:text-slate-200 tabular-nums">
-                            مجموع فعلی: {estimateSummary.totalWeight}٪
-                          </span>
+                          <span>مجموع درصد وزنی مراحل باید دقیقاً برابر ۱۰۰.۰۰٪ باشد (مابه التفاوت گردکردن روی آخرین مرحله تراز می‌شود).</span>
+                          <div className="flex items-center gap-2.5">
+                            <span
+                              className={`font-black tabular-nums ${
+                                Math.abs(estimateSummary.totalWeight - 100) <= 0.01
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-rose-600 dark:text-rose-400'
+                              }`}
+                            >
+                              مجموع فعلی: {estimateSummary.totalWeight}٪
+                            </span>
+                            {Math.abs(estimateSummary.totalWeight - 100) > 0.01 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const sum = lumpSumRows.reduce((s, r) => s + Math.max(0, Number(r.weightPercent) || 0), 0);
+                                  let running = 0;
+                                  setLumpSumRows((prev) =>
+                                    prev.map((r, i) => {
+                                      if (i === prev.length - 1) {
+                                        return { ...r, weightPercent: Number(Math.max(0, 100 - running).toFixed(2)) };
+                                      }
+                                      const w =
+                                        sum > 0
+                                          ? Number(((Math.max(0, Number(r.weightPercent) || 0) / sum) * 100).toFixed(2))
+                                          : Number((100 / prev.length).toFixed(2));
+                                      running += w;
+                                      return { ...r, weightPercent: w };
+                                    })
+                                  );
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-stone-950 text-[11px] font-black cursor-pointer transition-colors"
+                              >
+                                تراز خودکار به ۱۰۰٪
+                              </button>
+                            )}
+                          </div>
+                        </>
+                      )}
+                      {contractType === 'COST_PLUS' && (
+                        <>
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums">
+                            <span>
+                              جمع هزینه مستقیم: <strong className="text-stone-800 dark:text-slate-200">{formatThreeByThree(estimateSummary.baseSum) || '0'}</strong>
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              کل حق‌الزحمه{costPlusFixedMonthlyFeeTotal > 0 ? ` (شامل ${costPlusContractMonths} ماه ثابت)` : ''}:{' '}
+                              <strong className="text-amber-700 dark:text-amber-400">{formatThreeByThree(costPlusFeeTotal) || '0'}</strong>
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              جمع کل با کارمزد: <strong className="text-emerald-700 dark:text-emerald-400">{formatThreeByThree(estimateSummary.finalTotal) || '0'} {currencyLabel}</strong>
+                            </span>
+                          </div>
+                          {costPlusGmpCeiling > 0 && (
+                            <span
+                              className={`font-black tabular-nums ${
+                                costPlusOverGmp
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : 'text-emerald-700 dark:text-emerald-400'
+                              }`}
+                            >
+                              {costPlusOverGmp
+                                ? `مازاد بر GMP: +${formatThreeByThree(estimateSummary.finalTotal - costPlusGmpCeiling)} ${currencyLabel}`
+                                : `حاشیه امن تا GMP: ${formatThreeByThree(costPlusGmpCeiling - estimateSummary.finalTotal)} ${currencyLabel}`}
+                            </span>
+                          )}
                         </>
                       )}
                     </div>
@@ -11617,6 +12675,22 @@ export const ContractWizardModal: React.FC<ContractWizardModalProps> = ({
                           {basics.insurancePercent || 0}٪ / {basics.isTaxExempt ? 'معاف' : `${basics.taxPercent || 0}٪`} / {basics.includeVat ? `${basics.vatPercent || 10}٪` : 'ندارد'}
                         </span>
                       </div>
+                      {contractType === 'LUMP_SUM' && (
+                        <div className="flex justify-between gap-2 pt-1 border-t border-stone-100 dark:border-slate-800">
+                          <span className="text-stone-400">تغییرات / تعدیل:</span>
+                          <span className="font-bold text-amber-700 dark:text-amber-400">
+                            ±{lumpSumMaxVariationPct}٪ · {lumpSumAdjustmentType === 'FIXED_NO_ADJUSTMENT' ? 'مقطوع' : adjustmentBaseQuarter && adjustmentBaseYear ? `${adjustmentBaseQuarter} ${adjustmentBaseYear}` : 'مشمول تعدیل'}
+                          </span>
+                        </div>
+                      )}
+                      {contractType === 'COST_PLUS' && (
+                        <div className="flex justify-between gap-2 pt-1 border-t border-stone-100 dark:border-slate-800">
+                          <span className="text-stone-400">سقف GMP / کسور:</span>
+                          <span className="font-bold text-amber-700 dark:text-amber-400">
+                            {costPlusGmpCeiling > 0 ? formatThreeByThree(costPlusGmpCeiling) : 'بدون سقف'} · {costPlusDeductionsOnFeeOnly ? 'کسور بر کارمزد' : 'کسور بر ناخالص'}
+                          </span>
+                        </div>
+                      )}
                     </div>
                   </div>
 

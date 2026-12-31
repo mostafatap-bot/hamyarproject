@@ -143,7 +143,11 @@ export const Contract360Drawer: React.FC<Contract360DrawerProps> = ({
   );
 
   const isCbsContract = fin.canonicalType === 'CBS';
+  const isLumpSumContract = fin.canonicalType === 'LUMP_SUM';
+  const isCostPlusContract = fin.canonicalType === 'COST_PLUS';
   const cbsTerms = project.cbsTerms;
+  const lumpSumTerms = project.lumpSumTerms;
+  const costPlusTerms = project.costPlusTerms;
 
   const financialCbsList = useMemo(() => project.cbsMapping || [], [project.cbsMapping]);
   const cbsRollup = useMemo(
@@ -159,10 +163,10 @@ export const Contract360Drawer: React.FC<Contract360DrawerProps> = ({
     () =>
       project.wbsScheduleMapping && project.wbsScheduleMapping.length > 0
         ? project.wbsScheduleMapping
-        : isCbsContract
+        : isCbsContract || isLumpSumContract || isCostPlusContract
           ? []
           : project.cbsMapping || [],
-    [project.wbsScheduleMapping, project.cbsMapping, isCbsContract]
+    [project.wbsScheduleMapping, project.cbsMapping, isCbsContract, isLumpSumContract, isCostPlusContract]
   );
 
   const projectRequests = useMemo(
@@ -188,7 +192,17 @@ export const Contract360Drawer: React.FC<Contract360DrawerProps> = ({
     { id: 'overview', label: 'خلاصه و ارکان', icon: <Building2 size={13} /> },
     { id: 'financial', label: 'مالی و سقف قانونی', icon: <Scale size={13} /> },
     { id: 'warranties', label: 'تضامین و ماده ۳۵', icon: <ShieldCheck size={13} /> },
-    { id: 'wbs', label: isCbsContract ? 'الحاقیه و CBS/WBS' : 'الحاقیه و WBS', icon: <FolderKanban size={13} /> },
+    {
+      id: 'wbs',
+      label: isCbsContract
+        ? 'الحاقیه و CBS/WBS'
+        : isLumpSumContract
+          ? 'الحاقیه و مراحل / WBS'
+          : isCostPlusContract
+            ? 'الحاقیه و بودجه / WBS'
+            : 'الحاقیه و WBS',
+      icon: <FolderKanban size={13} />,
+    },
     { id: 'governance', label: 'سابقه حاکمیت', icon: <History size={13} /> },
   ];
 
@@ -447,6 +461,138 @@ export const Contract360Drawer: React.FC<Contract360DrawerProps> = ({
                 </div>
               )}
 
+              {/* Lump-Sum Specialized Terms (Circular 6405) */}
+              {isLumpSumContract && (
+                <div className="space-y-2.5">
+                  <h4 className="text-xs font-black text-stone-900 dark:text-white pb-1.5 border-b border-stone-100 dark:border-slate-800">
+                    ضوابط تخصصی پیمان سرجمع (بخشنامه ۶۴۰۵)
+                  </h4>
+                  <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2.5 text-xs tabular-nums">
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-stone-500 dark:text-slate-400 font-bold">مبنای قیمت‌گذاری تغییرات:</dt>
+                      <dd className="font-bold text-stone-800 dark:text-slate-200 text-left">
+                        {lumpSumTerms?.variationValuationBasis === 'CONTRACT_BREAKDOWN'
+                          ? 'ریزبرآورد آنالیز پیمان'
+                          : lumpSumTerms?.variationValuationBasis === 'AGREED_INVOICE'
+                            ? 'فاکتور توافقی / استعلام بها'
+                            : 'فهرست‌بهای پایه مرجع'}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-stone-500 dark:text-slate-400 font-bold">فهرست‌بهای مرجع:</dt>
+                      <dd className="font-bold text-stone-800 dark:text-slate-200 text-left">
+                        {lumpSumTerms?.variationReferencePriceList || 'ثبت نشده'}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-stone-500 dark:text-slate-400 font-bold">سقف مجاز تغییرات:</dt>
+                      <dd className="font-mono font-black text-amber-700 dark:text-amber-400 text-left">
+                        ±{Number(lumpSumTerms?.maxVariationCeilingPercent ?? fin.maxVariationCeilingPct)}٪
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-stone-500 dark:text-slate-400 font-bold">ضریب / پلاس‌ومینوس تغییرات:</dt>
+                      <dd className="font-mono font-bold text-stone-800 dark:text-slate-200 text-left">
+                        ضریب {Number(lumpSumTerms?.variationCoefficient ?? 1)} · {Number(lumpSumTerms?.variationPlusMinusPercent ?? 0)}٪
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-stone-500 dark:text-slate-400 font-bold">روش تعدیل سرجمع:</dt>
+                      <dd className="font-bold text-stone-800 dark:text-slate-200 text-left">
+                        {lumpSumTerms?.adjustmentType === 'INDEX_BASED'
+                          ? 'شاخص کل سازمان برنامه'
+                          : lumpSumTerms?.adjustmentType === 'FORMULA_BASED'
+                            ? 'فرمول اختصاصی'
+                            : 'مقطوع (فاقد تعدیل)'}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-stone-500 dark:text-slate-400 font-bold">تعداد مراحل پرداخت:</dt>
+                      <dd className="font-mono font-black text-stone-900 dark:text-white text-left">
+                        {financialCbsList.length.toLocaleString('fa-IR')} مرحله
+                      </dd>
+                    </div>
+                    {lumpSumTerms?.milestonePaymentPolicy && (
+                      <div className="flex justify-between gap-2 sm:col-span-2 pt-1 border-t border-stone-100 dark:border-slate-800/80">
+                        <dt className="text-stone-500 dark:text-slate-400 font-bold shrink-0">ضابطه پرداخت مراحل:</dt>
+                        <dd className="font-bold text-stone-700 dark:text-slate-300 text-left">
+                          {lumpSumTerms.milestonePaymentPolicy}
+                        </dd>
+                      </div>
+                    )}
+                  </dl>
+                </div>
+              )}
+
+              {/* Cost-Plus / Management Contracting Specialized Terms */}
+              {isCostPlusContract && (
+                <div className="space-y-2.5">
+                  <h4 className="text-xs font-black text-stone-900 dark:text-white pb-1.5 border-b border-stone-100 dark:border-slate-800">
+                    ضوابط تخصصی مدیریت پیمان (Cost-Plus / MC)
+                  </h4>
+                  <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2.5 text-xs tabular-nums">
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-stone-500 dark:text-slate-400 font-bold">مدل حق‌الزحمه:</dt>
+                      <dd className="font-bold text-stone-800 dark:text-slate-200 text-left">
+                        {costPlusTerms?.feeModel === 'TIERED_BY_CATEGORY'
+                          ? 'درصد تفکیکی بر اساس دسته هزینه'
+                          : costPlusTerms?.feeModel === 'FIXED_FEE_PLUS_PERCENT'
+                            ? 'ثابت ماهانه + درصد کارمزد'
+                            : 'درصد واحد ثابت'}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-stone-500 dark:text-slate-400 font-bold">نرخ حق‌الزحمه:</dt>
+                      <dd className="font-mono font-black text-amber-700 dark:text-amber-400 text-left">
+                        {costPlusTerms?.feeModel === 'TIERED_BY_CATEGORY'
+                          ? `مصالح ${costPlusTerms.materialsFeePercent ?? 0}٪ · دستمزد ${costPlusTerms.laborSubcontractorFeePercent ?? 0}٪ · ماشین ${costPlusTerms.machineryEquipmentFeePercent ?? 0}٪`
+                          : costPlusTerms?.feeModel === 'FIXED_FEE_PLUS_PERCENT'
+                            ? `${costPlusTerms.baseManagementFeePercent ?? fin.managementFeePercent}٪ + ${Number(costPlusTerms.fixedMonthlyFeeAmount || 0).toLocaleString('fa-IR')} ${cur}/ماه`
+                            : `${costPlusTerms?.baseManagementFeePercent ?? fin.managementFeePercent}٪`}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-stone-500 dark:text-slate-400 font-bold">سقف تضمین‌شده (GMP):</dt>
+                      <dd className="font-mono font-black text-stone-900 dark:text-white text-left">
+                        {fin.gmpCeiling > 0
+                          ? `${fin.gmpCeiling.toLocaleString('fa-IR')} ${cur} (${fin.gmpUtilizationPct}٪)`
+                          : 'تعیین نشده'}
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-2">
+                      <dt className="text-stone-500 dark:text-slate-400 font-bold">تنخواه گردان / حد شارژ:</dt>
+                      <dd className="font-mono font-bold text-stone-800 dark:text-slate-200 text-left">
+                        {fin.revolvingFundAmount.toLocaleString('fa-IR')} {cur} ({Number(costPlusTerms?.revolvingFundReplenishPercent ?? 70)}٪)
+                      </dd>
+                    </div>
+                    <div className="flex justify-between gap-2 sm:col-span-2 pt-1 border-t border-stone-100 dark:border-slate-800/80">
+                      <dt className="text-stone-500 dark:text-slate-400 font-bold">مبنای کسور قانونی و VAT:</dt>
+                      <dd className="font-black text-stone-900 dark:text-white text-left">
+                        {costPlusTerms?.deductionsOnFeeOnly
+                          ? 'صرفاً روی حق‌الزحمه مدیریت پیمان'
+                          : 'روی کل ناخالص کارکرد (هزینه‌ها + حق‌الزحمه)'}
+                      </dd>
+                    </div>
+                    {costPlusTerms?.reimbursableCostsPolicy && (
+                      <div className="flex justify-between gap-2 sm:col-span-2 pt-1 border-t border-stone-100 dark:border-slate-800/80">
+                        <dt className="text-stone-500 dark:text-slate-400 font-bold shrink-0">هزینه‌های قابل بازپرداخت:</dt>
+                        <dd className="font-bold text-stone-700 dark:text-slate-300 text-left">
+                          {costPlusTerms.reimbursableCostsPolicy}
+                        </dd>
+                      </div>
+                    )}
+                    {costPlusTerms?.nonReimbursableCostsPolicy && (
+                      <div className="flex justify-between gap-2 sm:col-span-2 pt-1 border-t border-stone-100 dark:border-slate-800/80">
+                        <dt className="text-stone-500 dark:text-slate-400 font-bold shrink-0">هزینه‌های غیرقابل بازپرداخت:</dt>
+                        <dd className="font-bold text-stone-700 dark:text-slate-300 text-left">
+                          {costPlusTerms.nonReimbursableCostsPolicy}
+                        </dd>
+                      </div>
+                    )}
+                  </dl>
+                </div>
+              )}
+
               {/* Participating Organizations */}
               <div className="space-y-2.5">
                 <h4 className="text-xs font-black text-stone-900 dark:text-white pb-1.5 border-b border-stone-100 dark:border-slate-800">
@@ -658,9 +804,16 @@ export const Contract360Drawer: React.FC<Contract360DrawerProps> = ({
 
               {/* Statutory Obligations (Separated Articles 34, 35, 36, 38 + VAT) */}
               <div className="space-y-2.5">
-                <h4 className="text-xs font-black text-stone-900 dark:text-white">
-                  تفکیک تضامین، کسورات قانونی و ارزش افزوده
-                </h4>
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h4 className="text-xs font-black text-stone-900 dark:text-white">
+                    تفکیک تضامین، کسورات قانونی و ارزش افزوده
+                  </h4>
+                  {fin.deductionsOnFeeOnly && (
+                    <span className="text-[11px] font-black text-amber-700 dark:text-amber-400 tabular-nums">
+                      مبنای کسور و VAT: صرفاً حق‌الزحمه ({Number(fin.statutoryDeductionBase || 0).toLocaleString('fa-IR')} {cur})
+                    </span>
+                  )}
+                </div>
                 <table className="w-full text-right text-xs border-collapse">
                   <thead>
                     <tr className="border-b border-stone-200 dark:border-slate-800 text-[11px] text-stone-500 dark:text-slate-400">
@@ -842,21 +995,40 @@ export const Contract360Drawer: React.FC<Contract360DrawerProps> = ({
                     <tbody className="divide-y divide-stone-100 dark:divide-slate-800 tabular-nums">
                       {(project.revisions || []).map((r) => {
                         const approved = isRevisionApproved(r);
+                        const isCostPlusProj = project.contractType === 'COST_PLUS';
+                        const isGmpAmend =
+                          isCostPlusProj &&
+                          (String((r as any).variationType || '').toUpperCase() === 'CEILING_AMENDMENT' ||
+                            ((r as any).gmpCeilingDelta !== undefined && Number((r as any).gmpCeilingDelta) !== 0));
+                        const amtDiff = Number(r.amountDifference || 0);
+                        const gmpDiff = Number((r as any).gmpCeilingDelta ?? amtDiff);
+                        const durDiff = Number(r.durationDifference || 0);
                         return (
                           <tr key={r.id}>
                             <td className="py-2.5 font-bold text-stone-900 dark:text-white">
                               {r.orderNumber || `نسخه ${r.version}`}
-                              <div className="text-[10px] text-stone-400">{getRevisionTypeFa(r.type)}</div>
+                              <div className="text-[10px] text-stone-400">
+                                {isGmpAmend ? 'الحاقیه اصلاح سقف GMP' : getRevisionTypeFa(r.type)}
+                              </div>
                             </td>
                             <td className="py-2.5 text-stone-600 dark:text-slate-300 max-w-[200px] truncate" title={r.changesDescription}>
                               {r.changesDescription || '—'}
                             </td>
                             <td className="py-2.5 text-center font-mono font-black">
-                              {Number(r.amountDifference || 0).toLocaleString('fa-IR')}
+                              <div>
+                                {amtDiff > 0 ? '+' : ''}
+                                {amtDiff.toLocaleString('fa-IR')}
+                              </div>
+                              {isGmpAmend && (
+                                <div className="text-[10px] font-bold text-amber-700 dark:text-amber-400">
+                                  GMP: {gmpDiff > 0 ? '+' : ''}
+                                  {gmpDiff.toLocaleString('fa-IR')}
+                                </div>
+                              )}
                             </td>
                             <td className="py-2.5 text-center font-mono">
-                              {Number(r.durationDifference || 0) > 0
-                                ? `+${Number(r.durationDifference).toLocaleString('fa-IR')} روز`
+                              {durDiff !== 0
+                                ? `${durDiff > 0 ? '+' : ''}${durDiff.toLocaleString('fa-IR')} روز`
                                 : '—'}
                             </td>
                             <td className={`py-2.5 text-left font-black ${approved ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}`}>
@@ -959,11 +1131,191 @@ export const Contract360Drawer: React.FC<Contract360DrawerProps> = ({
                 </div>
               )}
 
+              {/* Lump-Sum Payment Milestones Breakdown */}
+              {isLumpSumContract && (
+                <div className="space-y-2.5 pb-4 border-b border-stone-100 dark:border-slate-800">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <h4 className="text-xs font-black text-stone-900 dark:text-white">
+                      جدول مراحل پرداخت پیمان سرجمع (Payment Milestones) ({financialCbsList.length.toLocaleString('fa-IR')} مرحله)
+                    </h4>
+                    <span className="text-[11px] font-mono font-black text-emerald-700 dark:text-emerald-400 tabular-nums">
+                      جمع مراحل: {financialCbsList.reduce((s, r) => s + Number(r.allocatedAmount || 0), 0).toLocaleString('fa-IR')} {cur}
+                    </span>
+                  </div>
+                  {financialCbsList.length === 0 ? (
+                    <p className="text-xs font-bold text-stone-400 dark:text-slate-500 py-4 text-center">
+                      مرحله پرداختی برای این قرارداد سرجمع ثبت نشده است.
+                    </p>
+                  ) : (
+                    <table className="w-full text-right text-xs border-collapse">
+                      <thead>
+                        <tr className="border-b border-stone-200 dark:border-slate-800 text-[11px] text-stone-500 dark:text-slate-400">
+                          <th className="py-2 font-black">کد مرحله</th>
+                          <th className="py-2 font-black">شرح مرحله و شرط پرداخت</th>
+                          <th className="py-2 font-black text-center">تاریخ هدف</th>
+                          <th className="py-2 font-black text-center">وزن</th>
+                          <th className="py-2 font-black text-left">مبلغ مرحله ({cur})</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-stone-100 dark:divide-slate-800 tabular-nums">
+                        {financialCbsList.map((m, idx) => (
+                          <tr key={`${m.cbsCode || idx}`}>
+                            <td className="py-2 font-mono font-bold text-amber-700 dark:text-amber-400">
+                              {m.cbsCode || `M-0${idx + 1}`}
+                            </td>
+                            <td className="py-2 font-bold text-stone-800 dark:text-slate-200">
+                              <div>{m.description || '—'}</div>
+                              {m.milestoneCondition && (
+                                <div className="text-[10px] font-normal text-stone-400 dark:text-slate-500">
+                                  شرط: {m.milestoneCondition}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-2 text-center font-mono text-[11px] text-stone-500 dark:text-slate-400">
+                              {m.targetDate || m.baselineEndDate || '—'}
+                            </td>
+                            <td className="py-2 text-center font-mono font-black">
+                              {Number(m.weightPercent ?? m.financialWeightPercent ?? 0)}٪
+                            </td>
+                            <td className="py-2 text-left font-mono font-black text-emerald-700 dark:text-emerald-400">
+                              {Number(m.allocatedAmount || 0).toLocaleString('fa-IR')}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                      <tfoot>
+                        <tr className="border-t-2 border-stone-200 dark:border-slate-700 bg-stone-50/80 dark:bg-slate-800/50 font-black tabular-nums">
+                          <td colSpan={3} className="py-2.5 text-stone-700 dark:text-slate-200">
+                            جمع کل مراحل پرداخت پیمان سرجمع
+                          </td>
+                          <td className="py-2.5 text-center font-mono text-emerald-700 dark:text-emerald-400">
+                            {Number(
+                              financialCbsList.reduce((s, r) => s + Number(r.weightPercent ?? r.financialWeightPercent ?? 0), 0).toFixed(2)
+                            )}٪
+                          </td>
+                          <td className="py-2.5 text-left font-mono text-emerald-700 dark:text-emerald-400">
+                            {financialCbsList.reduce((s, r) => s + Number(r.allocatedAmount || 0), 0).toLocaleString('fa-IR')}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  )}
+                </div>
+              )}
+
+              {/* Cost-Plus Financial Sections Breakdown */}
+              {isCostPlusContract && (() => {
+                const cpDirectSum = financialCbsList.reduce(
+                  (s, r) => s + Number(r.directCostAmount ?? r.estimatedCeiling ?? r.allocatedAmount ?? 0),
+                  0
+                );
+                const cpWithFeeSum = financialCbsList.reduce((s, r) => {
+                  const direct = Number(r.directCostAmount ?? r.estimatedCeiling ?? r.allocatedAmount ?? 0);
+                  const feePct = r.isFeeExempt ? 0 : Number(r.costPlusFeePercent ?? fin.managementFeePercent ?? 0);
+                  const withFee = Number(r.allocatedAmountWithFee ?? Math.round(direct * (1 + feePct / 100)));
+                  return s + withFee;
+                }, 0);
+                const cpFixedMonthly =
+                  costPlusTerms?.feeModel === 'FIXED_FEE_PLUS_PERCENT'
+                    ? Number(costPlusTerms.fixedMonthlyFeeAmount || 0)
+                    : 0;
+                const approxMonths = Math.max(1, Math.round((tm.initialDuration || 365) / 30));
+                const fixedMonthlyTotal = cpFixedMonthly > 0 ? Math.round(cpFixedMonthly * approxMonths) : 0;
+                const grandTotal = cpWithFeeSum + fixedMonthlyTotal;
+                return (
+                  <div className="space-y-2.5 pb-4 border-b border-stone-100 dark:border-slate-800">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <h4 className="text-xs font-black text-stone-900 dark:text-white">
+                        بودجه بخش‌های هزینه و کارمزد مدیریت پیمان ({financialCbsList.length.toLocaleString('fa-IR')} بخش)
+                      </h4>
+                      <span className="text-[11px] font-mono font-black text-emerald-700 dark:text-emerald-400 tabular-nums">
+                        جمع با کارمزد: {grandTotal.toLocaleString('fa-IR')} {cur}
+                      </span>
+                    </div>
+                    {financialCbsList.length === 0 ? (
+                      <p className="text-xs font-bold text-stone-400 dark:text-slate-500 py-4 text-center">
+                        بخشی برای بودجه مدیریت پیمان ثبت نشده است.
+                      </p>
+                    ) : (
+                      <table className="w-full text-right text-xs border-collapse">
+                        <thead>
+                          <tr className="border-b border-stone-200 dark:border-slate-800 text-[11px] text-stone-500 dark:text-slate-400">
+                            <th className="py-2 font-black">کد بخش</th>
+                            <th className="py-2 font-black">عنوان و دسته هزینه</th>
+                            <th className="py-2 font-black text-center">هزینه مستقیم</th>
+                            <th className="py-2 font-black text-center">کارمزد</th>
+                            <th className="py-2 font-black text-left">جمع با کارمزد ({cur})</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-stone-100 dark:divide-slate-800 tabular-nums">
+                          {financialCbsList.map((r, idx) => {
+                            const direct = Number(r.directCostAmount ?? r.estimatedCeiling ?? r.allocatedAmount ?? 0);
+                            const feePct = r.isFeeExempt ? 0 : Number(r.costPlusFeePercent ?? fin.managementFeePercent ?? 0);
+                            const withFee = Number(r.allocatedAmountWithFee ?? Math.round(direct * (1 + feePct / 100)));
+                            return (
+                              <tr key={`${r.cbsCode || idx}`}>
+                                <td className="py-2 font-mono font-bold text-amber-700 dark:text-amber-400">
+                                  {r.cbsCode || `SEC-0${idx + 1}`}
+                                </td>
+                                <td className="py-2 font-bold text-stone-800 dark:text-slate-200">
+                                  <div>{r.description || '—'}</div>
+                                  <div className="text-[10px] font-normal text-stone-400 dark:text-slate-500">
+                                    {r.costCategory || '—'}
+                                  </div>
+                                </td>
+                                <td className="py-2 text-center font-mono">
+                                  {direct.toLocaleString('fa-IR')}
+                                </td>
+                                <td className="py-2 text-center font-mono text-amber-700 dark:text-amber-400">
+                                  {r.isFeeExempt ? 'معاف (۰٪)' : `${feePct}٪`}
+                                </td>
+                                <td className="py-2 text-left font-mono font-black text-emerald-700 dark:text-emerald-400">
+                                  {withFee.toLocaleString('fa-IR')}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                          {fixedMonthlyTotal > 0 && (
+                            <tr className="bg-amber-50/40 dark:bg-amber-950/20">
+                              <td className="py-2 font-mono font-bold text-amber-700 dark:text-amber-400">FIXED</td>
+                              <td className="py-2 font-bold text-stone-800 dark:text-slate-200">
+                                حق‌الزحمه ثابت ماهانه ({cpFixedMonthly.toLocaleString('fa-IR')} × {approxMonths.toLocaleString('fa-IR')} ماه)
+                              </td>
+                              <td className="py-2 text-center font-mono">۰</td>
+                              <td className="py-2 text-center font-mono">ثابت</td>
+                              <td className="py-2 text-left font-mono font-black text-amber-700 dark:text-amber-400">
+                                {fixedMonthlyTotal.toLocaleString('fa-IR')}
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                        <tfoot>
+                          <tr className="border-t-2 border-stone-200 dark:border-slate-700 bg-stone-50/80 dark:bg-slate-800/50 font-black tabular-nums">
+                            <td colSpan={2} className="py-2.5 text-stone-700 dark:text-slate-200">
+                              جمع کل برآورد مدیریت پیمان
+                            </td>
+                            <td className="py-2.5 text-center font-mono">
+                              {cpDirectSum.toLocaleString('fa-IR')}
+                            </td>
+                            <td className="py-2.5 text-center font-mono text-amber-700 dark:text-amber-400">
+                              {(grandTotal - cpDirectSum).toLocaleString('fa-IR')}
+                            </td>
+                            <td className="py-2.5 text-left font-mono text-emerald-700 dark:text-emerald-400">
+                              {grandTotal.toLocaleString('fa-IR')}
+                            </td>
+                          </tr>
+                        </tfoot>
+                      </table>
+                    )}
+                  </div>
+                );
+              })()}
+
               {/* Schedule WBS Breakdown */}
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <h4 className="text-xs font-black text-stone-900 dark:text-white">
-                    {isCbsContract
+                    {isCbsContract || isLumpSumContract || isCostPlusContract
                       ? `ساختار شکست زمان‌بندی مبنا (WBS) (${wbsList.length.toLocaleString('fa-IR')} فعالیت)`
                       : `ساختار شکست کار و زمان‌بندی مبنا (${wbsList.length.toLocaleString('fa-IR')} ردیف)`}
                   </h4>
@@ -973,7 +1325,7 @@ export const Contract360Drawer: React.FC<Contract360DrawerProps> = ({
                 </div>
                 {wbsList.length === 0 ? (
                   <p className="text-xs font-bold text-stone-400 dark:text-slate-500 py-4 text-center">
-                    {isCbsContract
+                    {isCbsContract || isLumpSumContract || isCostPlusContract
                       ? 'برنامه زمان‌بندی مبنا (WBS) جداگانه‌ای برای این قرارداد ثبت نشده است.'
                       : 'ساختار شکست WBS/CBS برای این قرارداد ثبت نشده است.'}
                   </p>

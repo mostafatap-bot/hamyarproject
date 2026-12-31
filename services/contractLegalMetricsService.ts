@@ -5,13 +5,17 @@ import { ContractGovernanceService } from './contractGovernanceService';
 import { SystemUser } from '../systemAdminTypes';
 import {
   DEFAULT_CONTRACT_TAX_PERCENT,
+  compareStatementsSequence,
   getCanonicalStatementGrossAmount,
   isAdjustmentRecordApproved,
   isDocumentArchived,
+  isProjectAdjustmentDisabled,
   isStatementActiveInChain,
   isStatementEmployerApproved,
   resolveAdjustmentNetAmount,
+  resolveCbsAdjustmentConfig,
 } from './financialCalculationEngine';
+import { resolveCostPlusNodeFeeInfo, resolveEffectiveGmpCeiling } from '../utils/cbsSync';
 
 export interface WarrantyExpiryAlertItem {
   warrantyId: string;
@@ -41,6 +45,8 @@ export interface ContractLegalFinancials {
   maxVariationCeilingPct: number;
   showClauseC10: boolean;
   isAdjustmentAllowed: boolean;
+  adjustmentRegimeLabel: string;
+  adjustmentRegimeShortBadge: string;
 
   initialBudget: number;
   baseBudget: number;
@@ -69,6 +75,8 @@ export interface ContractLegalFinancials {
   revolvingFundAmount: number;
   managementFeePercent: number;
   fixedMonthlyFeeAmount: number;
+  deductionsOnFeeOnly?: boolean;
+  statutoryDeductionBase?: number;
 
   // Legal breach flags (backward compatible aliases kept)
   isNewWorkOver10: boolean;
@@ -323,7 +331,8 @@ export const computeContractLegalFinancials = (
       return true;
     })
     .reduce((s, r) => s + Number(r.amountDifference || 0), 0);
-  const adjustmentDelta = revAdjustmentDelta + approvedStatementAdjustmentsDelta;
+  const adjustmentDisabled = isProjectAdjustmentDisabled(p);
+  const adjustmentDelta = adjustmentDisabled ? 0 : revAdjustmentDelta + approvedStatementAdjustmentsDelta;
 
   // Clause C (10% new prices) for UNIT_PRICE: combine approved SCOPE_CHANGE revisions with approved new-price variation orders
   const revNewWorkDelta = approvedRevs
@@ -370,17 +379,126 @@ export const computeContractLegalFinancials = (
     (s: any) => s && !s.isArchived && s.isSuperseded !== true && isStatementActiveInChain(s),
   );
 
-  const calcCbsStmtAmount = (s: any): number => {
+  const isCostPlusContract = canonicalType === 'COST_PLUS';
+  const cbsParentIdSet = new Set(
+    cbsNodes.map((n: any) => String(n?.parentId || '').trim()).filter(Boolean),
+  );
+  const cbsNodeById = new Map<string, any>();
+  cbsNodes.forEach((n: any) => {
+    if (n?.id) cbsNodeById.set(String(n.id).trim(), n);
+  });
+
+  const hasExplicitCostPlusCumFee = (s: any): boolean => {
+    const snap = s?.financialSnapshot;
+    if (
+      snap &&
+      Number.isFinite(Number(snap.cumulativeEffectiveGrossAmount)) &&
+      Number(snap.cumulativeEffectiveGrossAmount) > 0
+    ) {
+      return true;
+    }
+    if (
+      snap &&
+      Number.isFinite(Number(snap.cumulativeManagementFeeAmount ?? snap.cumulativeManagementFee))
+    ) {
+      return true;
+    }
+    if (
+      Number.isFinite(Number(s?.cumulativeEffectiveGrossAmount)) &&
+      Number(s.cumulativeEffectiveGrossAmount) > 0
+    ) {
+      return true;
+    }
+    if (Number.isFinite(Number(s?.cumulativeManagementFeeAmount ?? s?.cumulativeManagementFee))) {
+      return true;
+    }
+    return false;
+  };
+
+  const computeCostPlusStmtPeriodFee = (s: any): number => {
+    const snap = s?.financialSnapshot;
+    const explicitSnapFee = Number(snap?.managementFeeAmount);
+    if (Number.isFinite(explicitSnapFee) && explicitSnapFee > 0) {
+      return Math.round(explicitSnapFee);
+    }
+    const explicitTopFee = Number(s?.managementFeeAmount ?? s?.feeAmount);
+    if (Number.isFinite(explicitTopFee) && explicitTopFee > 0) {
+      return Math.round(explicitTopFee);
+    }
+    let feeSum = 0;
+    (Array.isArray(s?.values) ? s.values : []).forEach((v: any) => {
+      const cid = String(v?.cbsId || v?.cbsNodeId || '').trim();
+      const node = cbsNodeById.get(cid);
+      if (!node || cbsParentIdSet.has(cid)) return;
+      const pct = Number(v?.currentProgressPercent || 0);
+      const bgt = Number(node.directCostAmount ?? node.budget ?? 0);
+      if (pct > 0 && bgt > 0) {
+        const feePct = resolveCostPlusNodeFeeInfo(node, p).feePercent;
+        feeSum += ((pct / 100) * bgt * feePct) / 100;
+      }
+    });
+    return Math.round(feeSum);
+  };
+
+  const buildLegacyCostPlusCumFeeMap = (list: any[]): Map<string, number> => {
+    const map = new Map<string, number>();
+    if (!isCostPlusContract || list.length === 0) return map;
+    const sorted = [...list].sort(compareStatementsSequence);
+    let runningFee = 0;
+    for (const st of sorted) {
+      const stKey = String(st?.id || '').trim();
+      const statusUpper = String(st?.status || '').trim().toUpperCase();
+      const isCountable =
+        statusUpper !== 'DRAFT' && statusUpper !== 'REJECTED' && statusUpper !== 'REVISED';
+      const periodFee = computeCostPlusStmtPeriodFee(st);
+      const cumFeeForThis = runningFee + periodFee;
+      if (stKey) map.set(stKey, Math.round(cumFeeForThis));
+      if (isCountable) runningFee += periodFee;
+    }
+    return map;
+  };
+
+  const legacyCbsCumFeeById = buildLegacyCostPlusCumFeeMap(cbsStmts);
+  const legacyRegCumFeeById = buildLegacyCostPlusCumFeeMap(regStmts);
+
+  const calcCbsStmtAmount = (s: any, cumFeeMap: Map<string, number> = legacyCbsCumFeeById): number => {
+    if (isCostPlusContract && !hasExplicitCostPlusCumFee(s)) {
+      const snap = s?.financialSnapshot;
+      const directCum = Number(
+        snap && Number.isFinite(Number(snap.cumulativeGrossAmount))
+          ? snap.cumulativeGrossAmount
+          : s?.cumulativeAmount ?? 0,
+      );
+      const cumFee = cumFeeMap.get(String(s?.id || '').trim()) || 0;
+      if (Number.isFinite(directCum) && directCum > 0) {
+        return Math.round(directCum + cumFee);
+      }
+      let sum = 0;
+      (Array.isArray(s?.values) ? s.values : []).forEach((v: any) => {
+        const cid = String(v?.cbsId || v?.cbsNodeId || '').trim();
+        const node = cbsNodeById.get(cid);
+        if (node && !cbsParentIdSet.has(cid)) {
+          const bgt = Number(node.directCostAmount ?? node.budget ?? 0);
+          const feePct = resolveCostPlusNodeFeeInfo(node, p).feePercent;
+          const cumPct =
+            Number(v?.previousProgressPercent || 0) + Number(v?.currentProgressPercent || 0);
+          sum += (cumPct / 100) * bgt * (1 + feePct / 100);
+        }
+      });
+      if (sum > 0) return Math.round(sum);
+    }
+
     const direct = getCanonicalStatementGrossAmount(s);
     if (direct > 0) return direct;
     let sum = 0;
     (s.values || []).forEach((v: any) => {
-      const node = cbsNodes.find((n: any) => n.id === v.cbsId);
-      if (node) {
-        const isLeaf = !cbsNodes.some((ch: any) => ch.parentId === node.id);
-        if (isLeaf) {
-          sum += ((Number(v.currentProgressPercent) || 0) / 100) * (Number(node.budget) || 0);
-        }
+      const cid = String(v?.cbsId || v?.cbsNodeId || '').trim();
+      const node = cbsNodeById.get(cid);
+      if (node && !cbsParentIdSet.has(cid)) {
+        const feeMult = isCostPlusContract
+          ? 1 + resolveCostPlusNodeFeeInfo(node, p).feePercent / 100
+          : 1;
+        sum += ((Number(v.currentProgressPercent) || 0) / 100) * (Number(node.budget) || 0) * feeMult;
       }
     });
     return Math.round(sum);
@@ -393,25 +511,32 @@ export const computeContractLegalFinancials = (
   if (cbsStmts.length > 0) {
     const approvedCbs = cbsStmts.filter(isStatementFinallyApproved);
     if (approvedCbs.length > 0) {
-      certifiedWork = Math.max(...approvedCbs.map(calcCbsStmtAmount), 0);
+      certifiedWork = Math.max(...approvedCbs.map((s) => calcCbsStmtAmount(s, legacyCbsCumFeeById)), 0);
     }
     const unapprovedCbs = cbsStmts.filter((s) => !isStatementFinallyApproved(s));
-    if (certifiedWork > 0 && unapprovedCbs.some((s) => calcCbsStmtAmount(s) > 0 && calcCbsStmtAmount(s) < certifiedWork)) {
+    if (
+      certifiedWork > 0 &&
+      unapprovedCbs.some((s) => {
+        const amt = calcCbsStmtAmount(s, legacyCbsCumFeeById);
+        return amt > 0 && amt < certifiedWork;
+      })
+    ) {
       hasNonMonotonicCbsStatement = true;
     }
-    maxAllStatementsWork = Math.max(...cbsStmts.map(calcCbsStmtAmount), 0);
+    maxAllStatementsWork = Math.max(...cbsStmts.map((s) => calcCbsStmtAmount(s, legacyCbsCumFeeById)), 0);
   }
   if (certifiedWork === 0 && regStmts.length > 0) {
+    const calcRegAmt = (s: any) =>
+      isCostPlusContract
+        ? calcCbsStmtAmount(s, legacyRegCumFeeById)
+        : getCanonicalStatementGrossAmount(s);
     const approvedReg = regStmts.filter(isStatementFinallyApproved);
     if (approvedReg.length > 0) {
-      certifiedWork = Math.max(
-        ...approvedReg.map((s: any) => getCanonicalStatementGrossAmount(s)),
-        0,
-      );
+      certifiedWork = Math.max(...approvedReg.map(calcRegAmt), 0);
     }
     maxAllStatementsWork = Math.max(
       maxAllStatementsWork,
-      ...regStmts.map((s: any) => getCanonicalStatementGrossAmount(s)),
+      ...regStmts.map(calcRegAmt),
       0,
     );
   }
@@ -423,9 +548,12 @@ export const computeContractLegalFinancials = (
   let legalShortBadge = 'ماده ۲۹ (±۲۵٪)';
   let maxVariationCeilingPct = 25;
   let showClauseC10 = true;
-  let isAdjustmentAllowed = !String(p.adjustmentPeriod || '').includes('فاقد تعدیل');
+  let isAdjustmentAllowed = !adjustmentDisabled;
+  let adjustmentRegimeLabel = 'تعدیل آحاد بها (بخشنامه ۱۷۳۰۷۳/۱۰۱)';
+  let adjustmentRegimeShortBadge = 'تعدیل آحاد بها';
 
-  const gmpCeiling = Number(p.costPlusTerms?.gmpCeiling || 0);
+  const rawGmpCeiling = Number(p.costPlusTerms?.gmpCeiling || 0);
+  const gmpCeiling = resolveEffectiveGmpCeiling(p);
   const revolvingFundAmount = Number(p.costPlusTerms?.revolvingFundAmount || 0);
   const managementFeePercent = Number(p.costPlusTerms?.baseManagementFeePercent ?? 12);
   const fixedMonthlyFeeAmount = Number(p.costPlusTerms?.fixedMonthlyFeeAmount || 0);
@@ -444,6 +572,11 @@ export const computeContractLegalFinancials = (
     legalShortBadge = 'ماده ۲۹ (±۲۵٪)';
     maxVariationCeilingPct = 25;
     showClauseC10 = true;
+    isAdjustmentAllowed = !adjustmentDisabled;
+    adjustmentRegimeLabel = adjustmentDisabled
+      ? 'فهرست‌بها — بدون تعدیل'
+      : 'تعدیل آحاد بها (بخشنامه ۱۷۳۰۷۳/۱۰۱)';
+    adjustmentRegimeShortBadge = adjustmentDisabled ? 'بدون تعدیل' : 'تعدیل آحاد بها';
     isNewWorkOver10 = newWorkPct > 10;
     isOver25 = positivePct > 25 || negativePct > 25 || isNewWorkOver10;
     isNear25 = !isOver25 && (positivePct >= 20 || negativePct >= 20 || newWorkPct >= 8);
@@ -454,7 +587,20 @@ export const computeContractLegalFinancials = (
     legalFrameworkLabel = `ماده ۲۲ نشریه ۵۴۹۰ (تغییر محدوده EPC تا ±${maxVariationCeilingPct}٪)`;
     legalShortBadge = `EPC (±${maxVariationCeilingPct}٪)`;
     showClauseC10 = false;
-    isAdjustmentAllowed = Boolean((p as any).cbsTerms?.isAdjustable) && !String(p.adjustmentPeriod || '').includes('فاقد تعدیل');
+    isAdjustmentAllowed = !adjustmentDisabled;
+    if (adjustmentDisabled) {
+      adjustmentRegimeLabel = 'EPC/CBS مقطوع — بدون تعدیل';
+      adjustmentRegimeShortBadge = 'EPC مقطوع';
+    } else {
+      const cbsAdjCfg = resolveCbsAdjustmentConfig(p);
+      if (cbsAdjCfg.mode === 'CBS_FORMULA_EPC') {
+        adjustmentRegimeLabel = 'تعدیل فرمولی EPC (نشریه ۵۴۹۰)';
+        adjustmentRegimeShortBadge = 'تعدیل فرمولی EPC';
+      } else {
+        adjustmentRegimeLabel = 'تعدیل شاخصی ساختار شکست (CBS)';
+        adjustmentRegimeShortBadge = 'تعدیل شاخصی CBS';
+      }
+    }
     isNewWorkOver10 = false;
     isOver25 = positivePct > maxVariationCeilingPct || negativePct > maxVariationCeilingPct;
     isNear25 =
@@ -470,9 +616,20 @@ export const computeContractLegalFinancials = (
     legalFrameworkLabel = `بخشنامه ۶۴۰۵ سرجمع (سقف تغییر کار ±${maxVariationCeilingPct}٪)`;
     legalShortBadge = `سرجمع (±${maxVariationCeilingPct}٪)`;
     showClauseC10 = false;
-    isAdjustmentAllowed =
-      Boolean(p.lumpSumTerms?.adjustmentType && p.lumpSumTerms.adjustmentType !== 'FIXED_NO_ADJUSTMENT') &&
-      !String(p.adjustmentPeriod || '').includes('فاقد تعدیل');
+    isAdjustmentAllowed = !adjustmentDisabled;
+    if (adjustmentDisabled) {
+      adjustmentRegimeLabel = 'سرجمع مقطوع — بدون تعدیل (بخشنامه ۶۴۰۵)';
+      adjustmentRegimeShortBadge = 'سرجمع مقطوع';
+    } else {
+      const lsAdjCfg = resolveCbsAdjustmentConfig(p);
+      if (lsAdjCfg.mode === 'CBS_FORMULA_EPC') {
+        adjustmentRegimeLabel = 'تعدیل فرمولی سرجمع (بخشنامه ۶۴۰۵)';
+        adjustmentRegimeShortBadge = 'تعدیل فرمولی سرجمع';
+      } else {
+        adjustmentRegimeLabel = 'تعدیل شاخصی سرجمع (بخشنامه ۶۴۰۵)';
+        adjustmentRegimeShortBadge = 'تعدیل شاخصی سرجمع';
+      }
+    }
     isNewWorkOver10 = false;
     isOver25 = positivePct > maxVariationCeilingPct || negativePct > maxVariationCeilingPct;
     isNear25 =
@@ -490,6 +647,8 @@ export const computeContractLegalFinancials = (
     legalShortBadge = gmpCeiling > 0 ? 'سقف GMP' : 'مدیریت پیمان';
     showClauseC10 = false;
     isAdjustmentAllowed = false; // Open-book real invoice contracts never get Nashriyeh 4311 price-index adjustment
+    adjustmentRegimeLabel = 'مدیریت پیمان (فاقد تعدیل شاخصی)';
+    adjustmentRegimeShortBadge = 'مدیریت پیمان (بدون تعدیل)';
     isNewWorkOver10 = false;
     isOver25 = gmpCeiling > 0 && certifiedWork > gmpCeiling;
     isNear25 = !isOver25 && gmpCeiling > 0 && gmpUtilizationPct >= 88;
@@ -497,7 +656,9 @@ export const computeContractLegalFinancials = (
     ceilingSummaryText =
       gmpCeiling > 0
         ? `${gmpUtilizationPct}٪ از سقف GMP`
-        : `کارمزد ${managementFeePercent}٪`;
+        : fixedMonthlyFeeAmount > 0
+          ? `کارمزد ${managementFeePercent}٪ + ثابت ماهانه`
+          : `کارمزد ${managementFeePercent}٪`;
   }
 
   const effectiveCeilingPct = Number.isFinite(maxVariationCeilingPct)
@@ -677,18 +838,51 @@ export const computeContractLegalFinancials = (
       ? Number(p.taxPercent)
       : DEFAULT_CONTRACT_TAX_PERCENT;
 
+  const deductionsOnFeeOnly =
+    canonicalType === 'COST_PLUS' && Boolean(p.costPlusTerms?.deductionsOnFeeOnly);
+
+  let statutoryDeductionBase = currentCeiling;
+  if (deductionsOnFeeOnly) {
+    let estimatedFeeBase = 0;
+    const cpRows = Array.isArray(p.cbsMapping) ? p.cbsMapping : [];
+    const cpTerms = p.costPlusTerms || {};
+    if (cpRows.length > 0) {
+      cpRows.forEach((r) => {
+        const direct = Math.max(
+          0,
+          Number(r.directCostAmount ?? r.estimatedCeiling ?? r.allocatedAmount ?? 0)
+        );
+        const rowFeePct = r.isFeeExempt
+          ? 0
+          : r.costPlusFeePercent !== undefined
+            ? Math.max(0, Number(r.costPlusFeePercent))
+            : managementFeePercent;
+        estimatedFeeBase += Math.round((direct * rowFeePct) / 100);
+      });
+    }
+    if (cpTerms.feeModel === 'FIXED_FEE_PLUS_PERCENT' && fixedMonthlyFeeAmount > 0) {
+      const startDiff = getSignedShamsiDayDiff(p.startDate, p.endDate);
+      const approxMonths = Math.max(1, Math.round((startDiff && startDiff > 0 ? startDiff : 365) / 30));
+      estimatedFeeBase += Math.round(fixedMonthlyFeeAmount * approxMonths);
+    }
+    if (estimatedFeeBase <= 0 && currentCeiling > 0 && managementFeePercent > 0) {
+      estimatedFeeBase = Math.round((currentCeiling * managementFeePercent) / (100 + managementFeePercent));
+    }
+    statutoryDeductionBase = Math.min(currentCeiling, Math.max(0, estimatedFeeBase));
+  }
+
   const advanceAmount = Math.round((initialBudget * advancePct) / 100);
   const performanceBondAmount = Math.round((initialBudget * performanceBondPct) / 100);
-  const retentionAmount = Math.round((currentCeiling * retentionPct) / 100);
+  const retentionAmount = Math.round((statutoryDeductionBase * retentionPct) / 100);
   const insuranceAmount =
     isWeightedEpcInsurance && insuranceBreakdown
       ? insuranceBreakdown.engineeringInsurance +
         insuranceBreakdown.procurementInsurance +
         insuranceBreakdown.constructionInsurance +
         insuranceBreakdown.otherInsurance
-      : Math.round((currentCeiling * insurancePct) / 100);
-  const vatAmount = Math.round((currentCeiling * vatPct) / 100);
-  const taxAmount = Math.round((currentCeiling * taxPct) / 100);
+      : Math.round((statutoryDeductionBase * insurancePct) / 100);
+  const vatAmount = Math.round((statutoryDeductionBase * vatPct) / 100);
+  const taxAmount = Math.round((statutoryDeductionBase * taxPct) / 100);
 
   return {
     canonicalType,
@@ -697,6 +891,8 @@ export const computeContractLegalFinancials = (
     maxVariationCeilingPct,
     showClauseC10,
     isAdjustmentAllowed,
+    adjustmentRegimeLabel,
+    adjustmentRegimeShortBadge,
     initialBudget,
     baseBudget,
     revisionsDelta,
@@ -721,6 +917,8 @@ export const computeContractLegalFinancials = (
     revolvingFundAmount,
     managementFeePercent,
     fixedMonthlyFeeAmount,
+    deductionsOnFeeOnly,
+    statutoryDeductionBase,
     isNewWorkOver10,
     isOver25,
     isNear25,
@@ -832,7 +1030,7 @@ export interface ContractGuaranteeRetentionStatus {
  */
 export const computeGuaranteeAndRetentionStatus = (
   p: Project,
-  fin: Pick<ContractLegalFinancials, 'certifiedWork' | 'retentionPct'>,
+  fin: Pick<ContractLegalFinancials, 'certifiedWork' | 'retentionPct' | 'currentCeiling' | 'deductionsOnFeeOnly' | 'statutoryDeductionBase'>,
   todayShamsi?: string
 ): ContractGuaranteeRetentionStatus => {
   const today = todayShamsi || getTodayShamsi();
@@ -841,7 +1039,11 @@ export const computeGuaranteeAndRetentionStatus = (
   const finalDate = p.finalDeliveryDate && p.finalDeliveryDate.trim() ? p.finalDeliveryDate.trim() : undefined;
 
   const retentionPct = Number(fin.retentionPct ?? 10);
-  const totalRetentionDeducted = Math.round((Number(fin.certifiedWork || 0) * retentionPct) / 100);
+  const effectiveRetentionBase =
+    fin.deductionsOnFeeOnly && fin.currentCeiling > 0 && fin.statutoryDeductionBase !== undefined
+      ? Math.round(Number(fin.certifiedWork || 0) * (fin.statutoryDeductionBase / fin.currentCeiling))
+      : Number(fin.certifiedWork || 0);
+  const totalRetentionDeducted = Math.round((effectiveRetentionBase * retentionPct) / 100);
   const firstHalfReleasable = Math.round(totalRetentionDeducted * 0.5);
   const secondHalfReleasable = totalRetentionDeducted - firstHalfReleasable;
 

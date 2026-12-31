@@ -853,7 +853,7 @@ export const WorkflowService = {
     if (handoverEvents.length === 0) return null;
     let latest = handoverEvents[0];
     for (const ev of handoverEvents) {
-      if (ev && ev.timestamp > latest.timestamp) {
+      if (ev && ev.timestamp >= latest.timestamp) {
         latest = ev;
       }
     }
@@ -2165,18 +2165,16 @@ export const WorkflowService = {
       }
     }
 
-    // Validate assignee if actor is Expert or Unit Supervisor (across all organizations)
-    const isActorExpertOrUnitSupervisor = !isSystemAdmin && (
-      tActor.includes('کارشناس') || lActor.includes('کارشناس') ||
-      tActor.includes('سرپرست واحد') || lActor.includes('سرپرست واحد')
-    );
-    if (isActorExpertOrUnitSupervisor && payload?.assigneeId) {
+    // Validate assignee org consistency for intra-org actions (prevents cross-org deadlock where assigneeId
+    // belongs to another organization while currentOrgId remains in actor's org).
+    const isIntraOrgAssignmentAction =
+      action === 'SUBMIT' || action === 'RESUBMIT' || action === 'REASSIGN' || action === 'APPROVE';
+    if (!isSystemAdmin && isIntraOrgAssignmentAction && payload?.assigneeId) {
       const assigneeUser = SystemAdminService.getUsers().find(u => u.id === payload?.assigneeId);
-      if (assigneeUser) {
-        if (assigneeUser.orgId !== actor.orgId) {
-          throw new Error('کارشناس و سرپرست واحد فقط می‌توانند کارتابل را به کاربران درون‌سازمانی خود ارجاع دهند.');
-        }
-        // No restriction for referring internally to Project Manager anymore
+      if (assigneeUser && assigneeUser.orgId && assigneeUser.orgId !== actor.orgId) {
+        throw new Error(
+          'در اقدامات ارجاع و تایید داخلی، گیرنده باید از کاربران هم‌سازمان شما باشد؛ برای ارسال به سازمان بعدی پس از تایید داخلی از گزینه ارسال به مشاور یا کارفرما استفاده نمایید.'
+        );
       }
     }
 

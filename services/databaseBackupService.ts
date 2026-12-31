@@ -2028,9 +2028,14 @@ export const DatabaseBackupService = {
     }
 
     try {
+      const bearer = DatabaseBackupService.getAuthToken();
       let res = await fetch(`${cleanUrl}/api/health`, {
         method: 'GET',
-        headers: { 'Content-Type': 'application/json' }
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(bearer ? { Authorization: `Bearer ${bearer}` } : {})
+        }
       });
       if (res.status === 404) {
         res = await fetch(`${cleanUrl}/api/index.php?action=health`, {

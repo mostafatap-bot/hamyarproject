@@ -99,6 +99,8 @@ export interface ContractRevision {
   clauseRef?: string;
   sourceVariationId?: string;
   sourceOrigin?: 'MANUAL' | 'TECHNICAL_OFFICE_VARIATION';
+  variationType?: BreakdownVariationType;
+  gmpCeilingDelta?: number;
 }
 
 export interface CbsRevision {
@@ -167,6 +169,10 @@ export interface CbsMappingItem {
   manHours?: number;
   isFeeExempt?: boolean;
   estimatedCeiling?: number;
+  directCostAmount?: number;
+  allocatedAmountWithFee?: number;
+  costPlusBudgetMode?: 'DIRECT_COST' | 'FEE_INCLUSIVE';
+  targetDate?: string;
 }
 
 export interface ContractAttachment {
@@ -253,6 +259,8 @@ export interface CbsContract {
   adjustmentBaseYear?: string;
   bidSubmissionDate?: string;
   cbsTerms?: Project['cbsTerms'];
+  lumpSumTerms?: Project['lumpSumTerms'];
+  costPlusTerms?: Project['costPlusTerms'];
   calendarConfig?: {
     workingDays: string[];
     dailyWorkHours: number;
@@ -484,6 +492,16 @@ export interface Project {
     variationCoefficient?: number;
     maxVariationCeilingPercent?: number;
     adjustmentType?: 'FIXED_NO_ADJUSTMENT' | 'INDEX_BASED' | 'FORMULA_BASED';
+    adjustmentFormulaNotes?: string;
+    adjustmentFixedCoeff?: number;
+    adjustmentEngWeight?: number;
+    adjustmentProcWeight?: number;
+    adjustmentConstWeight?: number;
+    adjustmentDefaultCoeff?: number;
+    hasForeignCurrencyPortion?: boolean;
+    foreignCurrencyCode?: string;
+    foreignCurrencyPortionPercent?: number;
+    baseExchangeRate?: number;
     milestonePaymentPolicy?: string;
   };
 
@@ -498,6 +516,7 @@ export interface Project {
     revolvingFundAmount?: number;
     revolvingFundReplenishPercent?: number;
     gmpCeiling?: number;
+    deductionsOnFeeOnly?: boolean;
     reimbursableCostsPolicy?: string;
     nonReimbursableCostsPolicy?: string;
   };
@@ -1269,6 +1288,8 @@ export interface MrsMaterialItem {
   onSiteEligible?: boolean; // مشمول مصالح پای‌کار صورت‌وضعیت
 }
 
+export type MaterialSupplySource = 'CONTRACTOR' | 'EMPLOYER_FREE_ISSUE' | 'COST_PLUS_REVOLVING';
+
 export interface MrsRecord {
   id: string;
   projectId: string;
@@ -1287,6 +1308,7 @@ export interface MrsRecord {
   attachmentNote?: string; // شرح پیوست‌ها (گواهی استاندارد/تست میل/فاکتور)
   
   // Financial & Contract Specifics (Cost-Plus, Lump Sum, CBS, Unit-Rate)
+  supplySource?: MaterialSupplySource; // منبع تامین مصالح (پیمانکار / امانی کارفرما / تنخواه مدیریت پیمان)
   invoiceNumber?: string; // شماره فاکتور یا سند مثبته
   invoiceAmount?: number; // مبلغ کل فاکتور خرید
   supplierName?: string; // فروشنده / کارخانه
@@ -1500,6 +1522,11 @@ export interface VariationItem {
   isBasePriceListClauseItem?: boolean; // ردیف فهرست‌بهای پایه فاقد برآورد اولیه (مشمول بند قرارداد فهرست‌بها)
   baseIndexPeriod?: string; // دوره شاخص مبنای اختصاصی ردیف جدید (زمان توافق قیمت جدید / ابلاغ VO)
   baseIndexOverride?: number; // شاخص مبنای اختصاصی ردیف جدید
+  costCategory?: string; // دسته هزینه در قرارداد مدیریت پیمان (مصالح / دستمزد / ماشین‌آلات)
+  isFeeExempt?: boolean; // آیا ردیف از حق‌الزحمه مدیریت پیمان معاف است؟
+  costPlusFeePercent?: number; // درصد حق‌الزحمه اختصاصی ردیف در مدیریت پیمان
+  milestoneCondition?: string; // شرط تحقق مرحله پرداخت در قرارداد سرجمع
+  targetDate?: string; // تاریخ هدف / موعد تحویل مرحله
 }
 
 export type BreakdownVariationType =
@@ -1525,6 +1552,7 @@ export interface VariationOrder {
   consultantTimeImpactDays?: number;
   employerTimeImpactDays?: number;
   durationDifference?: number;
+  gmpCeilingDelta?: number; // مبلغ اصلاح سقف تضمین‌شده GMP در الحاقیه‌های CEILING_AMENDMENT مدیریت پیمان
 
   // Phase 4A: Workflow
   assigneeId?: string;
@@ -1598,7 +1626,7 @@ export interface AdjustmentFinancialSnapshot {
   starredTotalAmount: number;
   weightedAverageK: number;
   weightedIndexGrowthPercent: number;
-  adjustmentMode?: 'UNIT_PRICE_INDEX' | 'CBS_INDEX' | 'CBS_FORMULA_EPC';
+  adjustmentMode?: 'UNIT_PRICE_INDEX' | 'CBS_INDEX' | 'CBS_FORMULA_EPC' | 'DISABLED';
   formulaFixedCoeff?: number;
   chapterLines: AdjustmentSnapshotChapterLine[];
   capturedAt: string;

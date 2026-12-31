@@ -192,6 +192,9 @@ export interface EvmSnapshotMetricsV2 {
   baseAC: number;
   statementsAC?: number;
   unbilledMaterialsAC?: number;
+  unbilledMaterialsFeeAC?: number;
+  contractorInternalMaterialsAC?: number;
+  employerSuppliedInboundValue?: number;
   materialsInventoryValue?: number;
   adjustmentAmount: number;
   sv: number;

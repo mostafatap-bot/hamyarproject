@@ -11,7 +11,9 @@ import {
   isVariationOrderApproved,
   resolveBreakdownVariationMultiplier,
   resolveContractVariationCeilingPercent,
+  resolveLumpSumVariationEffectiveCoeff,
 } from './financialCalculationEngine';
+import { resolveEffectiveGmpCeiling } from '../utils/cbsSync';
 import {
   OfficialEstimateReportParts,
   OfficialPrintOrientation,
@@ -110,6 +112,11 @@ export interface ComputedVariationEnrichedItem {
   isNewRow: boolean;
   isBasePriceListClauseItem: boolean;
   priceAnalysisRef?: string;
+  costCategory?: string;
+  isFeeExempt?: boolean;
+  costPlusFeePercent?: number;
+  milestoneCondition?: string;
+  targetDate?: string;
 }
 
 export interface ComputedVariationChapter {
@@ -192,6 +199,10 @@ export interface ClauseCReportRow extends ComputedVariationEnrichedItem {
 
 export interface ComputedVariationWorkspace {
   isCBS: boolean;
+  isLumpSum: boolean;
+  isCostPlus: boolean;
+  effectiveGmpCeiling: number;
+  lumpSumVariationCoeff: number;
   initialBudget: number;
   revisedContractBudget: number;
   approvedRevisedBudget: number;
@@ -353,18 +364,24 @@ export const computeVariationWorkspace = ({
         : 'فهرست‌بهایی';
 
   const defaultCeilingPct = resolveContractVariationCeilingPercent(project);
+  const effectiveGmpCeiling = isCostPlus ? resolveEffectiveGmpCeiling(project) : 0;
+  const lumpSumVariationCoeff = isLumpSum
+    ? resolveLumpSumVariationEffectiveCoeff(project)
+    : 1;
   const maxAllowedAddPct = Number(
     (isLumpSum
-      ? (project?.lumpSumTerms?.maxVariationCeilingPercent ?? project?.lumpSumTerms?.variationPlusMinusPercent)
+      ? project?.lumpSumTerms?.maxVariationCeilingPercent
       : isCostPlus
-        ? (project as any)?.costPlusTerms?.maxCeilingIncreasePercent
+        ? 0
         : ((project as any)?.cbsTerms?.maxVariationCeilingPercent ?? (project as any)?.cbsTerms?.maxAllowedAdditionPct)) ??
       defaultCeilingPct,
   );
   const maxAllowedRedPct = Number(
     (isLumpSum
-      ? (project?.lumpSumTerms?.maxVariationCeilingPercent ?? project?.lumpSumTerms?.variationPlusMinusPercent)
-      : ((project as any)?.cbsTerms?.maxVariationCeilingPercent ?? (project as any)?.cbsTerms?.maxAllowedReductionPct)) ??
+      ? project?.lumpSumTerms?.maxVariationCeilingPercent
+      : isCostPlus
+        ? 0
+        : ((project as any)?.cbsTerms?.maxVariationCeilingPercent ?? (project as any)?.cbsTerms?.maxAllowedReductionPct)) ??
       defaultCeilingPct,
   );
 
@@ -576,7 +593,15 @@ export const computeVariationWorkspace = ({
               project,
               {
                 independentCoefficient: item.independentCoefficient,
-                costPlusFeePercent: matchedCbs?.costPlusFeePercent,
+                costPlusFeePercent: (item as any).costPlusFeePercent ?? matchedCbs?.costPlusFeePercent,
+                isFeeExempt:
+                  (item as any).isFeeExempt !== undefined
+                    ? Boolean((item as any).isFeeExempt)
+                    : Boolean(matchedCbs?.isFeeExempt),
+                costCategory: (item as any).costCategory ?? matchedCbs?.costCategory,
+                code,
+                cbsNodeId: (item as any).cbsNodeId ?? matchedCbs?.id,
+                cbsNode: matchedCbs,
                 itemType: resolvedType,
               },
               resolvedType,
@@ -771,6 +796,19 @@ export const computeVariationWorkspace = ({
         isNewRow: isExplicitNew || (!matchedEst && !matchedCbs && origQty === 0 && origRaw === 0),
         isBasePriceListClauseItem,
         priceAnalysisRef,
+        costCategory: (item as any).costCategory ?? (matchedCbs as any)?.costCategory,
+        isFeeExempt:
+          (item as any).isFeeExempt !== undefined
+            ? Boolean((item as any).isFeeExempt)
+            : Boolean((matchedCbs as any)?.isFeeExempt),
+        costPlusFeePercent:
+          (item as any).costPlusFeePercent !== undefined
+            ? Number((item as any).costPlusFeePercent)
+            : (matchedCbs as any)?.costPlusFeePercent !== undefined
+              ? Number((matchedCbs as any).costPlusFeePercent)
+              : undefined,
+        milestoneCondition: String((item as any).milestoneCondition ?? (matchedCbs as any)?.milestoneCondition ?? '').trim() || undefined,
+        targetDate: String((item as any).targetDate ?? (matchedCbs as any)?.targetDate ?? '').trim() || undefined,
       };
     });
 
@@ -851,12 +889,16 @@ export const computeVariationWorkspace = ({
       decreasedCount,
       starredCount,
       discrepancyCount,
-      isOverAdd25: additionPctOfContract > maxAllowedAddPct,
-      isOverRed25: reductionPctOfContract > maxAllowedRedPct,
-      isOverAbs25:
-        Math.abs(netPctOfContract) > 25 ||
-        additionPctOfContract > 25 ||
-        reductionPctOfContract > 25,
+      isOverAdd25: !isCostPlus && maxAllowedAddPct > 0 && additionPctOfContract > maxAllowedAddPct,
+      isOverRed25: !isCostPlus && maxAllowedRedPct > 0 && reductionPctOfContract > maxAllowedRedPct,
+      isOverAbs25: isCostPlus
+        ? effectiveGmpCeiling > 0 &&
+          vo.variationType !== 'CEILING_AMENDMENT' &&
+          Math.round(totalEffWithCoeff) > effectiveGmpCeiling
+        : maxAllowedAddPct > 0 &&
+          (Math.abs(netPctOfContract) > maxAllowedAddPct ||
+            additionPctOfContract > maxAllowedAddPct ||
+            reductionPctOfContract > maxAllowedRedPct),
       isOverStarred10: !isCBS && starredPctOfContract > 10,
       missingPriceAnalysisRefCount,
       enrichedItems,
@@ -1044,6 +1086,10 @@ export const computeVariationWorkspace = ({
 
   return {
     isCBS,
+    isLumpSum,
+    isCostPlus,
+    effectiveGmpCeiling,
+    lumpSumVariationCoeff,
     initialBudget,
     revisedContractBudget,
     approvedRevisedBudget,
@@ -1064,8 +1110,8 @@ export const computeVariationWorkspace = ({
     inReviewCount,
     draftCount,
     missingPriceAnalysisRefCount,
-    isCumulativeOverAdd25: cumulativeAdditionPct > maxAllowedAddPct,
-    isCumulativeOverRed25: cumulativeReductionPct > maxAllowedRedPct,
+    isCumulativeOverAdd25: !isCostPlus && maxAllowedAddPct > 0 && cumulativeAdditionPct > maxAllowedAddPct,
+    isCumulativeOverRed25: !isCostPlus && maxAllowedRedPct > 0 && cumulativeReductionPct > maxAllowedRedPct,
     isCumulativeOverStarred10: !isCBS && cumulativeStarredPct > 10,
     maxAllowedAddPct,
     maxAllowedRedPct,
@@ -1482,8 +1528,68 @@ const renderArticle29ControlStrip = (
   currency: string,
   maxAddPct: number = 25,
   maxRedPct: number = 25,
-  options?: { starredAmount?: number; isCBS?: boolean; starredCapPct?: number },
+  options?: {
+    starredAmount?: number;
+    isCBS?: boolean;
+    isLumpSum?: boolean;
+    isCostPlus?: boolean;
+    effectiveGmpCeiling?: number;
+    projectedTotalWithFee?: number;
+    gmpCeilingDelta?: number;
+    isCeilingAmendment?: boolean;
+    lumpSumVariationCoeff?: number;
+    starredCapPct?: number;
+  },
 ): string => {
+  if (options?.isCostPlus) {
+    const effGmp = Math.max(0, Number(options.effectiveGmpCeiling || 0));
+    const projectedTotal = Math.max(
+      0,
+      Number(options.projectedTotalWithFee ?? initialBudget + netDiff),
+    );
+    const gmpDelta = Number(options.gmpCeilingDelta || 0);
+    const nextGmp = options.isCeilingAmendment ? Math.max(0, effGmp + gmpDelta) : effGmp;
+    const utilPct = nextGmp > 0 ? (projectedTotal / nextGmp) * 100 : 0;
+    const isOverGmp = !options.isCeilingAmendment && effGmp > 0 && projectedTotal > effGmp + 1;
+    const badgeText = options.isCeilingAmendment
+      ? `الحاقیه اصلاح سقف تضمین‌شده GMP (${formatSignedCurrency(gmpDelta)} ${escapeHtml(currency)})`
+      : effGmp > 0
+        ? isOverGmp
+          ? 'هشدار عبور تعهدات از سقف تضمین‌شده (GMP)'
+          : 'منطبق با سقف تضمین‌شده (GMP)'
+        : 'قرارداد مدیریت پیمان (بدون سقف GMP ثابت)';
+    return `
+      <div class="art29-strip">
+        <div class="art29-strip-header">
+          <span>${escapeHtml(title)} (کنترل سقف تضمین‌شده مدیریت پیمان — GMP)</span>
+          <span class="art29-badge ${isOverGmp ? 'art29-badge-warn' : ''}">
+            ${badgeText}
+          </span>
+        </div>
+        <div class="art29-bars-grid">
+          <div>
+            <div class="art29-bar-label">
+              <span>سقف تضمین‌شده GMP ${options.isCeilingAmendment ? '(پس از الحاقیه)' : '(مصوب فعلی)'}</span>
+              <span>${nextGmp > 0 ? `${formatFaCurrency(nextGmp)} ${escapeHtml(currency)}` : 'نامحدود (فاقد GMP)'}</span>
+            </div>
+            <div class="art29-track">
+              <div class="${isOverGmp ? 'art29-fill-breach' : 'art29-fill-add'}" style="width: ${Math.min(100, Math.max(0, utilPct)).toFixed(1)}%;"></div>
+            </div>
+          </div>
+          <div>
+            <div class="art29-bar-label">
+              <span>جمع تعهدات پیش‌بینی‌شده (هزینه مستقیم + حق‌الزحمه)</span>
+              <span>${formatFaCurrency(projectedTotal)} ${escapeHtml(currency)}${nextGmp > 0 ? ` (${formatFaNumber(utilPct, 1)}٪ از GMP)` : ''}</span>
+            </div>
+            <div class="art29-track">
+              <div class="${netDiff < 0 ? 'art29-fill-red' : 'art29-fill-add'}" style="width: ${Math.min(100, Math.max(0, utilPct)).toFixed(1)}%;"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   const denom = initialBudget > 0 ? initialBudget : 1;
   const addPct = (additions / denom) * 100;
   const redPct = (reductions / denom) * 100;
@@ -1495,26 +1601,35 @@ const renderArticle29ControlStrip = (
   const starredCap = options?.starredCapPct && options.starredCapPct > 0 ? options.starredCapPct : 10;
   const starredPct = (starredAmount / denom) * 100;
   const isStarredOver = showClauseC && starredPct > starredCap;
-  const isAddRedOver = addPct > addCap || redPct > redCap || netPct > addCap || netPct < -redCap;
+  const isAddRedOver =
+    !options?.isCeilingAmendment &&
+    (addPct > addCap || redPct > redCap || netPct > addCap || netPct < -redCap);
   const isOver = isAddRedOver || isStarredOver;
 
   const addBarWidth = Math.min(100, (addPct / addCap) * 100);
   const redBarWidth = Math.min(100, (redPct / redCap) * 100);
   const starredBarWidth = Math.min(100, (starredPct / starredCap) * 100);
 
-  const badgeText =
-    isAddRedOver && isStarredOver
-      ? 'هشدار عبور از سقف ±۲۵٪ و سقف ۱۰٪ بند ج ماده ۲۹'
+  const badgeText = options?.isCeilingAmendment
+    ? 'الحاقیه اصلاح سقف قرارداد'
+    : isAddRedOver && isStarredOver
+      ? `هشدار عبور از سقف ±${formatFaNumber(addCap)}٪ و سقف ${formatFaNumber(starredCap)}٪ بند ج ماده ۲۹`
       : isStarredOver
         ? `هشدار عبور اقلام جدید از سقف ${formatFaNumber(starredCap)}٪ بند ج ماده ۲۹`
         : isAddRedOver
           ? 'هشدار عبور از سقف مجاز پیمان'
           : 'در محدوده مجاز پیمان';
+  const lumpCoeffNote =
+    options?.isLumpSum &&
+    options.lumpSumVariationCoeff &&
+    Math.abs(options.lumpSumVariationCoeff - 1) > 0.0001
+      ? ` · ضریب تغییرات سرجمع: ${formatFaNumber(options.lumpSumVariationCoeff, 3)}`
+      : '';
 
   return `
     <div class="art29-strip">
       <div class="art29-strip-header">
-        <span>${escapeHtml(title)} (سقف قراردادی +${formatFaNumber(addCap)}٪ / −${formatFaNumber(redCap)}٪${showClauseC ? ` · بند ج ${formatFaNumber(starredCap)}٪` : ''})</span>
+        <span>${escapeHtml(title)} (سقف قراردادی +${formatFaNumber(addCap)}٪ / −${formatFaNumber(redCap)}٪${showClauseC ? ` · بند ج ${formatFaNumber(starredCap)}٪` : ''}${lumpCoeffNote})</span>
         <span class="art29-badge ${isOver ? 'art29-badge-warn' : ''}">
           ${badgeText}
         </span>
@@ -1593,7 +1708,7 @@ const renderSummaryAllHtml = (
 
   const art29Html = config.includeArticle29Box
     ? renderArticle29ControlStrip(
-        'کنترل تجمعی سقف تغییرات پیمان',
+        ws.isCostPlus ? 'کنترل تجمعی سقف تضمین‌شده (GMP) قرارداد' : 'کنترل تجمعی سقف تغییرات پیمان',
         ws.initialBudget,
         ws.cumulativeAdditions,
         ws.cumulativeReductions,
@@ -1601,7 +1716,16 @@ const renderSummaryAllHtml = (
         currency,
         ws.maxAllowedAddPct,
         ws.maxAllowedRedPct,
-        { starredAmount: ws.cumulativeStarred, isCBS: ws.isCBS, starredCapPct: 10 },
+        {
+          starredAmount: ws.cumulativeStarred,
+          isCBS: ws.isCBS,
+          isLumpSum: ws.isLumpSum,
+          isCostPlus: ws.isCostPlus,
+          effectiveGmpCeiling: ws.effectiveGmpCeiling,
+          projectedTotalWithFee: ws.revisedContractBudget,
+          lumpSumVariationCoeff: ws.lumpSumVariationCoeff,
+          starredCapPct: 10,
+        },
       )
     : '';
 
@@ -1692,7 +1816,19 @@ const renderSummaryAllHtml = (
               ? `<td class="num-cell">${formatSignedCurrency(totalContractor)}</td><td class="num-cell">${formatSignedCurrency(totalConsultant)}</td>`
               : ''
           }
-          <td class="num-cell">${ws.isCumulativeOverAdd25 || ws.isCumulativeOverRed25 || ws.isCumulativeOverStarred10 ? 'خارج از سقف ماده ۲۹' : `مجاز (+${formatFaNumber(ws.maxAllowedAddPct)}٪/−${formatFaNumber(ws.maxAllowedRedPct)}٪)`}</td>
+          <td class="num-cell">${
+            ws.isCostPlus
+              ? ws.effectiveGmpCeiling > 0
+                ? ws.revisedContractBudget > ws.effectiveGmpCeiling + 1
+                  ? 'عبور از سقف GMP'
+                  : 'در سقف GMP'
+                : 'مدیریت پیمان'
+              : ws.isCumulativeOverAdd25 || ws.isCumulativeOverRed25 || ws.isCumulativeOverStarred10
+                ? ws.isCBS
+                  ? 'خارج از سقف مجاز پیمان'
+                  : 'خارج از سقف ماده ۲۹'
+                : `مجاز (+${formatFaNumber(ws.maxAllowedAddPct)}٪/−${formatFaNumber(ws.maxAllowedRedPct)}٪)`
+          }</td>
         </tr>
       </tfoot>
     </table>
@@ -1721,7 +1857,25 @@ const renderSingleWorksheetHtml = (
   const showCoeffCol = !ws.isCBS;
   const baseColsBeforeAmounts = (showCbsWeights ? 10 : 8) + (showCoeffCol ? 1 : 0);
   const colCount = baseColsBeforeAmounts + 3;
-  const voTypeLabel = vo.variationType ? VARIATION_TYPE_LABELS[vo.variationType] : '';
+  const voTypeLabel =
+    vo.variationType === 'CEILING_AMENDMENT' && ws.isCostPlus
+      ? 'الحاقیه اصلاح سقف تضمین‌شده (GMP)'
+      : vo.variationType
+        ? VARIATION_TYPE_LABELS[vo.variationType]
+        : '';
+  const voEotDays = Math.round(
+    Number(
+      (vo as any).employerTimeImpactDays ??
+        (vo as any).consultantTimeImpactDays ??
+        (vo as any).timeImpactDays ??
+        (vo as any).durationDifference ??
+        0,
+    ),
+  );
+  const voGmpDelta =
+    ws.isCostPlus && vo.variationType === 'CEILING_AMENDMENT'
+      ? Math.round(Number((vo as any).gmpCeilingDelta || 0))
+      : 0;
 
   const metaBanner = `
     <div class="var-meta-banner">
@@ -1729,6 +1883,8 @@ const renderSingleWorksheetHtml = (
       <strong>تاریخ:</strong> ${escapeHtml(vo.date || '---')} &nbsp;|&nbsp;
       ${vo.directiveNumber ? `<strong>شماره نامه ابلاغی:</strong> ${escapeHtml(vo.directiveNumber)} &nbsp;|&nbsp;` : ''}
       ${voTypeLabel ? `<strong>نوع تغییر:</strong> ${escapeHtml(voTypeLabel)} &nbsp;|&nbsp;` : ''}
+      ${voEotDays !== 0 ? `<strong>تاثیر زمانی (تمدید):</strong> ${voEotDays > 0 ? '+' : ''}${voEotDays.toLocaleString('fa-IR')} روز &nbsp;|&nbsp;` : ''}
+      ${voGmpDelta !== 0 ? `<strong>تغییر سقف GMP:</strong> ${formatSignedCurrency(voGmpDelta)} ${escapeHtml(currency)} &nbsp;|&nbsp;` : ''}
       <strong>وضعیت:</strong> ${escapeHtml(bd.workflowLabel)} &nbsp;|&nbsp;
       <strong>مبنای محاسبه:</strong> ${escapeHtml(PERSPECTIVE_LABELS[config.perspective])}
       <br />
@@ -1748,7 +1904,18 @@ const renderSingleWorksheetHtml = (
         currency,
         ws.maxAllowedAddPct,
         ws.maxAllowedRedPct,
-        { starredAmount: bd.starredNewWithCoeff, isCBS: ws.isCBS, starredCapPct: 10 },
+        {
+          starredAmount: bd.starredNewWithCoeff,
+          isCBS: ws.isCBS,
+          isLumpSum: ws.isLumpSum,
+          isCostPlus: ws.isCostPlus,
+          effectiveGmpCeiling: ws.effectiveGmpCeiling,
+          projectedTotalWithFee: bd.totalEffWithCoeff,
+          gmpCeilingDelta: voGmpDelta,
+          isCeilingAmendment: vo.variationType === 'CEILING_AMENDMENT',
+          lumpSumVariationCoeff: ws.lumpSumVariationCoeff,
+          starredCapPct: 10,
+        },
       )
     : '';
 
@@ -1832,7 +1999,22 @@ const renderSingleWorksheetHtml = (
                         ? it.priceAnalysisRef
                           ? `<div><span class="tag-ref">آنالیز: ${escapeHtml(it.priceAnalysisRef)}</span></div>`
                           : `<div><span class="tag-ref tag-ref-missing">فاقد مرجع آنالیز بها</span></div>`
-                        : '';
+                        : ws.isCostPlus && (it.isFeeExempt || it.costPlusFeePercent !== undefined)
+                          ? `<div><span class="tag-ref">${
+                              it.isFeeExempt
+                                ? 'معاف از حق‌الزحمه مدیریت'
+                                : `حق‌الزحمه مدیریت: ${formatFaNumber(Number(it.costPlusFeePercent || 0), 1)}٪`
+                            }</span></div>`
+                          : ws.isLumpSum && (it.milestoneCondition || it.targetDate)
+                            ? `<div><span class="tag-ref">${escapeHtml(
+                                [
+                                  it.milestoneCondition ? `مایلستون: ${it.milestoneCondition}` : '',
+                                  it.targetDate ? `تحویل: ${it.targetDate}` : '',
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · '),
+                              )}</span></div>`
+                            : '';
                     return `
                       <tr>
                         <td class="num-cell">${rowCounter.toLocaleString('fa-IR')}</td>

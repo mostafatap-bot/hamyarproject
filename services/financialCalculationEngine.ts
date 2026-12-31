@@ -20,6 +20,11 @@ import {
   normalizeBoqCode,
   normalizeMinuteDigits,
 } from './minutesMetreService';
+import {
+  normalizeCbsCode,
+  resolveCostPlusNodeFeeInfo,
+  resolveEffectiveGmpCeiling,
+} from '../utils/cbsSync';
 
 export interface UnifiedFinancialContext {
   project?: Project | null;
@@ -57,15 +62,225 @@ export const isVariationOrderApproved = (v: any): boolean => {
   return st === WorkflowStatus.APPROVED_FINAL || st === 'FINAL_APPROVED' || st === 'APPROVED_FINAL';
 };
 
+export interface BreakdownWorkMultiplierResult {
+  total: number;
+  feePercent: number;
+  isFeeExempt: boolean;
+  costCategory?: string;
+  source:
+    | 'CBS_BASELINE'
+    | 'LUMP_SUM_BASELINE'
+    | 'LUMP_SUM_INDEPENDENT'
+    | 'COST_PLUS_EXEMPT'
+    | 'COST_PLUS_FEE';
+}
+
+const findAuthoritativeBreakdownNodeAndMapping = (
+  project?: Partial<Project> | null,
+  itemCode?: string,
+  cbsNodeId?: string,
+  cbsNodes?: any[],
+): { node: any | null; mapRow: any | null } => {
+  const pid = String(project?.id || '').trim();
+  const normId = String(cbsNodeId || '').trim();
+  const rawCode = String(itemCode || '').trim();
+  const normCbs = normalizeCbsCode(rawCode);
+  const normBoq = normalizeBoqCode(rawCode);
+
+  let effectiveNodes = Array.isArray(cbsNodes) ? cbsNodes : [];
+  if (effectiveNodes.length === 0 && pid && typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem('hamyar_cbs_nodes');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) effectiveNodes = parsed;
+      }
+    } catch {
+      effectiveNodes = [];
+    }
+  }
+
+  const projectNodes = effectiveNodes.filter(
+    (n: any) =>
+      n &&
+      !n.isArchived &&
+      (!pid || String(n.projectId || '').trim() === pid),
+  );
+
+  const matchedNode =
+    (normId
+      ? projectNodes.find((n: any) => String(n.id || '').trim() === normId)
+      : undefined) ||
+    (rawCode
+      ? projectNodes.find((n: any) => {
+          const nc = normalizeCbsCode(n.code);
+          return (
+            String(n.code || '').trim() === rawCode ||
+            (normCbs !== '' && nc === normCbs) ||
+            (normBoq !== '' && normalizeBoqCode(n.code) === normBoq)
+          );
+        })
+      : undefined) ||
+    null;
+
+  const lookupCode = String(matchedNode?.code || rawCode).trim();
+  const lookupNormCbs = normalizeCbsCode(lookupCode);
+  const lookupNormBoq = normalizeBoqCode(lookupCode);
+
+  const matchMappingList = (list?: any[]): any | null => {
+    if (!Array.isArray(list) || !lookupCode) return null;
+    return (
+      list.find((r: any) => {
+        if (!r) return false;
+        const rc = String(r.cbsCode || r.wbsCode || '').trim();
+        return (
+          rc === lookupCode ||
+          (lookupNormCbs !== '' && normalizeCbsCode(rc) === lookupNormCbs) ||
+          (lookupNormBoq !== '' && normalizeBoqCode(rc) === lookupNormBoq)
+        );
+      }) || null
+    );
+  };
+
+  // Breakdown contracts prioritize cbsMapping before wbsScheduleMapping (matching utils/cbsSync.ts)
+  const mapRow =
+    matchMappingList((project as any)?.cbsMapping) ||
+    matchMappingList((project as any)?.wbsScheduleMapping) ||
+    null;
+
+  return { node: matchedNode, mapRow };
+};
+
+/**
+ * Single Source of Truth for breakdown contract (CBS / LUMP_SUM / COST_PLUS) minute, metre, and statement multipliers:
+ * - CBS: always 1.0000
+ * - LUMP_SUM: baseline milestones & CBS packages always use 1.0000 (variationCoefficient/variationPlusMinusPercent
+ *   applies ONLY to Variation Orders via resolveBreakdownVariationMultiplier, NEVER to normal lump-sum baseline work).
+ *   STARRED/INVOICE items with an explicit independentCoefficient > 0 honor that coefficient.
+ * - COST_PLUS: resolves authoritative node from cbsNodes -> cbsMapping -> wbsScheduleMapping via resolveCostPlusNodeFeeInfo,
+ *   strictly honoring isFeeExempt (0% fee -> 1.0000), node-level costPlusFeePercent, TIERED_BY_CATEGORY rates,
+ *   and baseManagementFeePercent with zero hardcoded 12% fallback.
+ */
+export const resolveBreakdownWorkMultiplier = (params: {
+  project?: Partial<Project> | null;
+  itemCode?: string;
+  cbsNodeId?: string;
+  cbsNodes?: any[];
+  independentCoefficient?: number;
+  itemType?: ItemType | string;
+}): BreakdownWorkMultiplierResult => {
+  const { project, itemCode, cbsNodeId, cbsNodes, independentCoefficient, itemType } = params;
+  const cType = String(project?.contractType || '').trim().toUpperCase();
+
+  if (cType === 'LUMP_SUM' || cType.includes('مقطوع') || cType.includes('سرجمع')) {
+    const normType = String(itemType || 'NORMAL').trim().toUpperCase();
+    const indCoef = Number(independentCoefficient);
+    if (
+      (normType === 'STARRED' || normType === 'INVOICE') &&
+      Number.isFinite(indCoef) &&
+      indCoef > 0 &&
+      indCoef !== 1
+    ) {
+      return {
+        total: indCoef,
+        feePercent: 0,
+        isFeeExempt: false,
+        source: 'LUMP_SUM_INDEPENDENT',
+      };
+    }
+    return {
+      total: 1,
+      feePercent: 0,
+      isFeeExempt: false,
+      source: 'LUMP_SUM_BASELINE',
+    };
+  }
+
+  if (cType === 'COST_PLUS' || cType.includes('مدیریت پیمان')) {
+    const { node, mapRow } = findAuthoritativeBreakdownNodeAndMapping(
+      project,
+      itemCode,
+      cbsNodeId,
+      cbsNodes,
+    );
+    const feeInfo = resolveCostPlusNodeFeeInfo(node, project as Project, mapRow);
+    if (feeInfo.isFeeExempt) {
+      return {
+        total: 1,
+        feePercent: 0,
+        isFeeExempt: true,
+        costCategory: feeInfo.costCategory,
+        source: 'COST_PLUS_EXEMPT',
+      };
+    }
+    const safeFee = Number.isFinite(feeInfo.feePercent) && feeInfo.feePercent >= 0 ? feeInfo.feePercent : 0;
+    return {
+      total: Number((1 + safeFee / 100).toFixed(4)),
+      feePercent: safeFee,
+      isFeeExempt: false,
+      costCategory: feeInfo.costCategory,
+      source: 'COST_PLUS_FEE',
+    };
+  }
+
+  return {
+    total: 1,
+    feePercent: 0,
+    isFeeExempt: false,
+    source: 'CBS_BASELINE',
+  };
+};
+
+/**
+/**
+ * Single source of truth for effective Lump-Sum variation multiplier (Circular 6405):
+ * Combines base variationCoefficient (overhead/regional/site-mob factor, default 1)
+ * with contractor bid plus/minus percentage (1 + variationPlusMinusPercent / 100).
+ */
+export const resolveLumpSumVariationEffectiveCoeff = (
+  project?: Partial<Project> | null,
+): number => {
+  const lsTerms = (project as any)?.lumpSumTerms;
+  if (!lsTerms) return 1;
+  const baseCoefRaw = Number(lsTerms.variationCoefficient);
+  const baseCoef =
+    lsTerms.variationCoefficient !== undefined &&
+    lsTerms.variationCoefficient !== null &&
+    lsTerms.variationCoefficient !== '' &&
+    Number.isFinite(baseCoefRaw) &&
+    baseCoefRaw > 0
+      ? baseCoefRaw
+      : 1;
+  const pmRaw = Number(lsTerms.variationPlusMinusPercent);
+  const pmFactor =
+    lsTerms.variationPlusMinusPercent !== undefined &&
+    lsTerms.variationPlusMinusPercent !== null &&
+    lsTerms.variationPlusMinusPercent !== '' &&
+    Number.isFinite(pmRaw)
+      ? 1 + Math.max(-99, Math.min(200, pmRaw)) / 100
+      : 1;
+  const effective = Number((baseCoef * pmFactor).toFixed(6));
+  return Number.isFinite(effective) && effective > 0 ? effective : 1;
+};
+
 /**
  * Single source of truth for breakdown contract (CBS / LUMP_SUM / COST_PLUS) variation multipliers.
- * - LUMP_SUM: variationCoefficient (or 1 + variationPlusMinusPercent/100); STARRED/INVOICE use independentCoefficient
- * - COST_PLUS: 1 + managementFeePercent/100
+ * - LUMP_SUM: variationCoefficient × (1 + variationPlusMinusPercent/100); STARRED/INVOICE use independentCoefficient
+ * - COST_PLUS: honors isFeeExempt (1.0), node costPlusFeePercent, TIERED_BY_CATEGORY, and baseManagementFeePercent
  * - CBS: 1
  */
 export const resolveBreakdownVariationMultiplier = (
   project?: Partial<Project> | null,
-  item?: { independentCoefficient?: number; costPlusFeePercent?: number; itemType?: string } | null,
+  item?: {
+    independentCoefficient?: number;
+    costPlusFeePercent?: number;
+    isFeeExempt?: boolean;
+    costCategory?: string;
+    itemType?: string;
+    code?: string;
+    cbsNodeId?: string;
+    cbsNode?: any;
+  } | null,
   resolvedType?: string,
 ): number => {
   const cType = String(project?.contractType || '').trim().toUpperCase();
@@ -75,25 +290,33 @@ export const resolveBreakdownVariationMultiplier = (
       const ic = Number(item?.independentCoefficient || 1);
       return Number.isFinite(ic) && ic > 0 ? ic : 1;
     }
-    const lsTerms = (project as any)?.lumpSumTerms;
-    const rawCoef =
-      lsTerms?.variationCoefficient !== undefined
-        ? Number(lsTerms.variationCoefficient)
-        : lsTerms?.variationPlusMinusPercent !== undefined
-          ? 1 + Number(lsTerms.variationPlusMinusPercent) / 100
-          : 1;
-    return Number.isFinite(rawCoef) && rawCoef > 0 ? rawCoef : 1;
+    return resolveLumpSumVariationEffectiveCoeff(project);
   }
   if (cType === 'COST_PLUS' || cType.includes('مدیریت پیمان')) {
-    const cpTerms = (project as any)?.costPlusTerms;
-    const feePct = Number(
-      item?.costPlusFeePercent ??
-        cpTerms?.baseManagementFeePercent ??
-        cpTerms?.managementFeePercent ??
-        (project as any)?.costPlusFeePercent ??
-        12,
+    if (item?.isFeeExempt || item?.cbsNode?.isFeeExempt) {
+      return 1;
+    }
+    const syntheticNode = item?.cbsNode
+      ? {
+          ...item.cbsNode,
+          ...(item.costPlusFeePercent !== undefined ? { costPlusFeePercent: item.costPlusFeePercent } : {}),
+          ...(item.costCategory !== undefined ? { costCategory: item.costCategory } : {}),
+          ...(item.isFeeExempt !== undefined ? { isFeeExempt: item.isFeeExempt } : {}),
+        }
+      : {
+          code: item?.code,
+          costPlusFeePercent: item?.costPlusFeePercent,
+          costCategory: item?.costCategory,
+          isFeeExempt: item?.isFeeExempt,
+        };
+    const { mapRow } = findAuthoritativeBreakdownNodeAndMapping(
+      project,
+      item?.code || item?.cbsNode?.code,
+      item?.cbsNodeId || item?.cbsNode?.id,
     );
-    const safeFee = Number.isFinite(feePct) && feePct >= 0 ? feePct : 12;
+    const feeInfo = resolveCostPlusNodeFeeInfo(syntheticNode, project as Project, mapRow);
+    if (feeInfo.isFeeExempt) return 1;
+    const safeFee = Number.isFinite(feeInfo.feePercent) && feeInfo.feePercent >= 0 ? feeInfo.feePercent : 0;
     return Number((1 + safeFee / 100).toFixed(4));
   }
   return 1;
@@ -111,21 +334,23 @@ export const resolveContractVariationCeilingPercent = (
 ): number => {
   const cType = String(project?.contractType || '').trim().toUpperCase();
   if (cType === 'LUMP_SUM' || cType.includes('مقطوع') || cType.includes('سرجمع')) {
-    return Number(
-      (project as any)?.lumpSumTerms?.maxVariationCeilingPercent ??
-        (project as any)?.lumpSumTerms?.variationPlusMinusPercent ??
-        10,
-    );
+    const raw = (project as any)?.lumpSumTerms?.maxVariationCeilingPercent;
+    const parsed = Number(raw);
+    return raw !== undefined && raw !== null && raw !== '' && Number.isFinite(parsed) && parsed >= 0
+      ? parsed
+      : 10;
   }
   if (cType === 'COST_PLUS' || cType.includes('مدیریت پیمان')) {
-    return Number((project as any)?.costPlusTerms?.maxCeilingIncreasePercent ?? 0);
+    return 0;
   }
   if (cType === 'CBS' || cType === 'WBS' || cType.includes('ساختار')) {
-    return Number(
+    const raw =
       (project as any)?.cbsTerms?.maxVariationCeilingPercent ??
-        (project as any)?.cbsTerms?.maxAllowedAdditionPct ??
-        20,
-    );
+      (project as any)?.cbsTerms?.maxAllowedAdditionPct;
+    const parsed = Number(raw);
+    return raw !== undefined && raw !== null && raw !== '' && Number.isFinite(parsed) && parsed >= 0
+      ? parsed
+      : 20;
   }
   return 25;
 };
@@ -561,18 +786,19 @@ export const computeAdjustmentChapterValue = (params: {
 
 // --- CBS / EPC Adjustment Shared Helpers (Single Source of Truth for Client & Server) ---
 
-export type CbsAdjustmentMode = 'UNIT_PRICE_INDEX' | 'CBS_INDEX' | 'CBS_FORMULA_EPC';
+export type CbsAdjustmentMode = 'UNIT_PRICE_INDEX' | 'CBS_INDEX' | 'CBS_FORMULA_EPC' | 'DISABLED';
 
 export interface ResolvedCbsAdjustmentConfig {
   isCbsContract: boolean;
+  isLumpSumContract: boolean;
   indexType: 'FIXED_NO_ADJUSTMENT' | 'INDEX_BASED' | 'FORMULA_BASED';
   mode: CbsAdjustmentMode;
   fixedCoeff: number; // ضریب ثابت غیرمشمول تعدیل (a)
   engWeight: number; // وزن مهندسی (b)
   procWeight: number; // وزن تدارکات (c)
   constWeight: number; // وزن اجرا (d)
-  adjustableFactor: number; // 1 - fixedCoeff در حالت فرمولی EPC، برابر 1 در سایر حالات
-  suggestedDefaultCoeff: number; // 1.0 برای فرمولی EPC، 0.95 برای شاخصی
+  adjustableFactor: number; // 1 - fixedCoeff در حالت فرمولی، برابر 1 در سایر حالات
+  suggestedDefaultCoeff: number; // 1.0 برای فرمولی، 0.95 برای شاخصی (یا ضریب اختصاصی قرارداد)
   formulaParsedFromNotes: boolean;
   formulaNotes: string;
   hasForeignCurrencyPortion: boolean;
@@ -580,6 +806,8 @@ export interface ResolvedCbsAdjustmentConfig {
   baseExchangeRate?: number;
   excludeForeignPortion: boolean;
   foreignCurrencyPortionPercent: number; // 0..100
+  isFixedCoeffLockedByContract: boolean;
+  isForeignPortionLockedByContract: boolean;
 }
 
 export const normalizeCbsCodeClean = (rawCode?: string | null): string => {
@@ -674,33 +902,47 @@ export const parseEpcFormulaNotes = (
 
 export const resolveCbsAdjustmentConfig = (
   project?: any,
-  record?: { cbsFormulaParams?: any } | null
+  record?: { cbsFormulaParams?: any } | null,
+  options?: { enforceContractTerms?: boolean }
 ): ResolvedCbsAdjustmentConfig => {
   const cType = String(project?.contractType || '').trim().toUpperCase();
+  const isLumpSumContract = cType === 'LUMP_SUM' || cType === 'سرجمع';
   const isCbsContract =
     cType === 'CBS' ||
-    cType === 'LUMP_SUM' ||
+    isLumpSumContract ||
     cType === 'ساختار شکست' ||
-    cType === 'سرجمع' ||
     cType === 'WBS';
-  const terms = project?.cbsTerms || {};
-  const rawIdxType = String(terms.adjustmentIndexType || '').trim().toUpperCase();
+
+  // C1: Read Lump-Sum adjustment configuration strictly from lumpSumTerms (not cbsTerms)
+  const terms = isLumpSumContract
+    ? project?.lumpSumTerms || {}
+    : project?.cbsTerms || {};
+  const rawIdxType = String(
+    isLumpSumContract ? terms.adjustmentType : terms.adjustmentIndexType
+  )
+    .trim()
+    .toUpperCase();
+
+  const adjustmentDisabled = isProjectAdjustmentDisabled(project);
   const indexType: 'FIXED_NO_ADJUSTMENT' | 'INDEX_BASED' | 'FORMULA_BASED' =
-    rawIdxType === 'FIXED_NO_ADJUSTMENT'
+    adjustmentDisabled || rawIdxType === 'FIXED_NO_ADJUSTMENT'
       ? 'FIXED_NO_ADJUSTMENT'
       : rawIdxType === 'FORMULA_BASED'
         ? 'FORMULA_BASED'
         : 'INDEX_BASED';
 
-  const mode: CbsAdjustmentMode = !isCbsContract
-    ? 'UNIT_PRICE_INDEX'
-    : indexType === 'FORMULA_BASED'
-      ? 'CBS_FORMULA_EPC'
-      : 'CBS_INDEX';
+  const mode: CbsAdjustmentMode = adjustmentDisabled
+    ? 'DISABLED'
+    : !isCbsContract
+      ? 'UNIT_PRICE_INDEX'
+      : indexType === 'FORMULA_BASED'
+        ? 'CBS_FORMULA_EPC'
+        : 'CBS_INDEX';
 
   const formulaNotes = String(terms.adjustmentFormulaNotes || '').trim();
   const parsedNotes = parseEpcFormulaNotes(formulaNotes);
   const overrides = record?.cbsFormulaParams || {};
+  const enforceContractTerms = Boolean(options?.enforceContractTerms);
 
   const clamp01 = (val: any, fallback: number): number => {
     const n = Number(val);
@@ -708,33 +950,58 @@ export const resolveCbsAdjustmentConfig = (
     return Math.max(0, Math.min(1, n));
   };
 
+  const hasContractFixedCoeff =
+    (terms.adjustmentFixedCoeff !== undefined &&
+      terms.adjustmentFixedCoeff !== null &&
+      Number.isFinite(Number(terms.adjustmentFixedCoeff))) ||
+    parsedNotes.fixedCoeff !== undefined;
+
+  const contractFixedCoeff = hasContractFixedCoeff
+    ? clamp01(terms.adjustmentFixedCoeff ?? parsedNotes.fixedCoeff, 0.15)
+    : undefined;
+
+  // C7: Contract-defined fixedCoeff always takes precedence over client/record overrides;
+  // when enforced on server and contract didn't specify a value, enforce minimum floor 0.15.
   const fixedCoeff =
     mode === 'CBS_FORMULA_EPC'
-      ? clamp01(
-          overrides.fixedCoeff ?? terms.adjustmentFixedCoeff ?? parsedNotes.fixedCoeff,
-          0.15
-        )
+      ? contractFixedCoeff !== undefined
+        ? contractFixedCoeff
+        : enforceContractTerms
+          ? Math.max(0.15, clamp01(overrides.fixedCoeff, 0.15))
+          : clamp01(overrides.fixedCoeff, 0.15)
       : 0;
+
   const engWeight =
     mode === 'CBS_FORMULA_EPC'
-      ? clamp01(
-          overrides.engWeight ?? terms.adjustmentEngWeight ?? parsedNotes.engWeight,
-          0
-        )
+      ? terms.adjustmentEngWeight !== undefined && Number.isFinite(Number(terms.adjustmentEngWeight))
+        ? clamp01(terms.adjustmentEngWeight, 0)
+        : parsedNotes.engWeight !== undefined
+          ? clamp01(parsedNotes.engWeight, 0)
+          : enforceContractTerms
+            ? 0
+            : clamp01(overrides.engWeight, 0)
       : 0;
+
   const procWeight =
     mode === 'CBS_FORMULA_EPC'
-      ? clamp01(
-          overrides.procWeight ?? terms.adjustmentProcWeight ?? parsedNotes.procWeight,
-          0
-        )
+      ? terms.adjustmentProcWeight !== undefined && Number.isFinite(Number(terms.adjustmentProcWeight))
+        ? clamp01(terms.adjustmentProcWeight, 0)
+        : parsedNotes.procWeight !== undefined
+          ? clamp01(parsedNotes.procWeight, 0)
+          : enforceContractTerms
+            ? 0
+            : clamp01(overrides.procWeight, 0)
       : 0;
+
   const constWeight =
     mode === 'CBS_FORMULA_EPC'
-      ? clamp01(
-          overrides.constWeight ?? terms.adjustmentConstWeight ?? parsedNotes.constWeight,
-          0
-        )
+      ? terms.adjustmentConstWeight !== undefined && Number.isFinite(Number(terms.adjustmentConstWeight))
+        ? clamp01(terms.adjustmentConstWeight, 0)
+        : parsedNotes.constWeight !== undefined
+          ? clamp01(parsedNotes.constWeight, 0)
+          : enforceContractTerms
+            ? 0
+            : clamp01(overrides.constWeight, 0)
       : 0;
 
   const hasForeignCurrencyPortion = Boolean(terms.hasForeignCurrencyPortion);
@@ -744,28 +1011,62 @@ export const resolveCbsAdjustmentConfig = (
       ? Number(terms.baseExchangeRate)
       : undefined;
 
-  const excludeForeignPortion =
-    overrides.excludeForeignPortion !== undefined
-      ? Boolean(overrides.excludeForeignPortion)
-      : hasForeignCurrencyPortion;
+  // C7: When contract has a foreign currency portion, it cannot be re-included in Rial escalation via client override
+  const excludeForeignPortion = hasForeignCurrencyPortion
+    ? true
+    : enforceContractTerms
+      ? false
+      : overrides.excludeForeignPortion !== undefined
+        ? Boolean(overrides.excludeForeignPortion)
+        : false;
 
-  const rawFxPct =
-    overrides.foreignCurrencyPortionPercent ?? terms.foreignCurrencyPortionPercent;
-  const foreignCurrencyPortionPercent =
-    rawFxPct !== undefined && Number.isFinite(Number(rawFxPct))
-      ? Math.max(0, Math.min(100, Number(rawFxPct)))
+  const hasContractFxPct =
+    terms.foreignCurrencyPortionPercent !== undefined &&
+    terms.foreignCurrencyPortionPercent !== null &&
+    Number.isFinite(Number(terms.foreignCurrencyPortionPercent));
+  const contractFxPct = hasContractFxPct
+    ? Math.max(0, Math.min(100, Number(terms.foreignCurrencyPortionPercent)))
+    : undefined;
+  const overrideFxPct =
+    overrides.foreignCurrencyPortionPercent !== undefined &&
+    Number.isFinite(Number(overrides.foreignCurrencyPortionPercent))
+      ? Math.max(0, Math.min(100, Number(overrides.foreignCurrencyPortionPercent)))
       : 0;
+  const foreignCurrencyPortionPercent =
+    contractFxPct !== undefined
+      ? enforceContractTerms
+        ? Math.max(contractFxPct, overrideFxPct)
+        : contractFxPct
+      : enforceContractTerms
+        ? 0
+        : overrideFxPct;
+
+  const rawDefaultCoeff = Number(terms.adjustmentDefaultCoeff);
+  const suggestedDefaultCoeff =
+    mode === 'DISABLED'
+      ? 0
+      : Number.isFinite(rawDefaultCoeff) && rawDefaultCoeff > 0 && rawDefaultCoeff <= 1
+        ? rawDefaultCoeff
+        : mode === 'CBS_FORMULA_EPC'
+          ? 1
+          : 0.95;
 
   return {
     isCbsContract,
+    isLumpSumContract,
     indexType,
     mode,
     fixedCoeff,
     engWeight,
     procWeight,
     constWeight,
-    adjustableFactor: mode === 'CBS_FORMULA_EPC' ? Math.max(0, Math.min(1, 1 - fixedCoeff)) : 1,
-    suggestedDefaultCoeff: mode === 'CBS_FORMULA_EPC' ? 1 : 0.95,
+    adjustableFactor:
+      mode === 'DISABLED'
+        ? 0
+        : mode === 'CBS_FORMULA_EPC'
+          ? Math.max(0, Math.min(1, 1 - fixedCoeff))
+          : 1,
+    suggestedDefaultCoeff,
     formulaParsedFromNotes: parsedNotes.parsed,
     formulaNotes,
     hasForeignCurrencyPortion,
@@ -773,6 +1074,8 @@ export const resolveCbsAdjustmentConfig = (
     baseExchangeRate,
     excludeForeignPortion,
     foreignCurrencyPortionPercent,
+    isFixedCoeffLockedByContract: mode === 'CBS_FORMULA_EPC' && hasContractFixedCoeff,
+    isForeignPortionLockedByContract: hasForeignCurrencyPortion,
   };
 };
 
@@ -816,6 +1119,7 @@ export const computeCbsNodePeriodWorkAmount = (valueRow: any, leafNode: any): nu
 
 export interface CbsVoBaseIndexMeta {
   isVoNewLeaf: boolean;
+  isMixedWithBase?: boolean;
   variationId?: string;
   baseIndexPeriod?: string;
   baseIndexOverride?: number;
@@ -823,11 +1127,18 @@ export interface CbsVoBaseIndexMeta {
 
 export interface CbsStatementPeriodBreakdown {
   chapterMap: Map<string, number>; // Eligible Rial period work rolled up to every ancestor code
+  prevCumulativeMap: Map<string, number>; // Eligible Rial previous cumulative work rolled up to every ancestor code
+  currCumulativeMap: Map<string, number>; // Eligible Rial current cumulative work (prev + period) rolled up to every ancestor code
+  baseChapterMap: Map<string, number>; // Original contract baseline eligible Rial work rolled up
+  voChapterMap: Map<string, number>; // VO new-leaf eligible Rial work rolled up (separate base index)
+  voWeightedBaseIndexMap: Map<string, number>; // Work-weighted average VO baseIndexOverride per code
   rawChapterMap: Map<string, number>; // Total period work (Rial + Foreign) rolled up
   foreignMap: Map<string, number>; // Excluded foreign portion rolled up
   voMetaByCode: Map<string, CbsVoBaseIndexMeta>; // VO-originated leaf/root base-index provenance
   totalPeriodWork: number;
   totalEligibleRialWork: number;
+  totalBaseEligibleRialWork: number;
+  totalVoEligibleRialWork: number;
   totalExcludedForeignWork: number;
   leafCount: number;
 }
@@ -850,16 +1161,30 @@ export const computeCbsStatementPeriodBreakdown = (params: {
   } = params;
 
   const chapterMap = new Map<string, number>();
+  const prevCumulativeMap = new Map<string, number>();
+  const currCumulativeMap = new Map<string, number>();
+  const baseChapterMap = new Map<string, number>();
+  const voChapterMap = new Map<string, number>();
+  const voWeightedBaseIndexMap = new Map<string, number>();
+  const voBaseIdxNumMap = new Map<string, number>();
+  const voBaseIdxDenMap = new Map<string, number>();
   const rawChapterMap = new Map<string, number>();
   const foreignMap = new Map<string, number>();
   const voMetaByCode = new Map<string, CbsVoBaseIndexMeta>();
   const empty: CbsStatementPeriodBreakdown = {
     chapterMap,
+    prevCumulativeMap,
+    currCumulativeMap,
+    baseChapterMap,
+    voChapterMap,
+    voWeightedBaseIndexMap,
     rawChapterMap,
     foreignMap,
     voMetaByCode,
     totalPeriodWork: 0,
     totalEligibleRialWork: 0,
+    totalBaseEligibleRialWork: 0,
+    totalVoEligibleRialWork: 0,
     totalExcludedForeignWork: 0,
     leafCount: 0,
   };
@@ -891,6 +1216,8 @@ export const computeCbsStatementPeriodBreakdown = (params: {
 
   let totalPeriodWork = 0;
   let totalEligibleRialWork = 0;
+  let totalBaseEligibleRialWork = 0;
+  let totalVoEligibleRialWork = 0;
   let totalExcludedForeignWork = 0;
   let leafCount = 0;
 
@@ -903,7 +1230,6 @@ export const computeCbsStatementPeriodBreakdown = (params: {
     if (parentIdSet.has(cid)) continue;
 
     const rawAmount = computeCbsNodePeriodWorkAmount(v, node);
-    if (rawAmount <= 0) continue;
 
     const nodeCurr = String(node.currency || '').trim().toUpperCase();
     const isExplicitForeignNode =
@@ -916,20 +1242,36 @@ export const computeCbsStatementPeriodBreakdown = (params: {
           nodeCurr !== normProjCurrency
       );
 
+    let nodeBudget = Number(node.budget ?? node.totalPrice ?? 0) || 0;
+    if (nodeBudget <= 0 && node.quantity && node.unitPrice) {
+      nodeBudget = Number(node.quantity) * Number(node.unitPrice);
+    }
+    const prevProg = Math.max(0, Number(v?.previousProgressPercent) || 0);
+    const rawPrevAmount = prevProg > 0 && nodeBudget > 0 ? (prevProg / 100) * nodeBudget : 0;
+
+    if (rawAmount <= 0 && rawPrevAmount <= 0) continue;
+
     let excludedForeign = 0;
+    let excludedPrevForeign = 0;
     if (excludeForeignPortion) {
       if (isExplicitForeignNode) {
         excludedForeign = rawAmount;
+        excludedPrevForeign = rawPrevAmount;
       } else if (fxRatio > 0) {
         excludedForeign = rawAmount * fxRatio;
+        excludedPrevForeign = rawPrevAmount * fxRatio;
       }
     }
     const eligibleRial = Math.max(0, rawAmount - excludedForeign);
+    const prevEligibleRial = Math.max(0, rawPrevAmount - excludedPrevForeign);
+    const currEligibleRial = prevEligibleRial + eligibleRial;
 
-    totalPeriodWork += rawAmount;
-    totalEligibleRialWork += eligibleRial;
-    totalExcludedForeignWork += excludedForeign;
-    leafCount += 1;
+    if (rawAmount > 0) {
+      totalPeriodWork += rawAmount;
+      totalEligibleRialWork += eligibleRial;
+      totalExcludedForeignWork += excludedForeign;
+      leafCount += 1;
+    }
 
     const addedVoId = String(node.addedViaVariationId || '').trim();
     const nodeBasePeriod = String(node.baseIndexPeriod || '').trim();
@@ -939,6 +1281,14 @@ export const computeCbsStatementPeriodBreakdown = (params: {
         : undefined;
     const isVoLeaf = Boolean(addedVoId || nodeBasePeriod || nodeBaseOverride !== undefined);
 
+    if (rawAmount > 0) {
+      if (isVoLeaf) {
+        totalVoEligibleRialWork += eligibleRial;
+      } else {
+        totalBaseEligibleRialWork += eligibleRial;
+      }
+    }
+
     // Roll up to node and every ancestor code
     let currNode: any = node;
     const visited = new Set<string>();
@@ -946,18 +1296,35 @@ export const computeCbsStatementPeriodBreakdown = (params: {
       visited.add(String(currNode.id || ''));
       const cCode = normalizeCbsCodeClean(currNode.code);
       if (cCode) {
-        rawChapterMap.set(cCode, (rawChapterMap.get(cCode) || 0) + rawAmount);
-        chapterMap.set(cCode, (chapterMap.get(cCode) || 0) + eligibleRial);
-        if (excludedForeign > 0) {
-          foreignMap.set(cCode, (foreignMap.get(cCode) || 0) + excludedForeign);
+        if (prevEligibleRial > 0) {
+          prevCumulativeMap.set(cCode, (prevCumulativeMap.get(cCode) || 0) + prevEligibleRial);
         }
-        if (isVoLeaf && !voMetaByCode.has(cCode)) {
-          voMetaByCode.set(cCode, {
-            isVoNewLeaf: true,
-            ...(addedVoId ? { variationId: addedVoId } : {}),
-            ...(nodeBasePeriod ? { baseIndexPeriod: nodeBasePeriod } : {}),
-            ...(nodeBaseOverride !== undefined ? { baseIndexOverride: nodeBaseOverride } : {}),
-          });
+        if (currEligibleRial > 0) {
+          currCumulativeMap.set(cCode, (currCumulativeMap.get(cCode) || 0) + currEligibleRial);
+        }
+        if (rawAmount > 0) {
+          rawChapterMap.set(cCode, (rawChapterMap.get(cCode) || 0) + rawAmount);
+          chapterMap.set(cCode, (chapterMap.get(cCode) || 0) + eligibleRial);
+          if (isVoLeaf) {
+            voChapterMap.set(cCode, (voChapterMap.get(cCode) || 0) + eligibleRial);
+            if (nodeBaseOverride !== undefined && eligibleRial > 0) {
+              voBaseIdxNumMap.set(cCode, (voBaseIdxNumMap.get(cCode) || 0) + eligibleRial * nodeBaseOverride);
+              voBaseIdxDenMap.set(cCode, (voBaseIdxDenMap.get(cCode) || 0) + eligibleRial);
+            }
+          } else {
+            baseChapterMap.set(cCode, (baseChapterMap.get(cCode) || 0) + eligibleRial);
+          }
+          if (excludedForeign > 0) {
+            foreignMap.set(cCode, (foreignMap.get(cCode) || 0) + excludedForeign);
+          }
+          if (isVoLeaf && !voMetaByCode.has(cCode)) {
+            voMetaByCode.set(cCode, {
+              isVoNewLeaf: true,
+              ...(addedVoId ? { variationId: addedVoId } : {}),
+              ...(nodeBasePeriod ? { baseIndexPeriod: nodeBasePeriod } : {}),
+              ...(nodeBaseOverride !== undefined ? { baseIndexOverride: nodeBaseOverride } : {}),
+            });
+          }
         }
       }
       const pId = String(currNode.parentId || '').trim();
@@ -972,13 +1339,36 @@ export const computeCbsStatementPeriodBreakdown = (params: {
     }
   }
 
+  // Compute work-weighted average VO base index per code & flag mixed roots (base + VO)
+  voBaseIdxDenMap.forEach((den, code) => {
+    const num = voBaseIdxNumMap.get(code) || 0;
+    if (den > 0 && num > 0) {
+      const avgBase = Math.round((num / den) * 100) / 100;
+      voWeightedBaseIndexMap.set(code, avgBase);
+      const existingMeta = voMetaByCode.get(code);
+      if (existingMeta) {
+        existingMeta.baseIndexOverride = avgBase;
+      }
+    }
+  });
+  voMetaByCode.forEach((meta, code) => {
+    meta.isMixedWithBase = (baseChapterMap.get(code) || 0) > 0;
+  });
+
   return {
     chapterMap,
+    prevCumulativeMap,
+    currCumulativeMap,
+    baseChapterMap,
+    voChapterMap,
+    voWeightedBaseIndexMap,
     rawChapterMap,
     foreignMap,
     voMetaByCode,
     totalPeriodWork,
     totalEligibleRialWork,
+    totalBaseEligibleRialWork,
+    totalVoEligibleRialWork,
     totalExcludedForeignWork,
     leafCount,
   };
@@ -1125,31 +1515,115 @@ const utcDayToShamsiStr = (utcDay: number): string => {
 export const evaluateStatementDelayStatus = (
   project?: Project | null,
   statement?: { startDate?: string; endDate?: string } | null,
+  options?: { variations?: any[]; delayClaims?: any[] },
 ): StatementDelayEvaluation => {
   const initialEndDay = parseShamsiToUtcDay(project?.endDate);
   const stmtStartDay = parseShamsiToUtcDay(statement?.startDate);
   const stmtEndDay = parseShamsiToUtcDay(statement?.endDate);
+  const pid = String(project?.id || '').trim();
 
   let approvedExtensionDays = 0;
   let explicitExtendedEndDay: number | null = null;
+  const countedVoIds = new Set<string>();
+  const countedClaimIds = new Set<string>();
+
   const revisions = Array.isArray(project?.revisions) ? project!.revisions! : [];
   revisions.forEach((rev: any) => {
     if (!rev) return;
-    const revType = String(rev.type || '').trim().toUpperCase();
-    if (revType !== 'TIME_EXTENSION') return;
     const st = String(rev.status || 'APPROVED').trim().toUpperCase();
     if (st === 'DRAFT' || st === 'REJECTED' || st === 'UNDER_REVIEW') return;
+
+    const revType = String(rev.type || '').trim().toUpperCase();
     const extDays = Number(
-      rev.durationExtensionDays ?? rev.timeExtensionDays ?? rev.extensionDays ?? 0,
+      rev.durationExtensionDays ??
+        rev.timeExtensionDays ??
+        rev.extensionDays ??
+        rev.durationDifference ??
+        0,
     );
+    const revNewEnd = parseShamsiToUtcDay(rev.newEndDate);
+    const hasTimeImpact =
+      revType === 'TIME_EXTENSION' ||
+      (Number.isFinite(extDays) && extDays > 0) ||
+      revNewEnd !== null;
+    if (!hasTimeImpact) return;
+
+    const srcVoId = String(
+      rev.sourceVariationId ||
+        (typeof rev.id === 'string' && rev.id.startsWith('rev_vo_') ? rev.id.slice(7) : '')
+    ).trim();
+    if (srcVoId) countedVoIds.add(srcVoId);
+
+    const srcClaimId = String(
+      rev.sourceClaimId ||
+        (typeof rev.id === 'string' && rev.id.startsWith('rev_eot_') ? rev.id.slice(8) : '')
+    ).trim();
+    if (srcClaimId) countedClaimIds.add(srcClaimId);
+
     if (Number.isFinite(extDays) && extDays > 0) {
       approvedExtensionDays += Math.round(extDays);
     }
-    const revNewEnd = parseShamsiToUtcDay(rev.newEndDate);
     if (revNewEnd !== null && (explicitExtendedEndDay === null || revNewEnd > explicitExtendedEndDay)) {
       explicitExtendedEndDay = revNewEnd;
     }
   });
+
+  // C6: Include approved Variation Order time extensions not yet copied into project.revisions
+  if (Array.isArray(options?.variations)) {
+    options!.variations!.forEach((vo: any) => {
+      if (!vo || vo.isArchived === true) return;
+      if (pid && String(vo.projectId || '').trim() !== pid) return;
+      const vid = String(vo.id || '').trim();
+      if (vid && countedVoIds.has(vid)) return;
+      const st = String(vo.status || '').trim().toUpperCase();
+      const isApproved =
+        vo.isFinalFrozen === true || st === 'APPROVED_BY_EMPLOYER' || st === 'APPROVED';
+      if (!isApproved) return;
+      const voDays = Number(
+        vo.employerTimeImpactDays ??
+          vo.consultantTimeImpactDays ??
+          vo.durationDifference ??
+          vo.timeImpactDays ??
+          0,
+      );
+      if (Number.isFinite(voDays) && voDays > 0) {
+        approvedExtensionDays += Math.round(voDays);
+        if (vid) countedVoIds.add(vid);
+      }
+    });
+  }
+
+  // C6: Include approved EOT delay claims (delay_claims_list / hamyar_delay_claims) not yet in revisions
+  if (Array.isArray(options?.delayClaims)) {
+    options!.delayClaims!.forEach((claim: any) => {
+      if (!claim || claim.isArchived === true) return;
+      if (pid && String(claim.projectId || '').trim() !== pid) return;
+      const cid = String(claim.id || '').trim();
+      if (cid && countedClaimIds.has(cid)) return;
+      const st = String(claim.status || '').trim().toUpperCase();
+      const isApproved =
+        claim.isFinalFrozen === true || st === 'APPROVED_BY_EMPLOYER' || st === 'APPROVED';
+      if (!isApproved) return;
+      const claimDays = Number(
+        claim.totalEmployerApprovedDays ??
+          claim.totalConsultantApprovedDays ??
+          claim.totalNetDays ??
+          claim.approvedDays ??
+          0,
+      );
+      if (Number.isFinite(claimDays) && claimDays > 0) {
+        approvedExtensionDays += Math.round(claimDays);
+        if (cid) countedClaimIds.add(cid);
+      }
+      const claimNewEnd = parseShamsiToUtcDay(claim.approvedEndDate || claim.newEndDate);
+      if (
+        claimNewEnd !== null &&
+        (explicitExtendedEndDay === null || claimNewEnd > explicitExtendedEndDay)
+      ) {
+        explicitExtendedEndDay = claimNewEnd;
+      }
+    });
+  }
 
   if (initialEndDay === null) {
     return {
@@ -1251,21 +1725,66 @@ export const evaluateStatementDelayStatus = (
 /**
  * Single Source of Truth for extracting a statement's canonical cumulative gross amount
  * across both Unit-Price (فهرست‌بهایی) and CBS/Lump-Sum/Cost-Plus statements.
+ * For Cost-Plus statements, returns cumulative Direct Cost + cumulative Management Fee
+ * whenever effective or cumulative fee fields are available.
  */
 export const getCanonicalStatementGrossAmount = (stmt: any): number => {
   if (!stmt || typeof stmt !== 'object') return 0;
-  if (
-    stmt.financialSnapshot &&
-    Number.isFinite(Number(stmt.financialSnapshot.cumulativeGross))
-  ) {
-    return Math.max(
-      0,
-      Math.round(
-        Number(stmt.financialSnapshot.cumulativeGross) +
-          Number(stmt.financialSnapshot.materialsOnSiteCumulative || 0),
-      ),
-    );
+  const snap = stmt.financialSnapshot;
+  if (snap && typeof snap === 'object') {
+    const snapCumEffective = Number(snap.cumulativeEffectiveGrossAmount);
+    if (Number.isFinite(snapCumEffective) && snapCumEffective > 0) {
+      return Math.round(snapCumEffective);
+    }
+    if (Number.isFinite(Number(snap.cumulativeGross))) {
+      return Math.max(
+        0,
+        Math.round(
+          Number(snap.cumulativeGross) +
+            Number(snap.materialsOnSiteCumulative || 0),
+        ),
+      );
+    }
+    const snapCumDirect = Number(snap.cumulativeGrossAmount);
+    if (Number.isFinite(snapCumDirect) && snapCumDirect > 0) {
+      const snapCumFee = Number(
+        snap.cumulativeManagementFeeAmount ?? snap.cumulativeManagementFee,
+      );
+      if (Number.isFinite(snapCumFee) && snapCumFee > 0) {
+        return Math.round(snapCumDirect + snapCumFee);
+      }
+      // Legacy Statement #1 snapshot fallback (previousGrossAmount === 0 => period fee == cumulative fee)
+      const snapPrevDirect = Number(snap.previousGrossAmount ?? stmt.previousAmount ?? 0);
+      const snapPeriodFee = Number(snap.managementFeeAmount ?? 0);
+      if (
+        (!Number.isFinite(snapPrevDirect) || snapPrevDirect <= 0) &&
+        Number.isFinite(snapPeriodFee) &&
+        snapPeriodFee > 0
+      ) {
+        return Math.round(snapCumDirect + snapPeriodFee);
+      }
+      return Math.round(snapCumDirect);
+    }
   }
+
+  const topCumEffective = Number(stmt.cumulativeEffectiveGrossAmount);
+  if (Number.isFinite(topCumEffective) && topCumEffective > 0) {
+    return Math.round(topCumEffective);
+  }
+
+  const topCumDirect = Number(stmt.cumulativeAmount);
+  const topCumFee = Number(
+    stmt.cumulativeManagementFeeAmount ?? stmt.cumulativeManagementFee,
+  );
+  if (
+    Number.isFinite(topCumDirect) &&
+    topCumDirect > 0 &&
+    Number.isFinite(topCumFee) &&
+    topCumFee > 0
+  ) {
+    return Math.round(topCumDirect + topCumFee);
+  }
+
   const candidates = [
     stmt.cumulativeAmount,
     stmt.grossAmount,
@@ -1286,9 +1805,20 @@ export const getCanonicalStatementGrossAmount = (stmt: any): number => {
 
 export const isMinuteAllowedInStatementStatus = (min: any, isBreakdownContract = false): boolean => {
   if (!min || isDocumentArchived(min) || min.isSuperseded === true) return false;
-  if (isBreakdownContract) return true;
   if (min.isFinalFrozen === true) return true;
   const st = String(min.status || min.workflowStatus || '').trim().toUpperCase();
+  if (isBreakdownContract) {
+    // Breakdown contracts (LUMP_SUM / COST_PLUS / CBS) align strictly with server-side
+    // canAdvanceCbsStatementOnServer: only Employer final-approved / frozen minutes are eligible.
+    return (
+      st === WorkflowStatus.APPROVED_FINAL ||
+      st === 'APPROVED_FINAL' ||
+      st === 'FINAL_APPROVED' ||
+      st === WorkflowStatus.APPROVED_BY_EMPLOYER ||
+      st === 'APPROVED_BY_EMPLOYER' ||
+      st === 'APPROVED'
+    );
+  }
   return (
     st === WorkflowStatus.APPROVED_FINAL ||
     st === 'APPROVED_FINAL' ||
@@ -1409,13 +1939,17 @@ export const isProjectAdjustmentDisabled = (project?: Project | null): boolean =
       return true;
     }
   }
-  if (
-    cType === 'LUMP_SUM' &&
-    (!(project as any)?.lumpSumTerms?.adjustmentType ||
-      (project as any)?.lumpSumTerms?.adjustmentType === 'FIXED_NO_ADJUSTMENT') &&
-    !raw
-  ) {
-    return true;
+  if (cType === 'LUMP_SUM' || cType === 'سرجمع') {
+    const lsAdjType = String((project as any)?.lumpSumTerms?.adjustmentType || '')
+      .trim()
+      .toUpperCase();
+    // C2: Unconditionally block adjustment when Lump-Sum is explicitly configured as FIXED_NO_ADJUSTMENT
+    if (lsAdjType === 'FIXED_NO_ADJUSTMENT') {
+      return true;
+    }
+    if (!lsAdjType && !raw) {
+      return true;
+    }
   }
   return false;
 };
@@ -1482,6 +2016,7 @@ export const computeRevisedContractBudget = (
         });
       }
 
+      let voLeafDeltaSum = 0;
       items.forEach((it: any) => {
         const codeStr = String(it?.code || '').trim();
         if (isBreakdown && codeStr && parentCodeSet.has(codeStr)) return;
@@ -1493,20 +2028,44 @@ export const computeRevisedContractBudget = (
         const up = Number(it?.unitPrice || 0);
 
         if (isBreakdown) {
+          const { node: cbsNode } = findAuthoritativeBreakdownNodeAndMapping(
+            project,
+            codeStr,
+            it?.cbsNodeId,
+          );
+          const itemMult = resolveBreakdownVariationMultiplier(
+            project,
+            {
+              independentCoefficient: it?.independentCoefficient,
+              costPlusFeePercent: it?.costPlusFeePercent ?? (cbsNode as any)?.costPlusFeePercent,
+              isFeeExempt:
+                it?.isFeeExempt !== undefined
+                  ? Boolean(it.isFeeExempt)
+                  : Boolean((cbsNode as any)?.isFeeExempt),
+              costCategory: it?.costCategory ?? (cbsNode as any)?.costCategory,
+              code: codeStr,
+              cbsNodeId: it?.cbsNodeId ?? (cbsNode as any)?.id,
+              cbsNode,
+              itemType: it?.itemType,
+            },
+            it?.itemType,
+          );
           const isLump = Boolean(it?.isLumpSumRow) || up <= 0;
           if (isLump) {
             const origAmt = Number(it?.originalAmount ?? 0);
             const effAmt = Number(
               it?.employerAmount ?? it?.consultantAmount ?? it?.contractorAmount ?? origAmt,
             );
-            const lumpDiff = effAmt - origAmt;
+            const lumpDiff = (effAmt - origAmt) * itemMult;
             if (Number.isFinite(lumpDiff) && lumpDiff !== 0) {
+              voLeafDeltaSum += lumpDiff;
               approvedVariationsNetDiff += lumpDiff;
             }
             return;
           }
-          const rawDiff = (effQty - origQty) * up;
+          const rawDiff = (effQty - origQty) * up * itemMult;
           if (Number.isFinite(rawDiff) && rawDiff !== 0) {
+            voLeafDeltaSum += rawDiff;
             approvedVariationsNetDiff += rawDiff;
           }
           return;
@@ -1531,8 +2090,19 @@ export const computeRevisedContractBudget = (
             isUnbudgetedBasePriceListItem: Boolean(it?.isBasePriceListClauseItem),
           },
         ).total;
+        voLeafDeltaSum += rawDiff * mult;
         approvedVariationsNetDiff += rawDiff * mult;
       });
+
+      if (
+        isBreakdown &&
+        voLeafDeltaSum === 0 &&
+        String((v as any).variationType || '').trim().toUpperCase() === 'CEILING_AMENDMENT' &&
+        Number.isFinite(Number((v as any).gmpCeilingDelta)) &&
+        Number((v as any).gmpCeilingDelta) !== 0
+      ) {
+        approvedVariationsNetDiff += Number((v as any).gmpCeilingDelta);
+      }
     });
   }
 
@@ -1586,7 +2156,15 @@ export const computeRevisedContractBudget = (
 
   approvedVariationsNetDiff = Math.round(approvedVariationsNetDiff);
   const revisedBudget = Math.max(0, initialBudget + approvedVariationsNetDiff);
-  const article29MaxCeiling = Math.round(initialBudget * 1.25);
+  const cTypeUpper = String(project?.contractType || '').trim().toUpperCase();
+  let article29MaxCeiling = Math.round(initialBudget * 1.25);
+  if (cTypeUpper === 'COST_PLUS' || cTypeUpper.includes('مدیریت پیمان')) {
+    const effGmp = resolveEffectiveGmpCeiling(project);
+    article29MaxCeiling = effGmp > 0 ? effGmp : revisedBudget;
+  } else {
+    const ceilingPct = resolveContractVariationCeilingPercent(project);
+    article29MaxCeiling = Math.round(initialBudget * (1 + ceilingPct / 100));
+  }
 
   return {
     initialBudget,
@@ -1648,6 +2226,7 @@ export interface StatementStatutoryBreakdown {
   applyDed: boolean;
   applyVat: boolean;
   contractIncludesVat: boolean;
+  deductionsOnFeeOnly?: boolean;
   insPct: number;
   perfPct: number;
   taxPct: number;
@@ -1690,15 +2269,47 @@ export interface StatementStatutoryBreakdown {
 }
 
 /**
+ * Computes pro-rata fixed monthly management fee for COST_PLUS contracts configured with
+ * feeModel === 'FIXED_FEE_PLUS_PERCENT', aligned across TechnicalOffice, snapshot freezing, and official reports.
+ */
+export const computeCostPlusFixedMonthlyFeeForStatement = (
+  project: Project | null | undefined,
+  statement: any,
+  hasActivity: boolean,
+): number => {
+  if (!project || project.contractType !== 'COST_PLUS') return 0;
+  const cpTerms: any = (project as any).costPlusTerms || {};
+  if (cpTerms.feeModel !== 'FIXED_FEE_PLUS_PERCENT') return 0;
+  const monthlyFee = Math.max(0, Number(cpTerms.fixedMonthlyFeeAmount || 0));
+  if (monthlyFee <= 0) return 0;
+
+  const startDay = parseShamsiToUtcDay(
+    statement?.startDate || statement?.periodStartDate || statement?.periodStart,
+  );
+  const endDay = parseShamsiToUtcDay(
+    statement?.endDate || statement?.periodEndDate || statement?.periodEnd,
+  );
+  if (startDay !== null && endDay !== null) {
+    const days = endDay - startDay;
+    if (Number.isFinite(days) && days > 0) {
+      return Math.round(monthlyFee * Math.min(60, days / 30));
+    }
+  }
+  return hasActivity ? Math.round(monthlyFee) : 0;
+};
+
+/**
  * Single Source of Truth for Statement statutory deductions (Publication 4311 Articles 35/36/37),
  * Article 37 Materials on Site, contractual/ad-hoc deductions & additions (Article 50 / QC NCR / on-account),
  * contract-driven VAT (includeVat + vatPercent), 3% default withholding tax,
- * and capped advance payment recovery.
+ * Cost-Plus deductionsOnFeeOnly rule, and capped advance payment recovery.
  */
 export const computeStatementStatutoryBreakdown = (params: {
   project?: Project | null;
   previousGross: number;
   cumulativeGross: number;
+  previousManagementFee?: number;
+  cumulativeManagementFee?: number;
   statementType?: Statement['statementType'] | string;
   applyStatutoryDeductions?: boolean;
   applyVat?: boolean;
@@ -1737,12 +2348,47 @@ export const computeStatementStatutoryBreakdown = (params: {
 
   const effectivePreviousGross = previousGross + materialsOnSitePrevious;
   const effectiveCumulativeGross = cumulativeGross + materialsOnSiteCumulative;
-  const prevStatutoryBase =
+
+  const isCostPlusContract =
+    String(project?.contractType || '').trim().toUpperCase() === 'COST_PLUS';
+  const deductionsOnFeeOnly = Boolean(
+    isCostPlusContract && (project as any)?.costPlusTerms?.deductionsOnFeeOnly,
+  );
+
+  let prevStatutoryBase =
     previousGross + (includeMosInStatutory ? materialsOnSitePrevious : 0);
-  const cumStatutoryBase =
+  let cumStatutoryBase =
     cumulativeGross + (includeMosInStatutory ? materialsOnSiteCumulative : 0);
-  const prevVatBase = previousGross + (includeMosInVat ? materialsOnSitePrevious : 0);
-  const cumVatBase = cumulativeGross + (includeMosInVat ? materialsOnSiteCumulative : 0);
+  let prevVatBase = previousGross + (includeMosInVat ? materialsOnSitePrevious : 0);
+  let cumVatBase = cumulativeGross + (includeMosInVat ? materialsOnSiteCumulative : 0);
+
+  if (deductionsOnFeeOnly) {
+    const fallbackFeePct = Math.max(
+      0,
+      Number(
+        (project as any)?.costPlusTerms?.baseManagementFeePercent ??
+          (project as any)?.costPlusTerms?.managementFeePercent ??
+          0,
+      ),
+    );
+    const prevFeeBase =
+      params.previousManagementFee !== undefined && Number.isFinite(Number(params.previousManagementFee))
+        ? Math.round(Number(params.previousManagementFee))
+        : fallbackFeePct > 0
+          ? Math.round((previousGross * fallbackFeePct) / (100 + fallbackFeePct))
+          : 0;
+    const cumFeeBase =
+      params.cumulativeManagementFee !== undefined && Number.isFinite(Number(params.cumulativeManagementFee))
+        ? Math.round(Number(params.cumulativeManagementFee))
+        : fallbackFeePct > 0
+          ? Math.round((cumulativeGross * fallbackFeePct) / (100 + fallbackFeePct))
+          : 0;
+
+    prevStatutoryBase = prevFeeBase;
+    cumStatutoryBase = cumFeeBase;
+    prevVatBase = prevFeeBase;
+    cumVatBase = cumFeeBase;
+  }
 
   const applyDed = params.applyStatutoryDeductions !== false;
   const contractIncludesVat = project?.includeVat !== false;
@@ -1819,6 +2465,7 @@ export const computeStatementStatutoryBreakdown = (params: {
     applyDed,
     applyVat,
     contractIncludesVat,
+    deductionsOnFeeOnly,
     insPct,
     perfPct,
     taxPct,
@@ -2249,7 +2896,12 @@ export const resolveContractItemMultipliers = (
   itemCode: string,
   itemType: ItemType | string = 'NORMAL',
   independentCoefficient?: number,
-  options?: { isUnbudgetedBasePriceListItem?: boolean; priceListId?: string },
+  options?: {
+    isUnbudgetedBasePriceListItem?: boolean;
+    priceListId?: string;
+    cbsNodeId?: string;
+    cbsNodes?: any[];
+  },
 ): MultiplierBreakdown => {
   const normType = String(itemType || 'NORMAL').trim().toUpperCase();
   const indCoef = Number(independentCoefficient);
@@ -2263,42 +2915,16 @@ export const resolveContractItemMultipliers = (
   }
 
   const cType = String(project.contractType || 'FEHREST_BAHA').trim().toUpperCase();
-  if (cType === 'CBS') {
-    return { base: 1, chapter: 1, total: 1 };
-  }
-  if (cType === 'LUMP_SUM') {
-    const plusMinus =
-      project.lumpSumTerms?.variationPlusMinusPercent !== undefined
-        ? 1 + Number(project.lumpSumTerms.variationPlusMinusPercent) / 100
-        : 1;
-    const varCoef = Number(project.lumpSumTerms?.variationCoefficient || plusMinus || 1);
-    const eff =
-      independentCoefficient !== undefined &&
-      Number(independentCoefficient) > 0 &&
-      Number(independentCoefficient) !== 1
-        ? Number(independentCoefficient)
-        : varCoef > 0
-          ? varCoef
-          : 1;
-    return { base: eff, chapter: 1, total: eff };
-  }
-  if (cType === 'COST_PLUS') {
-    const normCode = normalizeBoqCode(itemCode);
-    const wbsRow = (project.wbsScheduleMapping || []).find(
-      (r) =>
-        String(r.cbsCode || '').trim() === String(itemCode || '').trim() ||
-        (normCode !== '' && normalizeBoqCode(r.cbsCode) === normCode),
-    );
-    if (wbsRow?.costPlusFeePercent !== undefined && Number(wbsRow.costPlusFeePercent) >= 0) {
-      const eff = Number((1 + Number(wbsRow.costPlusFeePercent) / 100).toFixed(4));
-      return { base: eff, chapter: 1, total: eff };
-    }
-    const feePct =
-      project.costPlusTerms?.baseManagementFeePercent !== undefined
-        ? Number(project.costPlusTerms.baseManagementFeePercent)
-        : 12;
-    const total = Number((1 + (Number.isFinite(feePct) ? feePct : 12) / 100).toFixed(4));
-    return { base: total, chapter: 1, total };
+  if (cType === 'CBS' || cType === 'LUMP_SUM' || cType === 'COST_PLUS') {
+    const res = resolveBreakdownWorkMultiplier({
+      project,
+      itemCode,
+      cbsNodeId: options?.cbsNodeId,
+      cbsNodes: options?.cbsNodes,
+      independentCoefficient,
+      itemType: normType,
+    });
+    return { base: res.total, chapter: 1, total: res.total };
   }
 
   if (normType === 'STARRED' || normType === 'INVOICE') {
@@ -3816,16 +4442,41 @@ export const recomputeUnitPriceStatementSnapshot = (params: {
   const prevAgg = sumForMinuteIds(prevMinuteIds);
   const currAgg = sumForMinuteIds(currMinuteIds);
 
+  const isCostPlusProj = project?.contractType === 'COST_PLUS';
+  const prevHasSnapshotGross = Boolean(
+    prevStmt?.financialSnapshot && Number.isFinite(Number(prevStmt.financialSnapshot.cumulativeGross)),
+  );
+  let prevFixedMonthlyFee = 0;
+  if (isCostPlusProj && !prevHasSnapshotGross) {
+    priorActiveStmts.forEach((ps) => {
+      const psSt = String(ps.status || '').toUpperCase();
+      if (psSt !== 'DRAFT' && psSt !== 'REJECTED') {
+        prevFixedMonthlyFee += computeCostPlusFixedMonthlyFeeForStatement(
+          project,
+          ps,
+          Number(ps.periodAmount ?? ps.cumulativeAmount ?? 0) !== 0 ||
+            (Array.isArray(ps.selectedMinuteIds) && ps.selectedMinuteIds.length > 0),
+        );
+      }
+    });
+  }
+  const periodFixedMonthlyFee = isCostPlusProj
+    ? computeCostPlusFixedMonthlyFeeForStatement(
+        project,
+        statement,
+        currAgg.gross !== 0 || (Array.isArray(statement.selectedMinuteIds) && statement.selectedMinuteIds.length > 0),
+      )
+    : 0;
+
   const previousRaw =
     prevStmt?.financialSnapshot && Number.isFinite(Number(prevStmt.financialSnapshot.cumulativeRaw))
       ? Math.round(Number(prevStmt.financialSnapshot.cumulativeRaw))
       : prevAgg.raw;
-  const previousGross =
-    prevStmt?.financialSnapshot && Number.isFinite(Number(prevStmt.financialSnapshot.cumulativeGross))
-      ? Math.round(Number(prevStmt.financialSnapshot.cumulativeGross))
-      : prevAgg.gross;
+  const previousGross = prevHasSnapshotGross
+    ? Math.round(Number(prevStmt!.financialSnapshot!.cumulativeGross))
+    : prevAgg.gross + prevFixedMonthlyFee;
   const periodRaw = currAgg.raw;
-  const periodGross = currAgg.gross;
+  const periodGross = currAgg.gross + periodFixedMonthlyFee;
   const cumulativeRaw = previousRaw + periodRaw;
   const cumulativeGross = previousGross + periodGross;
   const starredCumulativeGross = prevAgg.starredGross + currAgg.starredGross;
@@ -3848,10 +4499,19 @@ export const recomputeUnitPriceStatementSnapshot = (params: {
   );
   const currCustom = computeStatementCustomLines(statement);
 
+  const prevMgmtFeeForStat = isCostPlusProj
+    ? Math.round(Math.max(0, previousGross - previousRaw))
+    : undefined;
+  const cumMgmtFeeForStat = isCostPlusProj
+    ? Math.round(Math.max(0, cumulativeGross - cumulativeRaw))
+    : undefined;
+
   const statutory = computeStatementStatutoryBreakdown({
     project,
     previousGross,
     cumulativeGross,
+    previousManagementFee: prevMgmtFeeForStat,
+    cumulativeManagementFee: cumMgmtFeeForStat,
     statementType: statement.statementType,
     applyStatutoryDeductions: statement.applyStatutoryDeductions !== false,
     applyVat: statement.applyVat !== false,
@@ -3965,6 +4625,9 @@ export const evaluateAdjustmentWorkflowGate = (params: {
   allProjectAdjustments?: any[];
   liveStatementNetWork?: number | null;
   isCbsContract?: boolean;
+  project?: any;
+  variations?: any[];
+  delayClaims?: any[];
 }): AdjustmentWorkflowGateResult => {
   const {
     adjustment,
@@ -3973,6 +4636,9 @@ export const evaluateAdjustmentWorkflowGate = (params: {
     allProjectAdjustments = [],
     liveStatementNetWork,
     isCbsContract = false,
+    project,
+    variations,
+    delayClaims,
   } = params;
 
   const advancementActions = new Set([
@@ -3991,12 +4657,94 @@ export const evaluateAdjustmentWorkflowGate = (params: {
     return { allowed: false, reason: 'سند تعدیل نامعتبر است.' };
   }
 
+  // H5-1: Contract-level adjustment eligibility gate (COST_PLUS & FIXED_NO_ADJUSTMENT Lump-Sum/CBS)
+  if (project && isProjectAdjustmentDisabled(project)) {
+    return {
+      allowed: false,
+      reason: 'این قرارداد طبق شرایط پیمان مشمول تعدیل نیست (مدیریت پیمان یا مقطوع بدون تعدیل) و امکان پیش‌برد گردش سند تعدیل وجود ندارد.',
+    };
+  }
+
   // 1. Structural integrity check on all advancement actions
   if (!adjustment.statementId) {
     return {
       allowed: false,
       reason: 'صورت‌وضعیت کارکرد مرجع برای این سند تعدیل انتخاب نشده است.',
     };
+  }
+
+  // H5-2: Superseded / Archived / Rejected linked statement gate
+  if (linkedStatement) {
+    if (linkedStatement.isSuperseded === true) {
+      return {
+        allowed: false,
+        reason: `صورت‌وضعیت کارکرد مرجع (شماره ${linkedStatement.number || '---'}) ابطال و جایگزین (Superseded) شده است و امکان پیش‌برد تعدیل روی آن وجود ندارد.`,
+      };
+    }
+    if (
+      linkedStatement.isArchived === true ||
+      String(linkedStatement.status || '').trim().toUpperCase() === 'REJECTED'
+    ) {
+      return {
+        allowed: false,
+        reason: `صورت‌وضعیت کارکرد مرجع (شماره ${linkedStatement.number || '---'}) رد یا بایگانی شده و مبنای معتبر تعدیل نیست.`,
+      };
+    }
+  }
+
+  // H5-3: Zero-work CBS/Lump-Sum gate
+  if (
+    isCbsContract &&
+    liveStatementNetWork !== null &&
+    liveStatementNetWork !== undefined &&
+    Number.isFinite(Number(liveStatementNetWork)) &&
+    Number(liveStatementNetWork) <= 0
+  ) {
+    return {
+      allowed: false,
+      reason: 'کارکرد ریالی مشمول تعدیل برای این صورت‌وضعیت صفر است؛ امکان ارسال یا تصویب سند تعدیل وجود ندارد.',
+    };
+  }
+
+  // H5-4: Legal coefficient ceiling & UNAUTHORIZED_DELAY cap enforcement
+  const cbsCfg = project
+    ? resolveCbsAdjustmentConfig(project, adjustment, { enforceContractTerms: true })
+    : null;
+  const coeff = Number(
+    adjustment.coefficient ?? (cbsCfg ? cbsCfg.suggestedDefaultCoeff : 0.95),
+  );
+  if (!Number.isFinite(coeff) || coeff <= 0 || coeff > 1) {
+    return {
+      allowed: false,
+      reason: 'ضریب تعدیل ثبت‌شده نامعتبر است و باید بزرگ‌تر از صفر و حداکثر ۱.۰ باشد.',
+    };
+  }
+  if (
+    adjustment.delayType === 'UNAUTHORIZED_DELAY' &&
+    (!cbsCfg || cbsCfg.mode !== 'CBS_FORMULA_EPC') &&
+    coeff > 0.95
+  ) {
+    return {
+      allowed: false,
+      reason: 'در وضعیت تاخیر غیرمجاز (روش شاخصی)، ضریب تعدیل نمی‌تواند از ۰.۹۵ بیشتر باشد.',
+    };
+  }
+
+  // H5-5: Authoritative contract deadline / EOT delay-status gate (matches server-side check)
+  if (project && linkedStatement) {
+    const delayEval = evaluateStatementDelayStatus(project, linkedStatement, {
+      variations,
+      delayClaims,
+    });
+    if (
+      delayEval.status === 'UNAUTHORIZED_DELAY' &&
+      adjustment.delayType !== 'UNAUTHORIZED_DELAY'
+    ) {
+      return {
+        allowed: false,
+        reason: `طبق تاریخ پایان قانونی پیمان (${delayEval.extendedEndDate || '---'})، این صورت‌وضعیت در بازه تاخیر غیرمجاز است؛ ابتدا وضعیت سند را به «تاخیر غیرمجاز» تغییر داده و شاخص سقف مجاز (I_cap) را ثبت کنید.`,
+      };
+    }
   }
 
   const totalDays = Number(adjustment.totalDays || 0);
@@ -4071,7 +4819,6 @@ export const evaluateAdjustmentWorkflowGate = (params: {
   ]);
   if (
     syncCheckedActions.has(action) &&
-    !isCbsContract &&
     adjustment.recordedStatementNetAmount !== undefined &&
     liveStatementNetWork !== null &&
     liveStatementNetWork !== undefined &&

@@ -1355,6 +1355,7 @@ export default function Projects() {
 
   // 7B. Cost-Plus (مدیریت پیمان) Fee & Ceiling Calculation Helpers
   const getRowCostPlusFeePercent = (row: CbsMappingItem, proj: Project = formData): number => {
+    if (row.isFeeExempt) return 0;
     const terms = proj.costPlusTerms || {};
     if (row.costPlusFeePercent !== undefined && row.costPlusFeePercent >= 0) {
       return Number(row.costPlusFeePercent);
@@ -1374,30 +1375,53 @@ export default function Projects() {
   };
 
   const getCostPlusSummary = (proj: Project = formData) => {
-    const list = (proj.wbsScheduleMapping || []) as CbsMappingItem[];
-    const hierarchy = analyzeWbsHierarchy(list);
+    const financialList =
+      Array.isArray(proj.cbsMapping) && proj.cbsMapping.length > 0
+        ? (proj.cbsMapping as CbsMappingItem[])
+        : ((proj.wbsScheduleMapping || []) as CbsMappingItem[]);
+    const hierarchy = analyzeWbsHierarchy(financialList);
     const terms = proj.costPlusTerms || {};
     const baseFeePct = terms.baseManagementFeePercent !== undefined ? Number(terms.baseManagementFeePercent) : 12;
-    const directMainCost = calculateWbsMainBudgetSum(list);
-    const fallbackDirectCost = directMainCost > 0 ? directMainCost : Number(proj.baseBudget || proj.initialBudget || 0);
 
+    const resolveRowDirectCost = (r: CbsMappingItem, rowFeePct: number): number => {
+      if (r.directCostAmount !== undefined && Number.isFinite(Number(r.directCostAmount))) {
+        return Math.max(0, Math.round(Number(r.directCostAmount)));
+      }
+      if (r.estimatedCeiling !== undefined && Number.isFinite(Number(r.estimatedCeiling))) {
+        return Math.max(0, Math.round(Number(r.estimatedCeiling)));
+      }
+      if (r.costPlusBudgetMode === 'DIRECT_COST') {
+        return Math.max(0, Math.round(Number(r.allocatedAmount || 0)));
+      }
+      const rawAmt = Math.max(0, Number(r.allocatedAmount || 0));
+      if (r.costPlusBudgetMode === 'FEE_INCLUSIVE' && rowFeePct > 0 && rawAmt > 0) {
+        return Math.round(rawAmt / (1 + rowFeePct / 100));
+      }
+      return Math.round(rawAmt);
+    };
+
+    let directMainCost = 0;
     let totalFeeAmount = 0;
-    if (list.length > 0 && directMainCost > 0) {
-      list.forEach((r, idx) => {
+    if (financialList.length > 0) {
+      financialList.forEach((r, idx) => {
         const isMain = hierarchy[idx] ? hierarchy[idx].isMainLevel : true;
         if (!isMain) return;
-        const rowAmt = Number(r.allocatedAmount || 0);
         const rowFeePct = getRowCostPlusFeePercent(r, proj);
-        totalFeeAmount += Math.round(rowAmt * (rowFeePct / 100));
+        const rowDirect = resolveRowDirectCost(r, rowFeePct);
+        directMainCost += rowDirect;
+        totalFeeAmount += Math.round(rowDirect * (rowFeePct / 100));
       });
-    } else {
+    }
+
+    const fallbackDirectCost = directMainCost > 0 ? directMainCost : Number(proj.baseBudget || proj.initialBudget || 0);
+    if (directMainCost <= 0) {
       totalFeeAmount = Math.round(fallbackDirectCost * (baseFeePct / 100));
     }
 
     // Add fixed monthly fee if feeModel === 'FIXED_FEE_PLUS_PERCENT'
     const durDays = calculateShamsiDayDiff(proj.startDate || '1403/01/15', proj.endDate || '1403/12/29') || 365;
     const approxMonths = Math.max(1, Math.round(durDays / 30));
-    const fixedMonthlyFee = terms.feeModel === 'FIXED_FEE_PLUS_PERCENT' ? Number(terms.fixedMonthlyFeeAmount || 0) * approxMonths : 0;
+    const fixedMonthlyFee = terms.feeModel === 'FIXED_FEE_PLUS_PERCENT' ? Math.round(Number(terms.fixedMonthlyFeeAmount || 0) * approxMonths) : 0;
     totalFeeAmount += fixedMonthlyFee;
 
     const effectiveFeePct = fallbackDirectCost > 0 ? Number(((totalFeeAmount / fallbackDirectCost) * 100).toFixed(2)) : baseFeePct;
@@ -4666,8 +4690,21 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
               variationValuationBasis: advancedExtras.lumpSumDetails.variationValuationBasis,
               variationReferencePriceList: advancedExtras.lumpSumDetails.variationReferencePriceList,
               variationPlusMinusPercent: Number(advancedExtras.lumpSumDetails.variationPlusMinusPercent || 0),
+              variationCoefficient:
+                advancedExtras.lumpSumDetails.variationCoefficient !== undefined &&
+                Number.isFinite(Number(advancedExtras.lumpSumDetails.variationCoefficient))
+                  ? Number(advancedExtras.lumpSumDetails.variationCoefficient)
+                  : undefined,
               maxVariationCeilingPercent: Number(advancedExtras.lumpSumDetails.maxVariationCeilingPercent ?? 10),
               adjustmentType: advancedExtras.lumpSumDetails.adjustmentType,
+              adjustmentFormulaNotes: advancedExtras.lumpSumDetails.adjustmentFormulaNotes,
+              adjustmentFixedCoeff: advancedExtras.lumpSumDetails.adjustmentFixedCoeff,
+              adjustmentDefaultCoeff: advancedExtras.lumpSumDetails.adjustmentDefaultCoeff,
+              hasForeignCurrencyPortion: advancedExtras.lumpSumDetails.hasForeignCurrencyPortion,
+              foreignCurrencyCode: advancedExtras.lumpSumDetails.foreignCurrencyCode,
+              foreignCurrencyPortionPercent: advancedExtras.lumpSumDetails.foreignCurrencyPortionPercent,
+              baseExchangeRate: advancedExtras.lumpSumDetails.baseExchangeRate,
+              milestonePaymentPolicy: advancedExtras.lumpSumDetails.milestonePaymentPolicy?.trim() || undefined,
             }
           : baseState.lumpSumTerms,
       unitPriceTerms:
@@ -4713,7 +4750,20 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
                 machineryEquipmentFeePercent: Number(advancedExtras.costPlusDetails.machineryFeePercent ?? newContract.managementFeePercent ?? 0),
                 fixedMonthlyFeeAmount: Number(advancedExtras.costPlusDetails.fixedMonthlyFeeAmount || 0) || undefined,
                 revolvingFundAmount: Number(advancedExtras.costPlusDetails.revolvingFundAmount || 0),
+                revolvingFundReplenishPercent:
+                  advancedExtras.costPlusDetails.revolvingFundReplenishPercent !== undefined
+                    ? Number(advancedExtras.costPlusDetails.revolvingFundReplenishPercent)
+                    : baseState.costPlusTerms?.revolvingFundReplenishPercent,
                 gmpCeiling: Number(advancedExtras.costPlusDetails.gmpCeiling || 0) || undefined,
+                deductionsOnFeeOnly: Boolean(advancedExtras.costPlusDetails.deductionsOnFeeOnly),
+                reimbursableCostsPolicy:
+                  advancedExtras.costPlusDetails.reimbursableCostsPolicy !== undefined
+                    ? String(advancedExtras.costPlusDetails.reimbursableCostsPolicy || '').trim() || undefined
+                    : baseState.costPlusTerms?.reimbursableCostsPolicy,
+                nonReimbursableCostsPolicy:
+                  advancedExtras.costPlusDetails.nonReimbursableCostsPolicy !== undefined
+                    ? String(advancedExtras.costPlusDetails.nonReimbursableCostsPolicy || '').trim() || undefined
+                    : baseState.costPlusTerms?.nonReimbursableCostsPolicy,
               }
             : {
                 ...(baseState.costPlusTerms || initialFormState.costPlusTerms!),
@@ -4726,7 +4776,8 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
       wbsScheduleMapping: shouldPreserveWbs ? baseState.wbsScheduleMapping : cpmReadyMapping,
       cbsMapping: shouldPreserveWbs
         ? baseState.cbsMapping
-        : mappedContractType === 'CBS' && advancedExtras?.financialCbsMapping?.length
+        : (mappedContractType === 'CBS' || mappedContractType === 'LUMP_SUM' || mappedContractType === 'COST_PLUS') &&
+            advancedExtras?.financialCbsMapping?.length
           ? advancedExtras.financialCbsMapping
           : cpmReadyMapping,
       boqEstimateItems: shouldPreserveExistingEstimate
@@ -4751,8 +4802,10 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
       ]
     };
 
+    const isBreakdownContractType =
+      mappedContractType === 'CBS' || mappedContractType === 'LUMP_SUM' || mappedContractType === 'COST_PLUS';
     const resolvedFinancialCbsMapping =
-      mappedContractType === 'CBS' && advancedExtras?.financialCbsMapping?.length
+      isBreakdownContractType && advancedExtras?.financialCbsMapping?.length
         ? advancedExtras.financialCbsMapping
         : cpmReadyMapping;
 
@@ -4764,7 +4817,7 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
       },
       syncedMapping: cpmReadyMapping,
       financialCbsMapping:
-        mappedContractType === 'CBS' && advancedExtras?.financialCbsMapping?.length
+        isBreakdownContractType && advancedExtras?.financialCbsMapping?.length
           ? advancedExtras.financialCbsMapping
           : undefined,
       normalizedEstimates,
@@ -4979,10 +5032,14 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
       approvedProjectObj.wbsScheduleMapping ||
       approvedProjectObj.cbsMapping ||
       [];
+    const isBreakdownApproved =
+      approvedProjectObj.contractType === 'CBS' ||
+      approvedProjectObj.contractType === 'LUMP_SUM' ||
+      approvedProjectObj.contractType === 'COST_PLUS';
     const cbsFinancialMapping =
       syncPayload?.financialCbsMapping && syncPayload.financialCbsMapping.length > 0
         ? syncPayload.financialCbsMapping
-        : approvedProjectObj.contractType === 'CBS' &&
+        : isBreakdownApproved &&
             approvedProjectObj.cbsMapping &&
             approvedProjectObj.cbsMapping.length > 0
           ? approvedProjectObj.cbsMapping
@@ -5097,7 +5154,7 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
         const savedContracts = JSON.parse(localStorage.getItem('hamyar_cbs_contracts') || '[]');
         const contractWithProjId: CbsContract = {
           ...syncPayload.cbsContract,
-          cbsMapping: mapping,
+          cbsMapping: cbsFinancialMapping,
           projectId: targetProjectId,
         };
         const cleanContracts = Array.isArray(savedContracts)
@@ -5461,6 +5518,12 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
           ? Number(approvedProj.cbsTerms.baseExchangeRate)
           : 1,
       cbsTerms: approvedProj.cbsTerms,
+      lumpSumTerms: approvedProj.lumpSumTerms,
+      costPlusTerms: approvedProj.costPlusTerms,
+      managementFeePercent:
+        approvedProj.contractType === 'COST_PLUS'
+          ? Number(approvedProj.costPlusTerms?.baseManagementFeePercent ?? 0)
+          : undefined,
       paymentTerms: approvedProj.paymentTerms || '',
       billingPeriod: approvedProj.contractType === 'LUMP_SUM' ? 'بر اساس تحقق مراحل (Milestones)' : 'ماهانه',
       adjustmentPeriod: approvedProj.adjustmentPeriod || '',
@@ -5485,10 +5548,19 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
       otherDeductions:
         approvedProj.contractType === 'CBS'
           ? 'طبق شرایط عمومی پیمان EPC (نشریه ۵۴۹۰)'
-          : 'طبق شرایط عمومی پیمان (نشریه ۴۳۱۱)',
+          : approvedProj.contractType === 'LUMP_SUM'
+            ? 'طبق شرایط عمومی پیمان سرجمع (بخشنامه ۶۴۰۵)'
+            : approvedProj.contractType === 'COST_PLUS'
+              ? approvedProj.costPlusTerms?.deductionsOnFeeOnly
+                ? 'طبق قرارداد مدیریت پیمان (مبنای کسور قانونی: صرفاً حق‌الزحمه مدیریت)'
+                : 'طبق قرارداد مدیریت پیمان (مبنای کسور قانونی: کل ناخالص کارکرد)'
+              : 'طبق شرایط عمومی پیمان (نشریه ۴۳۱۱)',
       specialConditions: String((approvedProj as any).description || ''),
       cbsMapping:
-        approvedProj.contractType === 'CBS' && approvedProj.cbsMapping?.length
+        (approvedProj.contractType === 'CBS' ||
+          approvedProj.contractType === 'LUMP_SUM' ||
+          approvedProj.contractType === 'COST_PLUS') &&
+        approvedProj.cbsMapping?.length
           ? approvedProj.cbsMapping
           : wbsMapping,
       warranties: approvedProj.warranties || [],
@@ -5523,7 +5595,10 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
       cbsContract: syncedCbsContract,
       syncedMapping: wbsMapping,
       financialCbsMapping:
-        approvedProj.contractType === 'CBS' && approvedProj.cbsMapping?.length
+        (approvedProj.contractType === 'CBS' ||
+          approvedProj.contractType === 'LUMP_SUM' ||
+          approvedProj.contractType === 'COST_PLUS') &&
+        approvedProj.cbsMapping?.length
           ? approvedProj.cbsMapping
           : undefined,
       normalizedEstimates: approvedProj.boqEstimateItems || [],
@@ -6045,7 +6120,17 @@ const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) =
     { id: 'info', label: '۱. شناسنامه و نقاط عطف زمانی', icon: <Info size={17}/> },
     { id: 'stakeholders_finance', label: '۲. ارکان، مبالغ و کسورات قانونی', icon: <Users size={17}/> },
     { id: 'warranties', label: '۳. تضامین و بیمه‌نامه‌های پیمان', icon: <ShieldCheck size={17}/> },
-    { id: 'revisions', label: '۴. الحاقیه‌ها و تراز ماده ۲۹ (۲۵٪)', icon: <History size={17}/> },
+    {
+      id: 'revisions',
+      label: formData.contractType === 'COST_PLUS'
+        ? '۴. الحاقیه‌ها و سقف تضمین‌شده (GMP)'
+        : formData.contractType === 'LUMP_SUM'
+          ? '۴. الحاقیه‌ها و سقف تغییرات سرجمع'
+          : formData.contractType === 'CBS'
+            ? '۴. الحاقیه‌ها و سقف تغییرات ساختار شکست'
+            : '۴. الحاقیه‌ها و تراز ماده ۲۹ (۲۵٪)',
+      icon: <History size={17}/>
+    },
     {
       id: 'wbs_schedule',
       label: formData.contractType === 'فهرست بهایی'

@@ -135,7 +135,11 @@ import {
   normalizeCbsCode,
   findCbsParentId,
   buildDeterministicCbsNodeId,
+  resolveCostPlusNodeFeeInfo,
+  resolveEffectiveGmpCeiling,
 } from "../utils/cbsSync";
+import { PlanningV2Store } from "../src/planning/v2/planningStore";
+import { getTodayShamsi } from "../utils/dateUtils";
 import EstimateOfficialPrintModal from "../src/components/technical-office/EstimateOfficialPrintModal";
 import MinutesOfficialPrintModal from "../src/components/technical-office/MinutesOfficialPrintModal";
 import StatementsOfficialPrintModal from "../src/components/technical-office/StatementsOfficialPrintModal";
@@ -201,6 +205,8 @@ import {
 } from "../services/statementsReportTemplate";
 import {
   compareStatementsSequence,
+  computeAdjustmentChapterValue,
+  computeCbsStatementPeriodBreakdown,
   computeRevisedContractBudget,
   computeStatementCustomLines,
   computeStatementMaterialsOnSiteAmount,
@@ -223,10 +229,16 @@ import {
   isStatementEmployerApproved,
   isStatementRejected,
   isVariationOrderApproved,
+  normalizeCbsCodeClean,
   normalizeShamsiDateForCompare,
   resolveAdjustmentNetAmount,
   resolveBreakdownVariationMultiplier,
+  resolveBreakdownWorkMultiplier,
+  resolveCbsAdjustmentConfig,
+  resolveCbsRootEffectiveAmountFromBreakdown,
+  resolveContractVariationCeilingPercent,
   resolveDisciplineChapterTitle,
+  resolveLumpSumVariationEffectiveCoeff,
   resolveProjectAdvanceDeductionPercent,
   resolveProjectAdvancePaymentCap,
   validateStatementBeforeSave,
@@ -249,7 +261,29 @@ import { WorkflowHistoryParticipants, SignaturePreviewCard } from "../src/compon
 import { ModuleId } from "../systemAdminTypes";
 import { WorkflowStatus, WorkflowAction, WorkflowEvent } from "../types";
 import { WorkflowService } from "../services/workflowService";
-import { formatShamsiDate } from "../utils/dateUtils";
+import { formatShamsiDate, calculateShamsiDayDiff } from "../utils/dateUtils";
+
+const computeCostPlusFixedMonthlyFeeForStatement = (
+  project: Project | null | undefined,
+  st: any,
+  hasActivity: boolean,
+): number => {
+  if (!project || project.contractType !== "COST_PLUS") return 0;
+  const cpTerms: any = (project as any).costPlusTerms || {};
+  if (cpTerms.feeModel !== "FIXED_FEE_PLUS_PERCENT") return 0;
+  const monthlyFee = Math.max(0, Number(cpTerms.fixedMonthlyFeeAmount || 0));
+  if (monthlyFee <= 0) return 0;
+
+  const sStart = String(st?.startDate || st?.periodStartDate || st?.periodStart || "").trim();
+  const sEnd = String(st?.endDate || st?.periodEndDate || st?.periodEnd || "").trim();
+  if (sStart && sEnd) {
+    const days = calculateShamsiDayDiff(sStart, sEnd);
+    if (Number.isFinite(days) && days > 0) {
+      return Math.round(monthlyFee * Math.min(60, days / 30));
+    }
+  }
+  return hasActivity ? Math.round(monthlyFee) : 0;
+};
 import { ShamsiDatePicker } from "../components/ShamsiDatePicker";
 import { DatabaseBackupService } from "../services/databaseBackupService";
 import { DocumentCascadeService } from "../services/documentCascadeService";
@@ -1300,9 +1334,37 @@ export default function TechnicalOffice() {
 
         totalOrigLeafBudget += origBudget;
         totalFinalLeafBudget += effBudget;
+        const isCostPlusProj = String(activeProj?.contractType || "").trim().toUpperCase() === "COST_PLUS";
+        const resolvedItemCostCategory =
+          (typeof (vItem as any).costCategory === "string" && (vItem as any).costCategory.trim()
+            ? (vItem as any).costCategory.trim()
+            : (existing as any)?.costCategory) || undefined;
+        const resolvedItemFeeExempt =
+          (vItem as any).isFeeExempt !== undefined
+            ? Boolean((vItem as any).isFeeExempt)
+            : Boolean((existing as any)?.isFeeExempt);
+        const resolvedItemFeePct =
+          (vItem as any).costPlusFeePercent !== undefined &&
+          (vItem as any).costPlusFeePercent !== null &&
+          Number.isFinite(Number((vItem as any).costPlusFeePercent))
+            ? Number((vItem as any).costPlusFeePercent)
+            : existing?.costPlusFeePercent;
+        const resolvedItemMilestoneCond =
+          (typeof (vItem as any).milestoneCondition === "string" && (vItem as any).milestoneCondition.trim()
+            ? (vItem as any).milestoneCondition.trim()
+            : (existing as any)?.milestoneCondition) || undefined;
+        const resolvedItemTargetDate =
+          (typeof (vItem as any).targetDate === "string" && (vItem as any).targetDate.trim()
+            ? (vItem as any).targetDate.trim()
+            : (existing as any)?.targetDate) || undefined;
+
         const itemMult = resolveBreakdownVariationMultiplier(activeProj, {
           independentCoefficient: vItem.independentCoefficient,
-          costPlusFeePercent: existing?.costPlusFeePercent,
+          costPlusFeePercent: resolvedItemFeePct,
+          isFeeExempt: resolvedItemFeeExempt,
+          costCategory: resolvedItemCostCategory,
+          code: vItem.code,
+          cbsNode: existing,
           itemType: vItem.itemType,
         });
         weightedDeltaSum += (effBudget - origBudget) * itemMult;
@@ -1334,6 +1396,17 @@ export default function TechnicalOffice() {
                   ? Math.round(effBudget / finalQty)
                   : effBudget,
             budget: effBudget,
+            ...(isCostPlusProj
+              ? {
+                  directCostAmount: effBudget,
+                  costPlusBudgetMode: "DIRECT_COST" as const,
+                  ...(resolvedItemCostCategory ? { costCategory: resolvedItemCostCategory } : {}),
+                  isFeeExempt: resolvedItemFeeExempt,
+                  ...(resolvedItemFeePct !== undefined ? { costPlusFeePercent: resolvedItemFeeExempt ? 0 : resolvedItemFeePct } : {}),
+                }
+              : {}),
+            ...(resolvedItemMilestoneCond ? { milestoneCondition: resolvedItemMilestoneCond } : {}),
+            ...(resolvedItemTargetDate ? { targetDate: resolvedItemTargetDate } : {}),
             weightPercent: finalWeight,
             lastVariationId: vo.id,
             preVariationSnapshot: preSnap,
@@ -1350,6 +1423,17 @@ export default function TechnicalOffice() {
           const newId = buildDeterministicCbsNodeId(targetProjectId, normCode, usedIds);
           const parentId = findCbsParentId(normCode, codeToIdMap);
           const effQty = isLump ? 1 : finalQty > 0 ? finalQty : 1;
+          const cpNodeFeeInfo = isCostPlusProj
+            ? resolveCostPlusNodeFeeInfo(
+                {
+                  budget: effBudget,
+                  costCategory: resolvedItemCostCategory,
+                  isFeeExempt: resolvedItemFeeExempt,
+                  costPlusFeePercent: resolvedItemFeePct,
+                },
+                activeProj
+              )
+            : null;
 
           nextCbsNodes.push({
             id: newId,
@@ -1370,6 +1454,17 @@ export default function TechnicalOffice() {
             unit: vItem.unit || "مقطوع",
             quantity: effQty,
             unitPrice: isLump ? effBudget : unitPrice > 0 ? unitPrice : effBudget,
+            ...(isCostPlusProj && cpNodeFeeInfo
+              ? {
+                  directCostAmount: effBudget,
+                  costPlusBudgetMode: "DIRECT_COST" as const,
+                  costCategory: cpNodeFeeInfo.costCategory || resolvedItemCostCategory,
+                  isFeeExempt: cpNodeFeeInfo.isFeeExempt,
+                  costPlusFeePercent: cpNodeFeeInfo.isFeeExempt ? 0 : cpNodeFeeInfo.feePercent,
+                }
+              : {}),
+            ...(resolvedItemMilestoneCond ? { milestoneCondition: resolvedItemMilestoneCond } : {}),
+            ...(resolvedItemTargetDate ? { targetDate: resolvedItemTargetDate } : {}),
             responsibleUser: currentUser?.fullName || currentUser?.username || "سیستم",
             notes: [],
             attachments: [],
@@ -1386,7 +1481,17 @@ export default function TechnicalOffice() {
         }
       });
 
-      const netAmountDelta = Math.round(weightedDeltaSum || totalFinalLeafBudget - totalOrigLeafBudget);
+      const isCeilingAmendmentVo =
+        String(vo.variationType || "").trim().toUpperCase() === "CEILING_AMENDMENT";
+      const explicitGmpDelta =
+        isCeilingAmendmentVo && Number.isFinite(Number((vo as any).gmpCeilingDelta))
+          ? Math.round(Number((vo as any).gmpCeilingDelta))
+          : 0;
+      const computedWeightedDelta = Math.round(
+        weightedDeltaSum !== 0 ? weightedDeltaSum : totalFinalLeafBudget - totalOrigLeafBudget,
+      );
+      const netAmountDelta =
+        computedWeightedDelta !== 0 ? computedWeightedDelta : explicitGmpDelta;
       const durationDifference = Math.round(
         Number(
           (vo as any).employerTimeImpactDays ??
@@ -1414,12 +1519,15 @@ export default function TechnicalOffice() {
           directiveNumber: vo.directiveNumber || "",
           description: vo.description || `تغییر مقادیر پیمان شماره ${vo.number || ""}`,
           netAmountDelta,
+          ...(isCeilingAmendmentVo
+            ? { gmpCeilingDelta: explicitGmpDelta !== 0 ? explicitGmpDelta : netAmountDelta }
+            : {}),
           durationDifference,
         },
       });
       setCbsNodes(rolled);
 
-      // Keep hamyar_estimates synchronized with revised CBS leaf nodes (preserving originalContractQty & marking summary parents)
+      // Keep hamyar_estimates synchronized with revised CBS leaf nodes (preserving originalContractQty & marking new VO items non-baseline)
       try {
         const projRolled = rolled
           .filter((n: any) => String(n.projectId).trim() === targetProjectId)
@@ -1450,6 +1558,10 @@ export default function TechnicalOffice() {
             const qty = Number(n.quantity !== undefined ? n.quantity : prevEst?.quantity ?? 1);
             const up = Number(n.unitPrice || (qty > 0 ? Number(n.budget || 0) / qty : Number(n.budget || 0)) || 0);
             const totalAmt = Math.round(Number(n.budget ?? qty * up));
+            const isAddedViaVo = Boolean(
+              n.isContractBaseline === false ||
+                (!prevEst && (n.addedViaVariationId || n.lastVariationId === vo.id))
+            );
             return {
               ...(prevEst || {}),
               id: prevEst?.id || `est_${targetProjectId}_${nc || idx}`,
@@ -1460,9 +1572,15 @@ export default function TechnicalOffice() {
               unit: n.unit || prevEst?.unit || "مقطوع",
               quantity: qty,
               originalContractQty:
-                prevEst?.originalContractQty !== undefined ? prevEst.originalContractQty : qty,
+                prevEst?.originalContractQty !== undefined
+                  ? prevEst.originalContractQty
+                  : isAddedViaVo
+                    ? 0
+                    : qty,
               isContractBaseline:
-                prevEst?.isContractBaseline !== undefined ? prevEst.isContractBaseline : !prevEst?.addedViaVariationId,
+                prevEst?.isContractBaseline !== undefined
+                  ? prevEst.isContractBaseline
+                  : !isAddedViaVo,
               unitPrice: up,
               total: totalAmt,
               weightPercent: Number(n.weightPercent || 0),
@@ -1484,18 +1602,36 @@ export default function TechnicalOffice() {
         }
       } catch {}
 
+      let updatedProjectForPlanning: Project | undefined = activeProj;
       try {
         const refreshedProjects = JSON.parse(localStorage.getItem("hamyar_projects") || "[]");
         if (Array.isArray(refreshedProjects) && refreshedProjects.length > 0) {
           setProjects(refreshedProjects);
+          const foundRefreshed = refreshedProjects.find(
+            (p: any) => String(p?.id || "").trim() === targetProjectId,
+          );
+          if (foundRefreshed) updatedProjectForPlanning = foundRefreshed;
         }
       } catch {}
+
+      // Immediately synchronize Planning V2 store so BAC, WBS budgets, weights, and EOT stay live without manual reload
+      try {
+        PlanningV2Store.syncProjectWithContractAndExecution(
+          targetProjectId,
+          getTodayShamsi(),
+          updatedProjectForPlanning,
+        );
+      } catch (planErr) {
+        console.warn("[applyApprovedCbsVariation] Planning V2 sync warning:", planErr);
+      }
+
       void DatabaseBackupService.flushPendingSync([
         "hamyar_projects",
         "hamyar_cbs_nodes",
         "hamyar_estimates",
         "hamyar_cbs_contracts",
         "hamyar_planning_activities",
+        `hamyar_planning_v2_${targetProjectId}`,
         "hamyar_cbs_revisions",
         "hamyar_variations",
       ]);
@@ -1917,7 +2053,51 @@ export default function TechnicalOffice() {
       };
       liveStatementNetWork =
         sumMinutesNet(currentMinuteIds) - sumMinutesNet(prevMinuteIds);
+    } else if (
+      isBreakdownContract &&
+      linkedStmt &&
+      Array.isArray((linkedStmt as any).values)
+    ) {
+      let projCbsNodes: any[] = [];
+      try {
+        const rawNodes = localStorage.getItem("hamyar_cbs_nodes");
+        if (rawNodes) {
+          projCbsNodes = JSON.parse(rawNodes).filter(
+            (n: any) => n && !n.isArchived && String(n.projectId) === projectId,
+          );
+        }
+      } catch {}
+      const cbsCfg = resolveCbsAdjustmentConfig(currentProject, adj, {
+        enforceContractTerms: true,
+      });
+      const cbsBd = computeCbsStatementPeriodBreakdown({
+        projectId,
+        statement: linkedStmt,
+        cbsNodes: projCbsNodes,
+        excludeForeignPortion: cbsCfg.excludeForeignPortion,
+        foreignCurrencyPortionPercent: cbsCfg.foreignCurrencyPortionPercent,
+        projectCurrency: currentProject?.currency || "ریال",
+      });
+      liveStatementNetWork = Math.round(cbsBd.totalEligibleRialWork);
     }
+
+    let projDelayClaims: any[] = [];
+    try {
+      const rawA = localStorage.getItem("hamyar_delay_claims");
+      const rawB = localStorage.getItem("delay_claims_list");
+      const listA = rawA ? JSON.parse(rawA) : [];
+      const listB = rawB ? JSON.parse(rawB) : [];
+      const seen = new Set<string>();
+      for (const item of [
+        ...(Array.isArray(listA) ? listA : []),
+        ...(Array.isArray(listB) ? listB : []),
+      ]) {
+        const key = String(item?.id || "");
+        if (key && seen.has(key)) continue;
+        if (key) seen.add(key);
+        projDelayClaims.push(item);
+      }
+    } catch {}
 
     return evaluateAdjustmentWorkflowGate({
       adjustment: adj,
@@ -1926,6 +2106,9 @@ export default function TechnicalOffice() {
       allProjectAdjustments: projAdjs,
       liveStatementNetWork,
       isCbsContract: isBreakdownContract,
+      project: currentProject,
+      variations,
+      delayClaims: projDelayClaims,
     });
   };
 
@@ -2438,6 +2621,269 @@ export default function TechnicalOffice() {
               type: "error",
             });
             return;
+          }
+        } else if (currentProject?.contractType === "COST_PLUS") {
+          // Hard GMP ceiling gate on Cost-Plus statements (aligned with server.ts: only CEILING_AMENDMENT alters GMP)
+          const effectiveGmp = resolveEffectiveGmpCeiling(currentProject);
+          if (effectiveGmp > 0) {
+            const wfBd = getStmtFinancialBreakdown(workflowItem as Statement);
+            if (wfBd.cumulativeGross > effectiveGmp + 1) {
+              setToast({
+                message: `کارکرد تجمعی این صورت‌وضعیت (${Math.round(wfBd.cumulativeGross).toLocaleString("fa-IR")} ریال) از سقف قطعی GMP پیمان (${Math.round(effectiveGmp).toLocaleString("fa-IR")} ریال) فراتر رفته است. پیش از تصویب الحاقیه اصلاح سقف قرارداد، ارسال یا تصویب مجاز نیست.`,
+                type: "error",
+              });
+              return;
+            }
+          }
+        }
+      }
+
+      // Variation Order Legal Ceiling & Cost-Plus GMP Gate on Employer Final Freeze (mirrors server.ts)
+      const isSingleVariationFinalFreeze =
+        workflowActionType === "FINAL_APPROVE" &&
+        Boolean(workflowItem) &&
+        !workflowBatchItems &&
+        "items" in workflowItem &&
+        !("selectedMinuteIds" in workflowItem) &&
+        !("periods" in workflowItem) &&
+        !("supplier" in workflowItem) &&
+        !("receiverName" in workflowItem) &&
+        !("returnedBy" in workflowItem) &&
+        !("countManager" in workflowItem);
+
+      if (
+        isSingleVariationFinalFreeze &&
+        currentProject &&
+        ["CBS", "LUMP_SUM", "COST_PLUS"].includes(String(currentProject.contractType || "").toUpperCase())
+      ) {
+        const voCandidate = workflowItem as unknown as VariationOrder;
+        const voTypeUp = String(voCandidate.variationType || "QUANTITY_CHANGE").trim().toUpperCase();
+        const cTypeUp = String(currentProject.contractType || "").trim().toUpperCase();
+        const voItems = Array.isArray(voCandidate.items) ? voCandidate.items : [];
+        const projCbs = cbsNodes.filter(
+          (n: any) => String(n?.projectId || "").trim() === String(selectedProjectId).trim(),
+        );
+        const cbsByCode = new Map<string, any>();
+        const cbsById = new Map<string, any>();
+        const parentIds = new Set<string>(
+          projCbs.map((n: any) => String(n?.parentId || "")).filter(Boolean),
+        );
+        projCbs.forEach((n: any) => {
+          const nc = normalizeCbsCode(n.code);
+          if (nc && !cbsByCode.has(nc)) cbsByCode.set(nc, n);
+          if (n?.id) cbsById.set(String(n.id).trim(), n);
+        });
+        const voParentCodes = new Set<string>();
+        voItems.forEach((p: any) => {
+          const pc = String(p?.code || "").trim();
+          if (pc && voItems.some((c: any) => isBreakdownVarDescendant(pc, String(c?.code || "")))) {
+            voParentCodes.add(pc);
+          }
+        });
+
+        // H2: Certified-Floor Guard — block reducing any CBS/Lump-Sum/Cost-Plus leaf below already-certified billed execution
+        try {
+          const storedCbsStmtsRaw = localStorage.getItem("hamyar_cbs_statements");
+          const storedCbsStmts = storedCbsStmtsRaw ? JSON.parse(storedCbsStmtsRaw) : [];
+          const allProjectStmts = [
+            ...(Array.isArray(storedCbsStmts) ? storedCbsStmts : []),
+            ...(Array.isArray(statements) ? statements : []),
+          ];
+          const seenStmt = new Set<string>();
+          const certifiedDirectByCode = new Map<string, number>();
+          let totalCertifiedGross = 0;
+          let sumPeriodGross = 0;
+          allProjectStmts.forEach((st: any) => {
+            if (!st || String(st.projectId || "").trim() !== String(selectedProjectId).trim()) return;
+            const sid = String(st.id || "").trim();
+            if (sid && seenStmt.has(sid)) return;
+            if (sid) seenStmt.add(sid);
+            if (st.isArchived || st.isSuperseded) return;
+            const stNorm = String(st.status || "").trim().toUpperCase();
+            const isCert =
+              st.isFinalFrozen === true ||
+              stNorm === "FINAL_APPROVED" ||
+              stNorm === "APPROVED_BY_EMPLOYER" ||
+              stNorm === "APPROVED" ||
+              stNorm === "PAID";
+            if (!isCert) return;
+            const snapCum = Number(st?.financialSnapshot?.cumulativeGross ?? st?.cumulativeAmount ?? 0);
+            if (Number.isFinite(snapCum) && snapCum > totalCertifiedGross) {
+              totalCertifiedGross = Math.round(snapCum);
+            }
+            const pGross = Number(st?.grossAmount ?? st?.periodAmount ?? 0) + Number(st?.managementFeeAmount ?? 0);
+            if (Number.isFinite(pGross) && pGross > 0) sumPeriodGross += Math.round(pGross);
+            if (Array.isArray(st.values)) {
+              st.values.forEach((v: any) => {
+                const cid = String(v?.cbsId || v?.cbsNodeId || "").trim();
+                const node = cbsById.get(cid);
+                const nc = normalizeCbsCode(node?.code || v?.code || "");
+                if (!nc) return;
+                const nodeBgt = Math.max(0, Number(node?.budget || 0));
+                let val = 0;
+                if (v?.employerCost !== undefined && v?.employerCost !== null && Number.isFinite(Number(v.employerCost))) {
+                  val = Math.max(0, Number(v.employerCost));
+                } else if (v?.amount !== undefined && v?.amount !== null && Number.isFinite(Number(v.amount))) {
+                  val = Math.max(0, Number(v.amount));
+                } else if (v?.consultantCost !== undefined && v?.consultantCost !== null && Number.isFinite(Number(v.consultantCost))) {
+                  val = Math.max(0, Number(v.consultantCost));
+                } else if (nodeBgt > 0) {
+                  const pct = Number(v?.employerPct ?? v?.periodProgress ?? v?.currentProgress ?? 0);
+                  if (Number.isFinite(pct) && pct > 0) val = (pct / 100) * nodeBgt;
+                }
+                if (val > 0) {
+                  certifiedDirectByCode.set(nc, (certifiedDirectByCode.get(nc) || 0) + val);
+                }
+              });
+            }
+          });
+          if (sumPeriodGross > totalCertifiedGross) totalCertifiedGross = sumPeriodGross;
+
+          for (const it of voItems as any[]) {
+            const rawCode = String(it?.code || "").trim();
+            const nc = normalizeCbsCode(rawCode);
+            if (!nc || voParentCodes.has(rawCode)) continue;
+            const certifiedMin = Math.round(certifiedDirectByCode.get(nc) || 0);
+            if (certifiedMin <= 0) continue;
+            const ex = cbsByCode.get(nc);
+            const up = Number(it.unitPrice || ex?.unitPrice || 0);
+            const isLump = Boolean(it.isLumpSumRow) || up <= 0;
+            const finalQty = Math.max(0, Number(it.employerQty ?? it.consultantQty ?? it.contractorQty ?? it.originalQty ?? 0));
+            const explicitAmt = it.employerAmount ?? it.consultantAmount ?? it.contractorAmount;
+            const effBudget =
+              isLump && explicitAmt !== undefined
+                ? Math.max(0, Math.round(Number(explicitAmt)))
+                : up > 0
+                  ? Math.max(0, Math.round(up * finalQty))
+                  : Math.max(0, Math.round(Number(explicitAmt ?? ex?.budget ?? 0)));
+            if (effBudget + 1 < certifiedMin) {
+              setToast({
+                message: `مبلغ اصلاح‌شده ردیف «${rawCode}» (${effBudget.toLocaleString("fa-IR")} ریال) کمتر از مبلغ کارکرد مصوب و پرداخت‌شده قبلی در صورت‌وضعیت‌ها (${certifiedMin.toLocaleString("fa-IR")} ریال) است و کاهش زیر کف کارکرد مصوب مجاز نیست.`,
+                type: "error",
+              });
+              return;
+            }
+          }
+
+          if (cTypeUp === "COST_PLUS" && voTypeUp === "CEILING_AMENDMENT") {
+            const baseEffGmp = resolveEffectiveGmpCeiling(currentProject);
+            const gmpDelta = Math.round(Number((voCandidate as any).gmpCeilingDelta || 0));
+            const nextEffGmp = baseEffGmp + gmpDelta;
+            if (baseEffGmp > 0 && gmpDelta < 0 && totalCertifiedGross > 0 && nextEffGmp + 1 < totalCertifiedGross) {
+              setToast({
+                message: `کاهش سقف تضمین‌شده GMP به مبلغ ${nextEffGmp.toLocaleString("fa-IR")} ریال کمتر از جمع کارکرد مصوب قبلی (${totalCertifiedGross.toLocaleString("fa-IR")} ریال) بوده و مجاز نیست.`,
+                type: "error",
+              });
+              return;
+            }
+          }
+        } catch {
+          // ignore localStorage parse failure
+        }
+
+        if (voTypeUp !== "CEILING_AMENDMENT") {
+          if (cTypeUp === "COST_PLUS") {
+            const effGmp = resolveEffectiveGmpCeiling(currentProject);
+            if (effGmp > 0) {
+              const leafMap = new Map<string, { budget: number; node?: any; item?: any }>();
+              projCbs.forEach((n: any) => {
+                if (parentIds.has(String(n.id))) return;
+                const nc = normalizeCbsCode(n.code);
+                if (nc) leafMap.set(nc, { budget: Math.max(0, Number(n.budget || 0)), node: n });
+              });
+              voItems.forEach((it: any) => {
+                const rawCode = String(it?.code || "").trim();
+                const nc = normalizeCbsCode(rawCode);
+                if (!nc || voParentCodes.has(rawCode)) return;
+                const ex = cbsByCode.get(nc);
+                const up = Number(it.unitPrice || ex?.unitPrice || 0);
+                const isLump = Boolean(it.isLumpSumRow) || up <= 0;
+                const finalQty = Math.max(0, Number(it.employerQty ?? it.consultantQty ?? it.contractorQty ?? it.originalQty ?? 0));
+                const explicitAmt = it.employerAmount ?? it.consultantAmount ?? it.contractorAmount;
+                const effBudget =
+                  isLump && explicitAmt !== undefined
+                    ? Math.max(0, Math.round(Number(explicitAmt)))
+                    : up > 0
+                      ? Math.max(0, Math.round(up * finalQty))
+                      : Math.max(0, Math.round(Number(explicitAmt ?? ex?.budget ?? 0)));
+                leafMap.set(nc, { budget: effBudget, node: ex, item: it });
+              });
+              let projectedCommitment = 0;
+              leafMap.forEach((entry) => {
+                const mult = resolveBreakdownVariationMultiplier(currentProject, {
+                  independentCoefficient: entry.item?.independentCoefficient,
+                  costPlusFeePercent: entry.item?.costPlusFeePercent ?? entry.node?.costPlusFeePercent,
+                  isFeeExempt:
+                    entry.item?.isFeeExempt !== undefined
+                      ? Boolean(entry.item.isFeeExempt)
+                      : Boolean(entry.node?.isFeeExempt),
+                  costCategory: entry.item?.costCategory ?? entry.node?.costCategory,
+                  code: entry.item?.code ?? entry.node?.code,
+                  cbsNode: entry.node,
+                  itemType: entry.item?.itemType,
+                });
+                projectedCommitment += entry.budget * mult;
+              });
+              if (Math.round(projectedCommitment) > effGmp + 1) {
+                setToast({
+                  message: `جمع تعهدات پیش‌بینی‌شده پس از این تغییر مقادیر (${Math.round(projectedCommitment).toLocaleString("fa-IR")} ریال) از سقف تضمین‌شده GMP قرارداد (${effGmp.toLocaleString("fa-IR")} ریال) فراتر می‌رود. برای افزایش سقف، نوع سند باید «الحاقیه اصلاح سقف قرارداد» باشد.`,
+                  type: "error",
+                });
+                return;
+              }
+            }
+          } else {
+            const initBudget = Math.max(0, Number(currentProject.initialBudget || 0));
+            const maxPct = resolveContractVariationCeilingPercent(currentProject);
+            if (initBudget > 0 && maxPct > 0) {
+              let weightedVoDelta = 0;
+              voItems.forEach((it: any) => {
+                const rawCode = String(it?.code || "").trim();
+                const nc = normalizeCbsCode(rawCode);
+                if (!nc || voParentCodes.has(rawCode)) return;
+                const ex = cbsByCode.get(nc);
+                const up = Number(it.unitPrice || ex?.unitPrice || 0);
+                const isLump = Boolean(it.isLumpSumRow) || up <= 0;
+                const origQty = it.isNewItem ? 0 : Number(it.originalQty ?? ex?.quantity ?? 0);
+                const origBudget = it.isNewItem
+                  ? 0
+                  : Number(it.originalAmount ?? (up > 0 ? Math.round(origQty * up) : ex?.budget ?? 0));
+                const finalQty = Math.max(0, Number(it.employerQty ?? it.consultantQty ?? it.contractorQty ?? origQty));
+                const explicitAmt = it.employerAmount ?? it.consultantAmount ?? it.contractorAmount;
+                const effBudget =
+                  isLump && explicitAmt !== undefined
+                    ? Math.max(0, Math.round(Number(explicitAmt)))
+                    : up > 0
+                      ? Math.max(0, Math.round(up * finalQty))
+                      : Math.max(0, Math.round(Number(explicitAmt ?? origBudget)));
+                const mult = resolveBreakdownVariationMultiplier(currentProject, {
+                  independentCoefficient: it.independentCoefficient,
+                  code: rawCode,
+                  cbsNode: ex,
+                  itemType: it.itemType,
+                });
+                weightedVoDelta += (effBudget - origBudget) * mult;
+              });
+              const priorRevsDelta = (Array.isArray(currentProject.revisions) ? currentProject.revisions : [])
+                .filter(
+                  (r: any) =>
+                    r &&
+                    String(r.status || "APPROVED").toUpperCase() === "APPROVED" &&
+                    String(r.type || "").toUpperCase() !== "PRICE_ADJUSTMENT" &&
+                    String(r.sourceVariationId || "").trim() !== String(voCandidate.id || "").trim() &&
+                    String(r.id || "").trim() !== `rev_vo_${String(voCandidate.id || "").trim()}`,
+                )
+                .reduce((s: number, r: any) => s + (Number(r.amountDifference) || 0), 0);
+              const projectedCumDelta = Math.round(priorRevsDelta + weightedVoDelta);
+              const maxAllowedAbs = Math.round(initBudget * (maxPct / 100));
+              if (Math.abs(projectedCumDelta) > maxAllowedAbs + 1) {
+                setToast({
+                  message: `تغییر مقادیر تجمعی (${projectedCumDelta.toLocaleString("fa-IR")} ریال) از سقف مجاز قراردادی (±${maxPct}٪ مبلغ اولیه معادل ${maxAllowedAbs.toLocaleString("fa-IR")} ریال) عبور کرده است. برای عبور از سقف قانونی، ثبت «الحاقیه اصلاح سقف قرارداد» الزامی است.`,
+                  type: "error",
+                });
+                return;
+              }
+            }
           }
         }
       }
@@ -3840,58 +4286,65 @@ export default function TechnicalOffice() {
           try {
             const rawNodes = localStorage.getItem('hamyar_cbs_nodes');
             if (rawNodes) {
-              projNodes = JSON.parse(rawNodes).filter((n: any) => n.projectId === selectedProjectId);
+              projNodes = JSON.parse(rawNodes).filter((n: any) => n && !n.isArchived && n.projectId === selectedProjectId);
             }
           } catch (e) {}
 
-          const nodeMap = new Map<string, any>();
-          projNodes.forEach(n => nodeMap.set(n.id, n));
-
-          stmt.values.forEach((v: any) => {
-            const node = nodeMap.get(v.cbsId);
-            if (!node) return;
-            let rootCode = node.code ? String(node.code).split('.')[0].trim() : '01';
-            if (rootCode.length === 1 && !isNaN(Number(rootCode))) rootCode = '0' + rootCode;
-
-            const currProgress = Number(v.currentProgressPercent) || 0;
-            const prevProgress = Number(v.previousProgressPercent) || 0;
-            const periodProgressPercent = Math.max(0, currProgress - prevProgress);
-
-            let nodeBudget = Number(node.budget) || 0;
-            if (nodeBudget === 0 && node.quantity && node.unitPrice) nodeBudget = node.quantity * node.unitPrice;
-
-            let periodAmount = 0;
-            if (periodProgressPercent > 0 && nodeBudget > 0) {
-              periodAmount = (periodProgressPercent / 100) * nodeBudget;
-            } else if (v.currentQuantity && v.currentQuantity > 0 && node.unitPrice) {
-              periodAmount = v.currentQuantity * node.unitPrice;
-            } else if (currProgress > 0 && nodeBudget > 0 && prevProgress === 0) {
-              periodAmount = (currProgress / 100) * nodeBudget;
-            }
-
-            if (periodAmount > 0) {
-              chapterMap.set(rootCode, (chapterMap.get(rootCode) || 0) + periodAmount);
-              let nodeCode = node.code ? String(node.code).trim() : rootCode;
-              if (nodeCode.length === 1 && !isNaN(Number(nodeCode))) nodeCode = '0' + nodeCode;
-              if (nodeCode && nodeCode !== rootCode) {
-                chapterMap.set(nodeCode, (chapterMap.get(nodeCode) || 0) + periodAmount);
-              }
-            }
+          const localCbsCfg = resolveCbsAdjustmentConfig(currentProject, data, {
+            enforceContractTerms: true,
           });
-
-          if (chapterMap.size === 0 && projNodes.length > 0) {
-            projNodes.forEach(n => {
-              let code = n.code ? String(n.code).trim() : '01';
-              if (code.length === 1 && !isNaN(Number(code))) code = '0' + code;
-              let b = Number(n.budget) || (n.quantity && n.unitPrice ? n.quantity * n.unitPrice : 100000000);
-              chapterMap.set(code, b);
-            });
-          }
-
+          const localCbsBd = computeCbsStatementPeriodBreakdown({
+            projectId: String(selectedProjectId || ''),
+            statement: stmt,
+            cbsNodes: projNodes,
+            excludeForeignPortion: localCbsCfg.excludeForeignPortion,
+            foreignCurrencyPortionPercent: localCbsCfg.foreignCurrencyPortionPercent,
+            projectCurrency: currentProject?.currency || 'ریال',
+          });
+          localCbsBd.chapterMap.forEach((val, key) => {
+            chapterMap.set(key, val);
+          });
           return chapterMap;
         }
 
         return chapterMap;
+      };
+
+      const getCbsPrintContextLocal = (record: any) => {
+        if (!record?.statementId) return null;
+        let allStmts: any[] = [...statements];
+        try {
+          const rawCbsStmts = localStorage.getItem('hamyar_cbs_statements');
+          if (rawCbsStmts) {
+            const parsed = JSON.parse(rawCbsStmts);
+            if (Array.isArray(parsed)) {
+              parsed.forEach((cs: any) => {
+                if (!allStmts.some((s) => s.id === cs.id)) allStmts.push(cs);
+              });
+            }
+          }
+        } catch {}
+        const stmt = allStmts.find((s) => s.id === record.statementId);
+        if (!stmt || !Array.isArray(stmt.values)) return null;
+        let projNodes: any[] = [];
+        try {
+          const rawNodes = localStorage.getItem('hamyar_cbs_nodes');
+          if (rawNodes) {
+            projNodes = JSON.parse(rawNodes).filter((n: any) => n && !n.isArchived && n.projectId === selectedProjectId);
+          }
+        } catch {}
+        const cbsCfg = resolveCbsAdjustmentConfig(currentProject, record, {
+          enforceContractTerms: true,
+        });
+        const cbsBd = computeCbsStatementPeriodBreakdown({
+          projectId: String(selectedProjectId || ''),
+          statement: stmt,
+          cbsNodes: projNodes,
+          excludeForeignPortion: cbsCfg.excludeForeignPortion,
+          foreignCurrencyPortionPercent: cbsCfg.foreignCurrencyPortionPercent,
+          projectCurrency: currentProject?.currency || 'ریال',
+        });
+        return { projNodes, cbsCfg, cbsBd };
       };
 
       const calculateChapterAdjustmentValueLocal = (
@@ -3900,15 +4353,40 @@ export default function TechnicalOffice() {
         perfIdx: number,
         ratio: number,
         coeff: number,
-        delayType?: string,
+        delayType?: 'ON_TIME' | 'AUTHORIZED_DELAY' | 'UNAUTHORIZED_DELAY',
         capIdx?: number,
-      ) => {
-        if (!baseIdx || baseIdx === 0) return 0;
-        const effPerf = delayType === "UNAUTHORIZED_DELAY" && capIdx && capIdx > 0 ? Math.min(perfIdx, capIdx) : perfIdx;
-        return amount * (effPerf / baseIdx - 1) * ratio * coeff;
-      };
+        starredPortionAmount?: number,
+        starredBaseIndexOverride?: number,
+        adjustableFactor?: number,
+      ) =>
+        computeAdjustmentChapterValue({
+          amount,
+          baseIdx,
+          perfIdx,
+          ratio,
+          coeff,
+          delayType,
+          capIdx,
+          starredPortionAmount,
+          starredBaseIndexOverride,
+          adjustableFactor,
+        }).val;
 
-      const getRootEffectiveAmountLocal = (rootCode: string, stmtId: string, selectedCodes?: string[]) => {
+      const getRootEffectiveAmountLocal = (
+        rootCode: string,
+        stmtId: string,
+        selectedCodes?: string[],
+        cbsCtx?: ReturnType<typeof getCbsPrintContextLocal>,
+      ) => {
+        if (cbsCtx) {
+          return resolveCbsRootEffectiveAmountFromBreakdown({
+            rootCode,
+            cbsNodes: cbsCtx.projNodes,
+            projectId: String(selectedProjectId || ''),
+            amountMap: cbsCtx.cbsBd.chapterMap,
+            selectedCodes,
+          });
+        }
         const chapterMap = getChapterAmountsLocal(stmtId);
         let normalizedRoot = rootCode.trim();
         if (normalizedRoot.includes("_")) {
@@ -3919,40 +4397,22 @@ export default function TechnicalOffice() {
         if (normalizedRoot.length === 1 && !isNaN(Number(normalizedRoot))) {
           normalizedRoot = '0' + normalizedRoot;
         }
-
-        if (!selectedCodes || selectedCodes.length === 0) {
-          return chapterMap.get(normalizedRoot) || chapterMap.get(rootCode) || 0;
-        }
-
-        const selectedSubCodes = selectedCodes.filter(c => {
-          const trimmed = c.trim();
-          return trimmed === normalizedRoot || trimmed.startsWith(normalizedRoot + '.') || trimmed.startsWith(rootCode + '.');
-        });
-
-        if (selectedSubCodes.length === 0) {
-          return chapterMap.get(normalizedRoot) || chapterMap.get(rootCode) || 0;
-        }
-
-        const isExactRootExplicitlySelected = selectedSubCodes.includes(normalizedRoot) || selectedSubCodes.includes(rootCode);
-        const subOnlyCodes = selectedSubCodes.filter(c => c !== normalizedRoot && c !== rootCode);
-
-        if (isExactRootExplicitlySelected && subOnlyCodes.length === 0) {
-          return chapterMap.get(normalizedRoot) || chapterMap.get(rootCode) || 0;
-        }
-
-        let sum = 0;
-        selectedSubCodes.forEach(code => {
-          let norm = code.trim();
-          if (norm.length === 1 && !isNaN(Number(norm))) norm = '0' + norm;
-          sum += chapterMap.get(norm) || chapterMap.get(code) || 0;
-        });
-
-        return sum > 0 ? sum : (chapterMap.get(normalizedRoot) || chapterMap.get(rootCode) || 0);
+        return chapterMap.get(normalizedRoot) || chapterMap.get(rootCode) || 0;
       };
 
       const calculateRecordTotalLocal = (record: any) => {
+        if (record?.isFinalFrozen && record?.financialSnapshot?.isFrozenSnapshot) {
+          return Math.round(Number(record.financialSnapshot.netPayableAdjustment || 0));
+        }
         if (!record.statementId) return 0;
-        const coeff = record.coefficient || 0.95;
+        const cbsCtx = getCbsPrintContextLocal(record);
+        const adjustableFactor = cbsCtx ? cbsCtx.cbsCfg.adjustableFactor : 1;
+        const coeff =
+          record.coefficient !== undefined && Number.isFinite(Number(record.coefficient))
+            ? Number(record.coefficient)
+            : cbsCtx
+              ? cbsCtx.cbsCfg.suggestedDefaultCoeff
+              : 0.95;
         let total = 0;
 
         const totalDays = record.totalDays || 1;
@@ -3960,7 +4420,23 @@ export default function TechnicalOffice() {
         record.periods?.forEach((period: any) => {
           const ratio = period.days / totalDays;
           period.indices.forEach((idx: any) => {
-            const amount = getRootEffectiveAmountLocal(idx.chapterCode, record.statementId, selectedCodes);
+            const amount = getRootEffectiveAmountLocal(idx.chapterCode, record.statementId, selectedCodes, cbsCtx);
+            const normCode = normalizeCbsCodeClean(idx.chapterCode);
+            const voPortion = cbsCtx
+              ? resolveCbsRootEffectiveAmountFromBreakdown({
+                  rootCode: idx.chapterCode,
+                  cbsNodes: cbsCtx.projNodes,
+                  projectId: String(selectedProjectId || ''),
+                  amountMap: cbsCtx.cbsBd.voChapterMap,
+                  selectedCodes,
+                })
+              : 0;
+            const effectiveVoBase =
+              idx.starredBaseIndex && idx.starredBaseIndex > 0
+                ? idx.starredBaseIndex
+                : cbsCtx
+                  ? (cbsCtx.cbsBd.voWeightedBaseIndexMap.get(normCode) ?? record.starredBaseIndexOverride)
+                  : record.starredBaseIndexOverride;
             total += calculateChapterAdjustmentValueLocal(
               amount,
               idx.baseIndex,
@@ -3969,6 +4445,9 @@ export default function TechnicalOffice() {
               coeff,
               record.delayType,
               idx.capIndex,
+              voPortion,
+              effectiveVoBase,
+              adjustableFactor,
             );
           });
         });
@@ -4040,23 +4519,50 @@ export default function TechnicalOffice() {
             <tbody>
               ${(() => {
                 let globalIdx = 1;
+                const rowCbsCtx = getCbsPrintContextLocal(data);
+                const rowAdjFactor = rowCbsCtx ? rowCbsCtx.cbsCfg.adjustableFactor : 1;
+                const rowCoeff =
+                  data.coefficient !== undefined && Number.isFinite(Number(data.coefficient))
+                    ? Number(data.coefficient)
+                    : rowCbsCtx
+                      ? rowCbsCtx.cbsCfg.suggestedDefaultCoeff
+                      : 0.95;
                 return uniqueChapters
                   .flatMap((code: string) => {
                     return data.periods.map((period: any) => {
-                      const amount = getRootEffectiveAmountLocal(code, data.statementId, data.selectedRootCodes);
+                      const amount = getRootEffectiveAmountLocal(code, data.statementId, data.selectedRootCodes, rowCbsCtx);
                       const idxData = period.indices.find(
                         (i: any) => i.chapterCode === code,
                       ) || { baseIndex: 100, performanceIndex: 100 };
                       const ratio =
                         data.totalDays > 0 ? period.days / data.totalDays : 0;
+                      const normCode = normalizeCbsCodeClean(code);
+                      const voPortion = rowCbsCtx
+                        ? resolveCbsRootEffectiveAmountFromBreakdown({
+                            rootCode: code,
+                            cbsNodes: rowCbsCtx.projNodes,
+                            projectId: String(selectedProjectId || ''),
+                            amountMap: rowCbsCtx.cbsBd.voChapterMap,
+                            selectedCodes: data.selectedRootCodes,
+                          })
+                        : 0;
+                      const effectiveVoBase =
+                        idxData.starredBaseIndex && idxData.starredBaseIndex > 0
+                          ? idxData.starredBaseIndex
+                          : rowCbsCtx
+                            ? (rowCbsCtx.cbsBd.voWeightedBaseIndexMap.get(normCode) ?? data.starredBaseIndexOverride)
+                            : data.starredBaseIndexOverride;
                       const val = calculateChapterAdjustmentValueLocal(
                         amount,
                         idxData.baseIndex,
                         idxData.performanceIndex,
                         ratio,
-                        data.coefficient,
+                        rowCoeff,
                         data.delayType,
                         idxData.capIndex,
+                        voPortion,
+                        effectiveVoBase,
+                        rowAdjFactor,
                       );
                       const displayCh = code.includes("_")
                         ? `${idxData.disciplineTitle || code.split("_")[0]} - فصل ${code.split("_")[1]}`
@@ -6458,44 +6964,50 @@ export default function TechnicalOffice() {
       itemCode: string,
       itemType: ItemType = "NORMAL",
       independentCoef: number = 1,
-      options?: { isUnbudgetedBasePriceListItem?: boolean; priceListId?: string },
+      options?: {
+        isUnbudgetedBasePriceListItem?: boolean;
+        priceListId?: string;
+        cbsNodeId?: string;
+        projectOverride?: Project | null;
+      },
     ) => {
       const chapterPart = extractChapterFromRowCode(itemCode);
       const normType = String(itemType || "NORMAL").trim().toUpperCase();
-      if (!currentProject) {
+      const targetProj =
+        options?.projectOverride !== undefined
+          ? options.projectOverride
+          : currentProject;
+      if (!targetProj) {
         if (normType === "STARRED" || normType === "INVOICE") {
           const ind = independentCoef || 1;
           return { total: ind, base: ind, chapterCoeff: 1, chapterCode: chapterPart, regional: 1, overhead: 1, contractor: ind, equipment: 1, others: 1 };
         }
         return { total: 1, base: 1, chapterCoeff: 1, chapterCode: chapterPart, regional: 1, overhead: 1, contractor: 1, equipment: 1, others: 1 };
       }
-      if (currentProject.contractType === "CBS") {
-        return { total: 1, base: 1, chapterCoeff: 1, chapterCode: chapterPart, regional: 1, overhead: 1, contractor: 1, equipment: 1, others: 1 };
-      }
-      if (currentProject.contractType === "LUMP_SUM") {
-        const plusMinus = currentProject.lumpSumTerms?.variationPlusMinusPercent !== undefined
-          ? 1 + (Number(currentProject.lumpSumTerms.variationPlusMinusPercent) / 100)
-          : 1;
-        const varCoef = Number(currentProject.lumpSumTerms?.variationCoefficient || plusMinus || 1);
-        const eff = independentCoef && independentCoef !== 1 ? independentCoef : (varCoef > 0 ? varCoef : 1);
-        return { total: eff, base: eff, chapterCoeff: 1, chapterCode: chapterPart, regional: 1, overhead: 1, contractor: eff, equipment: 1, others: 1 };
-      }
-      if (currentProject.contractType === "COST_PLUS") {
-        const normCode = normalizeBoqCode(itemCode);
-        const wbsRow = (currentProject.wbsScheduleMapping || []).find(
-          (r) =>
-            String(r.cbsCode || "").trim() === String(itemCode || "").trim() ||
-            (normCode !== "" && normalizeBoqCode(r.cbsCode) === normCode),
-        );
-        if (wbsRow?.costPlusFeePercent !== undefined && Number(wbsRow.costPlusFeePercent) >= 0) {
-          const eff = Number((1 + Number(wbsRow.costPlusFeePercent) / 100).toFixed(4));
-          return { total: eff, base: eff, chapterCoeff: 1, chapterCode: chapterPart, regional: 1, overhead: 1, contractor: eff, equipment: 1, others: 1 };
-        }
-        const feePct = currentProject.costPlusTerms?.baseManagementFeePercent !== undefined
-          ? Number(currentProject.costPlusTerms.baseManagementFeePercent)
-          : 12;
-        const eff = Number((1 + feePct / 100).toFixed(4));
-        return { total: eff, base: eff, chapterCoeff: 1, chapterCode: chapterPart, regional: 1, overhead: 1, contractor: eff, equipment: 1, others: 1 };
+      if (
+        targetProj.contractType === "CBS" ||
+        targetProj.contractType === "LUMP_SUM" ||
+        targetProj.contractType === "COST_PLUS"
+      ) {
+        const res = resolveBreakdownWorkMultiplier({
+          project: targetProj,
+          itemCode,
+          cbsNodeId: options?.cbsNodeId,
+          cbsNodes,
+          independentCoefficient: independentCoef,
+          itemType: normType,
+        });
+        return {
+          total: res.total,
+          base: res.total,
+          chapterCoeff: 1,
+          chapterCode: chapterPart,
+          regional: 1,
+          overhead: 1,
+          contractor: res.total,
+          equipment: 1,
+          others: 1,
+        };
       }
       if (normType === "STARRED" || normType === "INVOICE") {
         const ind = independentCoef || 1;
@@ -6597,7 +7109,7 @@ export default function TechnicalOffice() {
         others,
       };
     },
-    [currentProject, extractChapterFromRowCode, estimates, selectedProjectId],
+    [currentProject, cbsNodes, extractChapterFromRowCode, estimates, selectedProjectId],
   );
 
   const isMetreRowUnbudgetedBaseItem = useCallback(
@@ -7052,6 +7564,7 @@ export default function TechnicalOffice() {
             m.priceListId,
           ),
           priceListId: m.priceListId,
+          cbsNodeId: (m as any).cbsNodeId,
         },
       ).total;
 
@@ -7415,7 +7928,7 @@ export default function TechnicalOffice() {
           proj.approvedCumulativeAmount = Math.round(cumulativeAmount);
           if (effectiveBudget > 0) {
             proj.financialProgress = Number(
-              Math.min(100, (cumulativeAmount / effectiveBudget) * 100).toFixed(2),
+              Math.max(0, (cumulativeAmount / effectiveBudget) * 100).toFixed(2),
             );
           }
         } else {
@@ -7573,11 +8086,17 @@ export default function TechnicalOffice() {
                   ? Number(mRow.employerTotal)
                   : consQ;
 
-              const mult = getMultipliers(
-                mRow.itemCode || matchedNode?.code || "",
-                (mRow.itemType as any) || "NORMAL",
-                mRow.independentCoefficient,
-              ).total;
+              const mult = resolveBreakdownWorkMultiplier({
+                project: proj,
+                itemCode: mRow.itemCode || matchedNode?.code || "",
+                cbsNodeId:
+                  matchedNode?.id ||
+                  (mRow as any).cbsNodeId ||
+                  (mRow as any).cbsId,
+                cbsNodes: projNodes,
+                independentCoefficient: mRow.independentCoefficient,
+                itemType: (mRow.itemType as any) || "NORMAL",
+              }).total;
 
               const cur = map.get(nodeId) || {
                 qty: 0,
@@ -7611,6 +8130,17 @@ export default function TechnicalOffice() {
           return map;
         };
 
+        const isCostPlusProj =
+          String(proj.contractType || "").trim().toUpperCase() === "COST_PLUS";
+        const directBudgetTotal = isCostPlusProj
+          ? leafNodes.reduce((sum, n) => {
+              const direct = Number((n as any).directCostAmount);
+              if (Number.isFinite(direct) && direct > 0) return sum + direct;
+              const rawB = Number(n.budget ?? n.totalPrice ?? 0) || ((Number(n.weightPercent) || 0) * budget) / 100;
+              return sum + rawB;
+            }, 0) || budget
+          : budget;
+
         projStmts.forEach((stmt) => {
           const activePrior = activeProjStmts.filter(
             (s) => s.id !== stmt.id && compareStatementsSequence(s, stmt) < 0,
@@ -7627,6 +8157,8 @@ export default function TechnicalOffice() {
 
           const existingLegacy = existingById.get(String(stmt.id));
           let values: any[] = [];
+          let computedPrevFee = 0;
+          let computedCumFee = 0;
 
           if (cumMinSet.size > 0) {
             values = leafNodes.map((node) => {
@@ -7659,9 +8191,15 @@ export default function TechnicalOffice() {
                 consultantAmount: 0,
                 employerAmount: 0,
               };
-              const nodeTotalPrice =
+              const rawNodeTotalPrice =
                 Number(node.budget ?? node.totalPrice ?? 0) ||
                 ((Number(node.weightPercent) || 0) * budget) / 100;
+              const nodeDirectBudget =
+                isCostPlusProj &&
+                (node as any).directCostAmount !== undefined &&
+                Number.isFinite(Number((node as any).directCostAmount))
+                  ? Math.max(0, Number((node as any).directCostAmount))
+                  : rawNodeTotalPrice;
               const nodeTargetQty = Number(node.quantity || 0);
               const unitStr = String(node.unit || "").trim();
               const isPctUnit =
@@ -7670,8 +8208,8 @@ export default function TechnicalOffice() {
                 unitStr.includes("٪");
 
               const toPct = (qVal: number, baseAmtVal: number) => {
-                if (nodeTotalPrice > 0) {
-                  return Number(((baseAmtVal / nodeTotalPrice) * 100).toFixed(2));
+                if (nodeDirectBudget > 0) {
+                  return Number(((baseAmtVal / nodeDirectBudget) * 100).toFixed(2));
                 }
                 if (isPctUnit) return Number(qVal.toFixed(2));
                 if (nodeTargetQty > 0) {
@@ -7692,9 +8230,16 @@ export default function TechnicalOffice() {
               const consCumPct = toPct(cumEntry.consultantQty, cumEntry.consultantBaseAmount);
               const empCumPct = toPct(cumEntry.employerQty, cumEntry.employerBaseAmount);
 
-              const prevAmt = Math.round(prevEntry.amount);
-              const cumAmt = Math.round(cumEntry.amount);
+              // For COST_PLUS, store direct cost in values[]/grossAmount so CbsStatements & server never double-count fee;
+              // track management fee separately from (amount - baseAmount).
+              const prevAmt = Math.round(isCostPlusProj ? prevEntry.baseAmount : prevEntry.amount);
+              const cumAmt = Math.round(isCostPlusProj ? cumEntry.baseAmount : cumEntry.amount);
               const currAmt = cumAmt - prevAmt;
+
+              if (isCostPlusProj) {
+                computedPrevFee += Math.max(0, prevEntry.amount - prevEntry.baseAmount);
+                computedCumFee += Math.max(0, cumEntry.amount - cumEntry.baseAmount);
+              }
 
               return {
                 cbsId: nId,
@@ -7720,9 +8265,21 @@ export default function TechnicalOffice() {
                 previousAmount: prevAmt,
                 currentAmount: currAmt,
                 cumulativeAmount: cumAmt,
-                contractorAmount: Math.round(cumEntry.contractorAmount - prevEntry.contractorAmount),
-                consultantAmount: Math.round(cumEntry.consultantAmount - prevEntry.consultantAmount),
-                employerAmount: Math.round(cumEntry.employerAmount - prevEntry.employerAmount),
+                contractorAmount: Math.round(
+                  isCostPlusProj
+                    ? cumEntry.contractorBaseAmount - prevEntry.contractorBaseAmount
+                    : cumEntry.contractorAmount - prevEntry.contractorAmount,
+                ),
+                consultantAmount: Math.round(
+                  isCostPlusProj
+                    ? cumEntry.consultantBaseAmount - prevEntry.consultantBaseAmount
+                    : cumEntry.consultantAmount - prevEntry.consultantAmount,
+                ),
+                employerAmount: Math.round(
+                  isCostPlusProj
+                    ? cumEntry.employerBaseAmount - prevEntry.employerBaseAmount
+                    : cumEntry.employerAmount - prevEntry.employerAmount,
+                ),
               };
             });
           } else if (
@@ -7740,7 +8297,7 @@ export default function TechnicalOffice() {
                 : 0;
               const prevPct = Number(v.previousProgressPercent || 0);
               const currPct = Number(v.currentProgressPercent || 0);
-              const cumPct = Math.min(100, prevPct + currPct);
+              const cumPct = Math.max(0, prevPct + currPct);
               const prevAmt =
                 v.previousAmount !== undefined
                   ? Math.round(Number(v.previousAmount || 0))
@@ -7773,7 +8330,7 @@ export default function TechnicalOffice() {
                 : 0;
               const prevPct = Number(v.previousProgressPercent || 0);
               const currPct = Number(v.currentProgressPercent || 0);
-              const cumPct = Math.min(100, prevPct + currPct);
+              const cumPct = Math.max(0, prevPct + currPct);
               return {
                 ...v,
                 cbsId: v.cbsId || v.cbsNodeId,
@@ -7819,20 +8376,50 @@ export default function TechnicalOffice() {
             ? Math.round(Number(existingLegacy.grossAmount || 0))
             : computedGross;
 
+          // H1: Include FIXED_FEE_PLUS_PERCENT pro-rata monthly fee in Cost-Plus sync
+          let prevFixedFeeSum = 0;
+          let currFixedFee = 0;
+          if (isCostPlusProj) {
+            currFixedFee = computeCostPlusFixedMonthlyFeeForStatement(proj, stmt, grossAmount !== 0);
+            projStmts.forEach((ps) => {
+              if (ps.id === stmt.id) return;
+              if (compareStatementsSequence(ps, stmt) < 0 && isStatementActiveInChain(ps)) {
+                const psSt = String(ps.status || "").toUpperCase();
+                if (psSt !== "DRAFT" && psSt !== "REJECTED") {
+                  prevFixedFeeSum += computeCostPlusFixedMonthlyFeeForStatement(
+                    proj,
+                    ps,
+                    Number(ps.periodAmount ?? ps.cumulativeAmount ?? 0) !== 0 ||
+                      (Array.isArray(ps.selectedMinuteIds) && ps.selectedMinuteIds.length > 0),
+                  );
+                }
+              }
+            });
+          }
+
+          const prevMgmtFee = isCostPlusProj ? Math.round(computedPrevFee + prevFixedFeeSum) : 0;
+          const cumMgmtFee = isCostPlusProj ? Math.round(computedCumFee + prevFixedFeeSum + currFixedFee) : 0;
+          const periodMgmtFee = cumMgmtFee - prevMgmtFee;
+
           const statutory = computeStatementStatutoryBreakdown({
             project: proj,
-            previousGross: previousAmount,
-            cumulativeGross: cumulativeAmount,
+            previousGross: previousAmount + prevMgmtFee,
+            cumulativeGross: cumulativeAmount + cumMgmtFee,
+            previousManagementFee: isCostPlusProj ? prevMgmtFee : undefined,
+            cumulativeManagementFee: isCostPlusProj ? cumMgmtFee : undefined,
             statementType: stmt.statementType,
             applyStatutoryDeductions: stmt.applyStatutoryDeductions !== false,
             applyVat: stmt.applyVat !== false,
           });
 
+          const progressBudgetBasis = isCostPlusProj ? directBudgetTotal : budget;
           const periodProgressPercent =
-            budget > 0 ? Number(((grossAmount / budget) * 100).toFixed(2)) : 0;
+            progressBudgetBasis > 0
+              ? Number(((grossAmount / progressBudgetBasis) * 100).toFixed(2))
+              : 0;
           const cumulativeProgressPercent =
-            budget > 0
-              ? Number(((cumulativeAmount / budget) * 100).toFixed(2))
+            progressBudgetBasis > 0
+              ? Number(((cumulativeAmount / progressBudgetBasis) * 100).toFixed(2))
               : 0;
 
           syncedCbsStmts.push({
@@ -7857,6 +8444,7 @@ export default function TechnicalOffice() {
             previousAmount,
             grossAmount,
             cumulativeAmount,
+            ...(isCostPlusProj ? { managementFeeAmount: periodMgmtFee } : {}),
             insuranceDeduction: statutory.periodInsurance,
             performanceDeduction: statutory.periodPerformance,
             taxDeduction: statutory.periodTax,
@@ -10340,6 +10928,9 @@ export default function TechnicalOffice() {
       isUnbudgetedBasePriceListAllowed(currentProject) &&
       Boolean(findMatchingBasePriceListItem(currentProject, rawCode, resolvedNewPlId));
 
+    const isCostPlusNew = currentProject?.contractType === "COST_PLUS";
+    const isLumpSumNew = currentProject?.contractType === "LUMP_SUM";
+    const rawNewFeePct = Number((variationNewItem as any).costPlusFeePercent);
     const newItem: VariationItem = {
       code: rawCode,
       description: rawDesc,
@@ -10363,6 +10954,27 @@ export default function TechnicalOffice() {
       originalWeightFactor: 0,
       weightFactor: 0,
       contractorWeightFactor: 0,
+      ...(isCostPlusNew
+        ? {
+            costCategory: (variationNewItem as any).costCategory || "GENERAL",
+            isFeeExempt: Boolean((variationNewItem as any).isFeeExempt),
+            ...(Number.isFinite(rawNewFeePct) &&
+            (variationNewItem as any).costPlusFeePercent !== undefined &&
+            String((variationNewItem as any).costPlusFeePercent) !== ""
+              ? { costPlusFeePercent: Math.max(0, Math.min(100, rawNewFeePct)) }
+              : {}),
+          }
+        : {}),
+      ...(isLumpSumNew
+        ? {
+            ...(String((variationNewItem as any).milestoneCondition || "").trim()
+              ? { milestoneCondition: String((variationNewItem as any).milestoneCondition).trim() }
+              : {}),
+            ...(String((variationNewItem as any).targetDate || "").trim()
+              ? { targetDate: String((variationNewItem as any).targetDate).trim() }
+              : {}),
+          }
+        : {}),
     };
 
     setVariationForm((prev) => {
@@ -10395,6 +11007,11 @@ export default function TechnicalOffice() {
       contractorWeightFactor: 0,
       consultantWeightFactor: 0,
       employerWeightFactor: 0,
+      costCategory: "GENERAL",
+      isFeeExempt: false,
+      costPlusFeePercent: undefined,
+      milestoneCondition: "",
+      targetDate: "",
     });
     setVariationNewLumpAmount(0);
     setVariationSearchQuery("");
@@ -10956,6 +11573,10 @@ export default function TechnicalOffice() {
         ? resolveBreakdownVariationMultiplier(currentProject, {
             independentCoefficient: item.independentCoefficient,
             costPlusFeePercent: (cNodeForMult as any)?.costPlusFeePercent,
+            isFeeExempt: (cNodeForMult as any)?.isFeeExempt,
+            costCategory: (cNodeForMult as any)?.costCategory,
+            code: item.code,
+            cbsNode: cNodeForMult,
             itemType: item.itemType,
           })
         : getMultipliers(
@@ -12391,17 +13012,63 @@ export default function TechnicalOffice() {
             editingMinuteId: id,
           });
           const cbsWarnings: string[] = [];
-          if (cbsGov.hasOverCap && currentProject?.contractType !== "COST_PLUS") {
+          const isCostPlusProj = currentProject?.contractType === "COST_PLUS";
+          const isLumpSumProj = currentProject?.contractType === "LUMP_SUM";
+          if (cbsGov.hasOverCap && !isCostPlusProj) {
             cbsGov.overCapPackages.slice(0, 2).forEach((p) => {
-              cbsWarnings.push(`بسته ${p.code} (${p.cumulativePct.toFixed(1)}٪) از سقف ۱۰۰٪ عبور کرد`);
+              cbsWarnings.push(
+                `${isLumpSumProj ? "مرحله" : "بسته"} ${p.code} (${p.cumulativePct.toFixed(1)}٪) از سقف ۱۰۰٪ عبور کرد`,
+              );
             });
           }
           if (cbsGov.hasUnmatched) {
-            cbsWarnings.push(`${cbsGov.unmatchedCodes.length.toLocaleString("fa-IR")} ردیف خارج از ساختار شکست مبنا`);
+            cbsWarnings.push(`${cbsGov.unmatchedCodes.length.toLocaleString("fa-IR")} ردیف خارج از ساختار مبنا`);
+          }
+          if (isCostPlusProj) {
+            const gmpCeiling = Number((currentProject as any)?.costPlusTerms?.gmpCeiling || 0);
+            if (gmpCeiling > 0) {
+              const activeMinIds = new Set(
+                updated
+                  .filter(
+                    (m) =>
+                      String(m.projectId) === String(selectedProjectId) &&
+                      !(m as any).isArchived &&
+                      !(m as any).isSuperseded &&
+                      String(m.status || "").toUpperCase() !== "REJECTED",
+                  )
+                  .map((m) => m.id),
+              );
+              const projCostPlusTotal = updatedMetres
+                .filter(
+                  (m) =>
+                    String(m.projectId) === String(selectedProjectId) &&
+                    !(m as any).isArchived &&
+                    (!m.minuteId || activeMinIds.has(m.minuteId)),
+                )
+                .reduce((sum, mr) => {
+                  const qtyVal = Number(
+                    mr.employerTotal ?? mr.consultantTotal ?? mr.contractorTotal ?? mr.partialTotal ?? 0,
+                  );
+                  const upVal = Number(getRowEffectivePrice(mr)) || 0;
+                  const multVal = resolveBreakdownWorkMultiplier({
+                    project: currentProject,
+                    itemCode: mr.itemCode,
+                    cbsNodeId: (mr as any).cbsNodeId,
+                    cbsNodes,
+                    independentCoefficient: mr.independentCoefficient,
+                    itemType: mr.itemType,
+                  }).total;
+                  return sum + qtyVal * upVal * multVal;
+                }, 0);
+              if (projCostPlusTotal > gmpCeiling) {
+                const gmpPct = ((projCostPlusTotal / gmpCeiling) * 100).toFixed(1);
+                cbsWarnings.push(`جمع هزینه‌ها و حق‌الزحمه (${gmpPct}٪) از سقف تضمین‌شده GMP عبور کرد`);
+              }
+            }
           }
           if (cbsWarnings.length > 0) {
             setToast({
-              message: `صورت‌جلسه CBS ذخیره شد — هشدار: ${cbsWarnings.join(" | ")}`,
+              message: `صورت‌جلسه ذخیره شد — هشدار قراردادی: ${cbsWarnings.join(" | ")}`,
               type: "info",
             });
           }
@@ -12721,10 +13388,17 @@ export default function TechnicalOffice() {
           (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
             ? `vo_${crypto.randomUUID()}`
             : `vo_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`);
+        const isCeilingAmendSave =
+          String(variationForm.variationType || "").trim().toUpperCase() === "CEILING_AMENDMENT";
+        const sanitizedGmpDelta =
+          isCeilingAmendSave && Number.isFinite(Number((variationForm as any).gmpCeilingDelta))
+            ? Math.max(-1e16, Math.min(1e16, Math.round(Number((variationForm as any).gmpCeilingDelta))))
+            : undefined;
         const newVariation: VariationOrder = {
           ...variationForm,
           items: normalizedItems,
           durationDifference: resolvedDurationDifference,
+          gmpCeilingDelta: sanitizedGmpDelta,
           id,
           projectId: selectedProjectId,
           createdById: editingId ? ((variationForm as any).createdById || activeActorUser?.id) : activeActorUser?.id,
@@ -12733,6 +13407,9 @@ export default function TechnicalOffice() {
           currentOrgId: editingId ? ((variationForm as any).currentOrgId || activeActorUser?.orgId) : activeActorUser?.orgId,
           updatedAt: Date.now(),
         } as VariationOrder;
+        if (!isCeilingAmendSave) {
+          delete (newVariation as any).gmpCeilingDelta;
+        }
 
         const isFinalFrozenVo = isVariationOrderApproved(newVariation);
 
@@ -12807,6 +13484,10 @@ export default function TechnicalOffice() {
         "hamyar_adjustments",
         "hamyar_projects",
         "hamyar_cbs_nodes",
+        "hamyar_cbs_contracts",
+        "hamyar_cbs_revisions",
+        "hamyar_planning_activities",
+        ...(selectedProjectId ? [`hamyar_planning_v2_${selectedProjectId}`] : []),
       ]);
 
       setToast({
@@ -15318,6 +15999,41 @@ export default function TechnicalOffice() {
       );
       const currCustom = computeStatementCustomLines(stmt);
 
+      // H1: For COST_PLUS, include FIXED_FEE_PLUS_PERCENT pro-rata monthly fee & exact management fee basis for deductionsOnFeeOnly
+      const isCostPlusProj = currentProject?.contractType === "COST_PLUS";
+      let prevFixedMonthlyFee = 0;
+      let periodFixedMonthlyFee = 0;
+      if (isCostPlusProj && !isFromFinancialSnapshot) {
+        periodFixedMonthlyFee = computeCostPlusFixedMonthlyFeeForStatement(
+          currentProject,
+          stmt,
+          periodGross !== 0 || (Array.isArray(stmt.selectedMinuteIds) && stmt.selectedMinuteIds.length > 0),
+        );
+        priorActiveForCustom.forEach((ps) => {
+          const psSt = String(ps.status || "").toUpperCase();
+          if (psSt !== "DRAFT" && psSt !== "REJECTED") {
+            prevFixedMonthlyFee += computeCostPlusFixedMonthlyFeeForStatement(
+              currentProject,
+              ps,
+              Number(ps.periodAmount ?? ps.cumulativeAmount ?? 0) !== 0 ||
+                (Array.isArray(ps.selectedMinuteIds) && ps.selectedMinuteIds.length > 0),
+            );
+          }
+        });
+      }
+      const effectivePrevGrossWithFixed = isFromFinancialSnapshot
+        ? previousGross
+        : previousGross + prevFixedMonthlyFee;
+      const effectiveCumGrossWithFixed = isFromFinancialSnapshot
+        ? cumulativeGross
+        : cumulativeGross + prevFixedMonthlyFee + periodFixedMonthlyFee;
+      const prevMgmtFeeForStat = isCostPlusProj
+        ? Math.round(Math.max(0, effectivePrevGrossWithFixed - previousRaw))
+        : undefined;
+      const cumMgmtFeeForStat = isCostPlusProj
+        ? Math.round(Math.max(0, effectiveCumGrossWithFixed - cumulativeRaw))
+        : undefined;
+
       const applyDedInput =
         forceDeductions !== undefined
           ? forceDeductions && stmt.applyStatutoryDeductions !== false
@@ -15328,8 +16044,10 @@ export default function TechnicalOffice() {
           ? null
           : computeStatementStatutoryBreakdown({
               project: currentProject,
-              previousGross,
-              cumulativeGross,
+              previousGross: effectivePrevGrossWithFixed,
+              cumulativeGross: effectiveCumGrossWithFixed,
+              previousManagementFee: prevMgmtFeeForStat,
+              cumulativeManagementFee: cumMgmtFeeForStat,
               statementType: stmt.statementType,
               applyStatutoryDeductions: applyDedInput,
               applyVat: stmt.applyVat !== false,
@@ -15651,17 +16369,26 @@ export default function TechnicalOffice() {
           })
         : [];
 
+      const outPreviousGross = effectivePrevGrossWithFixed;
+      const outCumulativeGross = effectiveCumGrossWithFixed;
+      const outPeriodGross = outCumulativeGross - outPreviousGross;
+
       return {
         previousRaw,
         periodRaw,
         cumulativeRaw,
-        previousCoeffEffect,
-        periodCoeffEffect,
-        cumulativeCoeffEffect,
-        avgEffectiveCoeff,
-        previousGross,
-        periodGross,
-        cumulativeGross,
+        previousCoeffEffect: outPreviousGross - previousRaw,
+        periodCoeffEffect: outPeriodGross - periodRaw,
+        cumulativeCoeffEffect: outCumulativeGross - cumulativeRaw,
+        avgEffectiveCoeff:
+          periodRaw > 0
+            ? outPeriodGross / periodRaw
+            : cumulativeRaw > 0
+              ? outCumulativeGross / cumulativeRaw
+              : avgEffectiveCoeff,
+        previousGross: outPreviousGross,
+        periodGross: outPeriodGross,
+        cumulativeGross: outCumulativeGross,
         totalRaw: totals.totalRaw,
         includedMinutes: totals.includedMinutes,
         applyDed,
@@ -16235,7 +16962,18 @@ export default function TechnicalOffice() {
                 currentProject,
                 {
                   independentCoefficient: item.independentCoefficient,
-                  costPlusFeePercent: (matchedCbs as any)?.costPlusFeePercent,
+                  costPlusFeePercent:
+                    (item as any).costPlusFeePercent !== undefined
+                      ? (item as any).costPlusFeePercent
+                      : (matchedCbs as any)?.costPlusFeePercent,
+                  isFeeExempt:
+                    (item as any).isFeeExempt !== undefined
+                      ? Boolean((item as any).isFeeExempt)
+                      : Boolean((matchedCbs as any)?.isFeeExempt),
+                  costCategory: (item as any).costCategory ?? (matchedCbs as any)?.costCategory,
+                  code: item.code,
+                  cbsNodeId: (item as any).cbsNodeId ?? matchedCbs?.id,
+                  cbsNode: matchedCbs,
                   itemType: resolvedType,
                 },
                 resolvedType,
@@ -16492,6 +17230,18 @@ export default function TechnicalOffice() {
           isNewRow,
           isBasePriceListClauseRow,
           hasDiscrepancyBetweenParties,
+          costCategory: (item as any).costCategory ?? (matchedCbs as any)?.costCategory,
+          isFeeExempt:
+            (item as any).isFeeExempt !== undefined
+              ? Boolean((item as any).isFeeExempt)
+              : Boolean((matchedCbs as any)?.isFeeExempt),
+          costPlusFeePercent:
+            (item as any).costPlusFeePercent !== undefined
+              ? (item as any).costPlusFeePercent
+              : (matchedCbs as any)?.costPlusFeePercent,
+          milestoneCondition:
+            (item as any).milestoneCondition ?? (matchedCbs as any)?.milestoneCondition,
+          targetDate: (item as any).targetDate ?? (matchedCbs as any)?.targetDate,
         };
       });
 
@@ -18099,16 +18849,24 @@ export default function TechnicalOffice() {
           ) : activeTab === ("variation" as any) ? (() => {
             const cTypeUpper = String(currentProject?.contractType || "").toUpperCase();
             const isCbsVarFamily = ["CBS", "LUMP_SUM", "COST_PLUS"].includes(cTypeUpper);
-            const varCeilingPct = Number(
-              cTypeUpper === "CBS"
-                ? (currentProject as any)?.cbsTerms?.maxVariationCeilingPercent ?? 25
-                : cTypeUpper === "LUMP_SUM"
-                  ? (currentProject as any)?.lumpSumTerms?.maxVariationCeilingPercent ?? 25
-                  : cTypeUpper === "COST_PLUS"
-                    ? (currentProject as any)?.costPlusTerms?.maxVariationCeilingPercent ?? 25
-                    : 25,
-            ) || 25;
+            const isCostPlusTab = cTypeUpper === "COST_PLUS";
+            const varCeilingPct = resolveContractVariationCeilingPercent(currentProject);
+            const effectiveGmpTab = isCostPlusTab ? resolveEffectiveGmpCeiling(currentProject) : 0;
+            const projectedCostPlusBudget =
+              Number(currentProject?.initialBudget || 0) +
+              variationAnalytics.totalAdditionsAll -
+              variationAnalytics.totalReductionsAll;
+            const isOverGmpTab =
+              isCostPlusTab && effectiveGmpTab > 0 && projectedCostPlusBudget > effectiveGmpTab;
             const warnThresholdPct = Math.round(varCeilingPct * 0.8);
+            const addBarWidthPct = isCostPlusTab || varCeilingPct <= 0
+              ? effectiveGmpTab > 0
+                ? Math.min(100, Math.max(0, (projectedCostPlusBudget / effectiveGmpTab) * 100))
+                : Math.min(100, Math.max(0, variationAnalytics.additionPct))
+              : Math.min(100, (variationAnalytics.additionPct / varCeilingPct) * 100);
+            const redBarWidthPct = isCostPlusTab || varCeilingPct <= 0
+              ? Math.min(100, Math.max(0, variationAnalytics.reductionPct))
+              : Math.min(100, (variationAnalytics.reductionPct / varCeilingPct) * 100);
             return (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               {/* Card 1: Additions Ceiling */}
@@ -18133,30 +18891,46 @@ export default function TechnicalOffice() {
                 </div>
                 <div className="mt-4 pt-3 border-t border-stone-100 dark:border-slate-800 space-y-1.5">
                   <div className="flex items-center justify-between text-[10px] font-bold">
-                    <span className="text-stone-500">سهم از مبلغ اولیه پیمان:</span>
+                    <span className="text-stone-500">
+                      {isCostPlusTab ? "کنترل سقف تضمین‌شده (GMP):" : "سهم از مبلغ اولیه پیمان:"}
+                    </span>
                     <span
                       className={`px-1.5 py-0.5 rounded font-mono font-black ${
-                        variationAnalytics.additionPct > varCeilingPct
-                          ? "bg-rose-100 text-rose-700"
-                          : variationAnalytics.additionPct > warnThresholdPct
-                            ? "bg-amber-100 text-amber-800"
+                        isCostPlusTab
+                          ? isOverGmpTab
+                            ? "bg-rose-100 text-rose-700"
                             : "bg-emerald-50 text-emerald-700"
+                          : varCeilingPct > 0 && variationAnalytics.additionPct > varCeilingPct
+                            ? "bg-rose-100 text-rose-700"
+                            : varCeilingPct > 0 && variationAnalytics.additionPct > warnThresholdPct
+                              ? "bg-amber-100 text-amber-800"
+                              : "bg-emerald-50 text-emerald-700"
                       }`}
                     >
-                      {variationAnalytics.additionPct.toFixed(2)}٪ از سقف {varCeilingPct.toLocaleString("fa-IR")}٪
+                      {isCostPlusTab
+                        ? effectiveGmpTab > 0
+                          ? isOverGmpTab
+                            ? `${variationAnalytics.additionPct.toFixed(2)}٪ (عبور از GMP)`
+                            : `${variationAnalytics.additionPct.toFixed(2)}٪ (در سقف GMP)`
+                          : `${variationAnalytics.additionPct.toFixed(2)}٪ (بدون GMP)`
+                        : `${variationAnalytics.additionPct.toFixed(2)}٪ از سقف ${varCeilingPct.toLocaleString("fa-IR")}٪`}
                     </span>
                   </div>
                   <div className="w-full h-1.5 bg-stone-100 rounded-full overflow-hidden">
                     <div
                       className={`h-full rounded-full transition-all ${
-                        variationAnalytics.additionPct > varCeilingPct
-                          ? "bg-rose-500"
-                          : variationAnalytics.additionPct > warnThresholdPct
-                            ? "bg-amber-500"
+                        isCostPlusTab
+                          ? isOverGmpTab
+                            ? "bg-rose-500"
                             : "bg-emerald-500"
+                          : varCeilingPct > 0 && variationAnalytics.additionPct > varCeilingPct
+                            ? "bg-rose-500"
+                            : varCeilingPct > 0 && variationAnalytics.additionPct > warnThresholdPct
+                              ? "bg-amber-500"
+                              : "bg-emerald-500"
                       }`}
                       style={{
-                        width: `${Math.min(100, (variationAnalytics.additionPct / varCeilingPct) * 100)}%`,
+                        width: `${addBarWidthPct}%`,
                       }}
                     />
                   </div>
@@ -18194,23 +18968,25 @@ export default function TechnicalOffice() {
                     <span className="text-stone-500">درصد کاهش نسبت به پیمان:</span>
                     <span
                       className={`px-1.5 py-0.5 rounded font-mono font-black ${
-                        variationAnalytics.reductionPct > varCeilingPct
+                        !isCostPlusTab && varCeilingPct > 0 && variationAnalytics.reductionPct > varCeilingPct
                           ? "bg-rose-100 text-rose-700"
                           : "bg-stone-100 text-stone-700"
                       }`}
                     >
-                      {variationAnalytics.reductionPct.toFixed(2)}٪ از سقف {varCeilingPct.toLocaleString("fa-IR")}٪
+                      {isCostPlusTab
+                        ? `${variationAnalytics.reductionPct.toFixed(2)}٪ از برآورد اولیه`
+                        : `${variationAnalytics.reductionPct.toFixed(2)}٪ از سقف ${varCeilingPct.toLocaleString("fa-IR")}٪`}
                     </span>
                   </div>
                   <div className="w-full h-1.5 bg-stone-100 rounded-full overflow-hidden">
                     <div
                       className={`h-full rounded-full transition-all ${
-                        variationAnalytics.reductionPct > varCeilingPct
+                        !isCostPlusTab && varCeilingPct > 0 && variationAnalytics.reductionPct > varCeilingPct
                           ? "bg-rose-600"
                           : "bg-rose-400"
                       }`}
                       style={{
-                        width: `${Math.min(100, (variationAnalytics.reductionPct / varCeilingPct) * 100)}%`,
+                        width: `${redBarWidthPct}%`,
                       }}
                     />
                   </div>
@@ -18652,7 +19428,15 @@ export default function TechnicalOffice() {
                       onClick={() => {
                         setEditingId(null);
                         if (activeTab === "minutes") {
-                          setMinForm({});
+                          const defaultCat =
+                            currentProject?.contractType === "LUMP_SUM"
+                              ? "MILESTONE_DELIVERY"
+                              : currentProject?.contractType === "COST_PLUS"
+                                ? "COST_PLUS_EXPENSE"
+                                : currentProject?.contractType === "CBS"
+                                  ? "PROGRESS_CBS"
+                                  : "WORK_VOLUME";
+                          setMinForm({ minuteCategory: defaultCat as any });
                           setMinInlineMetres([]);
                           setMinMetreSearchRowId(null);
                           setMinMetreSearchQuery("");
@@ -21125,17 +21909,28 @@ export default function TechnicalOffice() {
                                           </div>
                                           <div>
                                             <h5 className="text-xs font-black text-white">
-                                              {isBreakdownContract
-                                                ? `ریز کارکرد بسته‌های کاری (CBS) و ممیزی سه‌جانبه صورت‌جلسه شماره ${row.number}`
-                                                : `ریز احجام، محاسبات فصول و ممیزی سه‌جانبه صورت‌جلسه شماره ${row.number}`}
+                                              {currentProject?.contractType === "LUMP_SUM"
+                                                ? `ریز پیشرفت مراحل پرداخت قرارداد سرجمع و ممیزی سه‌جانبه صورت‌جلسه شماره ${row.number}`
+                                                : currentProject?.contractType === "COST_PLUS"
+                                                  ? `ریز هزینه‌های مستقیم، حق‌الزحمه مدیریت پیمان و ممیزی صورت‌جلسه شماره ${row.number}`
+                                                  : isBreakdownContract
+                                                    ? `ریز کارکرد بسته‌های کاری (CBS) و ممیزی سه‌جانبه صورت‌جلسه شماره ${row.number}`
+                                                    : `ریز احجام، محاسبات فصول و ممیزی سه‌جانبه صورت‌جلسه شماره ${row.number}`}
                                             </h5>
                                             <p className="text-[10px] text-stone-400 font-bold mt-0.5">
                                               {linkedItems.length.toLocaleString("fa-IR")}{" "}
-                                              {isBreakdownContract ? "ردیف کارکرد ساختار شکست" : "ردیف ریزمتره"} · ادعای پیمانکار:{" "}
+                                              {currentProject?.contractType === "LUMP_SUM"
+                                                ? "ردیف مرحله پرداخت"
+                                                : currentProject?.contractType === "COST_PLUS"
+                                                  ? "ردیف هزینه مستقیم"
+                                                  : isBreakdownContract
+                                                    ? "ردیف کارکرد ساختار شکست"
+                                                    : "ردیف ریزمتره"}{" "}
+                                              · ادعای پیمانکار:{" "}
                                               <span className="font-mono tabular-nums text-stone-200">
                                                 {Math.round(totals.contractorWithCoeff).toLocaleString("fa-IR")}
                                               </span>{" "}
-                                              | مبلغ ملاک فعلی:{" "}
+                                              | {currentProject?.contractType === "COST_PLUS" ? "جمع قابل بازپرداخت:" : "مبلغ ملاک فعلی:"}{" "}
                                               <span className="font-mono tabular-nums text-[#ffc745]">
                                                 {Math.round(totals.withCoeff).toLocaleString("fa-IR")} {currentProject?.currency || "ریال"}
                                               </span>
@@ -21172,10 +21967,22 @@ export default function TechnicalOffice() {
                                               <tr className="bg-stone-100 text-stone-600 font-black border-b border-[#e5ded0]">
                                                 <th className="py-2.5 px-3 w-10 text-center border-l border-[#e5ded0]">#</th>
                                                 <th className="py-2.5 px-3 w-32 border-l border-[#e5ded0]">
-                                                  {isBreakdownContract ? "کد ساختار شکست" : "کد ردیف و فصل"}
+                                                  {currentProject?.contractType === "LUMP_SUM"
+                                                    ? "کد مرحله پرداخت"
+                                                    : currentProject?.contractType === "COST_PLUS"
+                                                      ? "کد سرفصل هزینه"
+                                                      : isBreakdownContract
+                                                        ? "کد ساختار شکست"
+                                                        : "کد ردیف و فصل"}
                                                 </th>
                                                 <th className="py-2.5 px-3 border-l border-[#e5ded0]">
-                                                  {isBreakdownContract ? "شرح بسته کاری و موقعیت" : "شرح ریزمتره و موقعیت"}
+                                                  {currentProject?.contractType === "LUMP_SUM"
+                                                    ? "شرح مرحله و شرط تحقق"
+                                                    : currentProject?.contractType === "COST_PLUS"
+                                                      ? "شرح هزینه مستقیم و وضعیت حق‌الزحمه"
+                                                      : isBreakdownContract
+                                                        ? "شرح بسته کاری و موقعیت"
+                                                        : "شرح ریزمتره و موقعیت"}
                                                 </th>
                                                 <th className="py-2.5 px-3 w-44 text-center border-l border-[#e5ded0]">
                                                   {isBreakdownContract
@@ -21191,14 +21998,29 @@ export default function TechnicalOffice() {
                                                   {isBreakdownContract ? "کارکرد ملاک" : "مقدار ملاک"}
                                                 </th>
                                                 <th className="py-2.5 px-3 w-32 text-left border-l border-[#e5ded0]">
-                                                  {isBreakdownContract ? "ارزش واحد و ضریب" : "بهای واحد و ضریب"}
+                                                  {currentProject?.contractType === "COST_PLUS"
+                                                    ? "هزینه واحد و حق‌الزحمه"
+                                                    : isBreakdownContract
+                                                      ? "ارزش واحد و ضریب"
+                                                      : "بهای واحد و ضریب"}
                                                 </th>
-                                                <th className="py-2.5 px-3 w-36 text-left">مبلغ نهایی کارکرد</th>
+                                                <th className="py-2.5 px-3 w-36 text-left">
+                                                  {currentProject?.contractType === "COST_PLUS"
+                                                    ? "جمع قابل بازپرداخت"
+                                                    : "مبلغ نهایی کارکرد"}
+                                                </th>
                                               </tr>
                                             </thead>
                                             <tbody className="divide-y divide-[#ece5d8]/60">
                                               {linkedItems.map((m, mIdx) => {
                                                 const mUP = getRowEffectivePrice(m);
+                                                const cbsPkg = isBreakdownContract
+                                                  ? findMatchingBreakdownPackage(
+                                                      projectCbsWorkPackages,
+                                                      m.itemCode,
+                                                      (m as any).cbsNodeId,
+                                                    )
+                                                  : undefined;
                                                 const mMultInfo = getMultipliers(
                                                   m.itemCode,
                                                   m.itemType,
@@ -21210,18 +22032,16 @@ export default function TechnicalOffice() {
                                                       m.priceListId,
                                                     ),
                                                     priceListId: m.priceListId,
+                                                    cbsNodeId: (m as any).cbsNodeId || cbsPkg?.id,
                                                   },
                                                 );
                                                 const mRaw = (Number(m.partialTotal) || 0) * mUP;
                                                 const mCoeff = mRaw * mMultInfo.total;
+                                                const mFeeAmt = mCoeff - mRaw;
+                                                const mFeePct = Number(((mMultInfo.total - 1) * 100).toFixed(2));
+                                                const isCpRow = currentProject?.contractType === "COST_PLUS";
+                                                const isLsRow = currentProject?.contractType === "LUMP_SUM";
                                                 const cQty = m.contractorTotal !== undefined ? m.contractorTotal : m.partialTotal;
-                                                const cbsPkg = isBreakdownContract
-                                                  ? findMatchingBreakdownPackage(
-                                                      projectCbsWorkPackages,
-                                                      m.itemCode,
-                                                      (m as any).cbsNodeId,
-                                                    )
-                                                  : undefined;
                                                 const unitSuffix = isBreakdownContract
                                                   ? isRowPercentBasis(m, cbsPkg)
                                                     ? "٪"
@@ -21256,7 +22076,28 @@ export default function TechnicalOffice() {
                                                       <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
                                                         {(m as any).locationNote && (
                                                           <span className="text-[9px] font-bold text-stone-500">
-                                                            محل: {(m as any).locationNote}
+                                                            محل / سند: {(m as any).locationNote}
+                                                          </span>
+                                                        )}
+                                                        {isCpRow && (
+                                                          cbsPkg?.isFeeExempt || mFeePct <= 0.001 ? (
+                                                            <span className="text-[9px] font-black text-teal-800 bg-teal-50 border border-teal-200 px-1.5 py-0.5 rounded">
+                                                              معاف از حق‌الزحمه (۰٪)
+                                                            </span>
+                                                          ) : (
+                                                            <span className="text-[9px] font-black text-indigo-800 bg-indigo-50 border border-indigo-200 px-1.5 py-0.5 rounded">
+                                                              حق‌الزحمه {mFeePct.toLocaleString("fa-IR")}٪
+                                                            </span>
+                                                          )
+                                                        )}
+                                                        {isLsRow && cbsPkg?.milestoneCondition && (
+                                                          <span className="text-[9px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded">
+                                                            شرط مرحله: {cbsPkg.milestoneCondition}
+                                                          </span>
+                                                        )}
+                                                        {isLsRow && cbsPkg?.targetDate && (
+                                                          <span className="text-[9px] font-mono text-stone-600 bg-stone-100 px-1.5 py-0.5 rounded">
+                                                            موعد: {cbsPkg.targetDate}
                                                           </span>
                                                         )}
                                                         {isDeductRow && (
@@ -21313,13 +22154,25 @@ export default function TechnicalOffice() {
                                                         {Math.round(mUP).toLocaleString("fa-IR")}
                                                       </div>
                                                       <div className="text-[9px] text-amber-700 font-bold">
-                                                        {isBreakdownContract && mMultInfo.total === 1
-                                                          ? `به ازای هر ۱${unitSuffix || " واحد"}`
-                                                          : `ضریب: ${mMultInfo.total.toFixed(4)}`}
+                                                        {isCpRow
+                                                          ? mFeePct <= 0.001
+                                                            ? "معاف از حق‌الزحمه"
+                                                            : `حق‌الزحمه: +${mFeePct}٪`
+                                                          : isBreakdownContract && mMultInfo.total === 1
+                                                            ? `به ازای هر ۱${unitSuffix || " واحد"}`
+                                                            : `ضریب: ${mMultInfo.total.toFixed(4)}`}
                                                       </div>
                                                     </td>
                                                     <td className="py-2.5 px-3 text-left font-mono tabular-nums font-black text-stone-950">
-                                                      {Math.round(mCoeff).toLocaleString("fa-IR")}
+                                                      <div>{Math.round(mCoeff).toLocaleString("fa-IR")}</div>
+                                                      {isCpRow && (
+                                                        <div className="text-[9px] font-bold text-stone-500 mt-0.5">
+                                                          مستقیم: {Math.round(mRaw).toLocaleString("fa-IR")}
+                                                          {Math.abs(mFeeAmt) >= 1
+                                                            ? ` · کارمزد: ${Math.round(mFeeAmt).toLocaleString("fa-IR")}`
+                                                            : ""}
+                                                        </div>
+                                                      )}
                                                     </td>
                                                   </tr>
                                                 );
@@ -22903,7 +23756,59 @@ export default function TechnicalOffice() {
                                   <div className="flex flex-wrap items-center gap-1">
                                     {isCbsVarTable && vTypeLabel && (
                                       <span className="inline-flex items-center px-1.5 py-0.2 rounded bg-stone-900/5 text-stone-800 border border-stone-300/70 text-[9px] font-black">
-                                        {vTypeLabel}
+                                        {row.variationType === "CEILING_AMENDMENT" &&
+                                        currentProject?.contractType === "COST_PLUS"
+                                          ? "الحاقیه اصلاح سقف GMP"
+                                          : vTypeLabel}
+                                      </span>
+                                    )}
+                                    {(() => {
+                                      const rowEotDays = Math.round(
+                                        Number(
+                                          (row as any).employerTimeImpactDays ??
+                                            (row as any).consultantTimeImpactDays ??
+                                            (row as any).timeImpactDays ??
+                                            (row as any).durationDifference ??
+                                            0,
+                                        ),
+                                      );
+                                      return rowEotDays !== 0 ? (
+                                        <span className="inline-flex items-center px-1.5 py-0.2 rounded bg-sky-50 text-sky-800 border border-sky-200 text-[9px] font-mono font-black tabular-nums">
+                                          {rowEotDays > 0 ? `+${rowEotDays}` : rowEotDays} روز مدت
+                                        </span>
+                                      ) : null;
+                                    })()}
+                                    {currentProject?.contractType === "COST_PLUS" &&
+                                      row.variationType === "CEILING_AMENDMENT" &&
+                                      Number((row as any).gmpCeilingDelta || 0) !== 0 && (
+                                        <span className="inline-flex items-center px-1.5 py-0.2 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[9px] font-mono font-black tabular-nums">
+                                          GMP:{" "}
+                                          {Number((row as any).gmpCeilingDelta) > 0 ? "+" : ""}
+                                          {Math.round(Number((row as any).gmpCeilingDelta)).toLocaleString("fa-IR")}
+                                        </span>
+                                      )}
+                                    {(row as any).reductionBelowCertifiedBlocked && (
+                                      <span
+                                        className="inline-flex items-center px-1.5 py-0.2 rounded bg-rose-100 text-rose-800 border border-rose-300 text-[9px] font-black"
+                                        title={`کاهش مبلغ ردیف ${(row as any).reductionBelowCertifiedCode || ""} کمتر از کارکرد مصوب قبلی (${Math.round(Number((row as any).reductionBelowCertifiedMinAmount || 0)).toLocaleString("fa-IR")} ${currUnit}) مجاز نیست`}
+                                      >
+                                        مسدود: زیر کف کارکرد مصوب
+                                      </span>
+                                    )}
+                                    {(row as any).gmpCeilingBlocked && (
+                                      <span
+                                        className="inline-flex items-center px-1.5 py-0.2 rounded bg-rose-100 text-rose-800 border border-rose-300 text-[9px] font-black"
+                                        title={`عبور از سقف تضمین‌شده GMP به میزان ${Math.round(Number((row as any).gmpExceededAmount || 0)).toLocaleString("fa-IR")} ${currUnit}`}
+                                      >
+                                        مسدود: عبور از GMP
+                                      </span>
+                                    )}
+                                    {(row as any).ceilingBlocked && (
+                                      <span
+                                        className="inline-flex items-center px-1.5 py-0.2 rounded bg-rose-100 text-rose-800 border border-rose-300 text-[9px] font-black"
+                                        title={`عبور از سقف مجاز پیمان به میزان ${Math.round(Number((row as any).ceilingExceededAmount || 0)).toLocaleString("fa-IR")} ${currUnit}`}
+                                      >
+                                        مسدود: عبور از سقف مجاز
                                       </span>
                                     )}
                                     <span className="inline-flex items-center px-1.5 py-0.2 rounded bg-stone-100 text-stone-700 border border-stone-200 text-[9px] font-bold">
@@ -23013,22 +23918,27 @@ export default function TechnicalOffice() {
                               {/* 6. Contract Ceiling Impact Badge */}
                               {(() => {
                                 const cT = String(currentProject?.contractType || "").toUpperCase();
-                                const maxPct = Number(
-                                  cT === "CBS"
-                                    ? (currentProject as any)?.cbsTerms?.maxVariationCeilingPercent ?? 25
-                                    : cT === "LUMP_SUM"
-                                      ? (currentProject as any)?.lumpSumTerms?.maxVariationCeilingPercent ?? 25
-                                      : cT === "COST_PLUS"
-                                        ? (currentProject as any)?.costPlusTerms?.maxVariationCeilingPercent ?? 25
-                                        : 25,
-                                ) || 25;
+                                const isCostPlusRow = cT === "COST_PLUS";
+                                const maxPct = resolveContractVariationCeilingPercent(currentProject);
+                                const effectiveGmpRow = isCostPlusRow
+                                  ? resolveEffectiveGmpCeiling(currentProject)
+                                  : 0;
+                                const isOverRowGmp =
+                                  isCostPlusRow &&
+                                  effectiveGmpRow > 0 &&
+                                  row.variationType !== "CEILING_AMENDMENT" &&
+                                  Math.round(bd.totalEffWithCoeff) > effectiveGmpRow;
+                                const isOverRowPct =
+                                  !isCostPlusRow &&
+                                  maxPct > 0 &&
+                                  (bd.additionPctOfContract > maxPct ||
+                                    bd.reductionPctOfContract > maxPct);
                                 return (
                                   <td className="py-3 px-1.5 text-center border-l border-stone-100 font-mono tabular-nums align-middle">
                                     <div className="flex flex-col items-center gap-1">
                                       <span
                                         className={`px-1.5 py-0.5 rounded-md text-[10px] font-black border ${
-                                          bd.additionPctOfContract > maxPct ||
-                                          bd.reductionPctOfContract > maxPct
+                                          isOverRowGmp || isOverRowPct
                                             ? "bg-rose-100 text-rose-800 border-rose-300"
                                             : Math.abs(bd.netPctOfContract) > 0.001
                                               ? "bg-amber-50 text-amber-900 border-amber-200"
@@ -23039,11 +23949,19 @@ export default function TechnicalOffice() {
                                         {bd.netPctOfContract.toFixed(2)}٪
                                       </span>
                                       <span className="text-[8.5px] font-sans font-bold text-stone-400 leading-tight">
-                                        {bd.additionPctOfContract > maxPct
-                                          ? `مازاد ${maxPct.toLocaleString("fa-IR")}٪+`
-                                          : bd.reductionPctOfContract > maxPct
-                                            ? `مازاد ${maxPct.toLocaleString("fa-IR")}٪-`
-                                            : "در سقف مجاز"}
+                                        {isCostPlusRow
+                                          ? row.variationType === "CEILING_AMENDMENT"
+                                            ? "الحاقیه سقف GMP"
+                                            : isOverRowGmp
+                                              ? "عبور از GMP"
+                                              : effectiveGmpRow > 0
+                                                ? "در سقف GMP"
+                                                : "مدیریت پیمان"
+                                          : maxPct > 0 && bd.additionPctOfContract > maxPct
+                                            ? `مازاد ${maxPct.toLocaleString("fa-IR")}٪+`
+                                            : maxPct > 0 && bd.reductionPctOfContract > maxPct
+                                              ? `مازاد ${maxPct.toLocaleString("fa-IR")}٪-`
+                                              : "در سقف مجاز"}
                                       </span>
                                     </div>
                                   </td>
@@ -25595,9 +26513,14 @@ export default function TechnicalOffice() {
                                           m.itemCode,
                                           m.itemType,
                                           m.independentCoefficient,
+                                          {
+                                            priceListId: m.priceListId,
+                                            cbsNodeId: (m as any).cbsNodeId,
+                                          },
                                         ).total;
                                         const mRaw = m.partialTotal * mUP;
                                         const mCoeff = mRaw * mMult;
+                                        const isCpLegacy = currentProject?.contractType === "COST_PLUS";
 
                                         const hasAudit =
                                           m.contractorTotal !== undefined ||
@@ -25642,20 +26565,20 @@ export default function TechnicalOffice() {
                                                 </div>
                                                 <div className="text-center">
                                                   <p className="text-[8px] font-black text-stone-400 uppercase">
-                                                    مبلغ خام
+                                                    {isCpLegacy ? "هزینه مستقیم" : "مبلغ خام"}
                                                   </p>
                                                   <p className="text-xs font-black text-stone-600">
-                                                    {mRaw.toLocaleString(
+                                                    {Math.round(mRaw).toLocaleString(
                                                       "fa-IR",
                                                     )}
                                                   </p>
                                                 </div>
                                                 <div className="text-center">
                                                   <p className="text-[8px] font-black text-stone-500 uppercase">
-                                                    مبلغ با ضریب
+                                                    {isCpLegacy ? "جمع با حق‌الزحمه" : "مبلغ با ضریب"}
                                                   </p>
                                                   <p className="text-xs font-black text-amber-700">
-                                                    {mCoeff.toLocaleString(
+                                                    {Math.round(mCoeff).toLocaleString(
                                                       "fa-IR",
                                                     )}
                                                   </p>
@@ -26638,9 +27561,20 @@ export default function TechnicalOffice() {
                         row.independentCoefficient ?? baseEst?.independentCoefficient ?? 1;
                       const multInfo = getMultipliers(code, itemType, indepCoeff, {
                         isUnbudgetedBasePriceListItem: isAllowedByBasePriceListClause,
+                        priceListId: row.priceListId,
+                        cbsNodeId: cbsPkg?.id || (row as any).cbsNodeId,
                       });
                       const rowRaw = qty * unitPrice;
                       const rowCoeff = rowRaw * multInfo.total;
+                      const rowFeeAmount = rowCoeff - rowRaw;
+                      const rowFeePercent =
+                        currentProject?.contractType === "COST_PLUS"
+                          ? Number(((multInfo.total - 1) * 100).toFixed(2))
+                          : 0;
+                      const rowIsFeeExempt = Boolean(
+                        currentProject?.contractType === "COST_PLUS" &&
+                          (cbsPkg?.isFeeExempt || rowFeePercent <= 0),
+                      );
 
                       if (code || row.description) {
                         inlineRawSum += rowRaw;
@@ -26851,6 +27785,9 @@ export default function TechnicalOffice() {
                         multInfo,
                         rowRaw,
                         rowCoeff,
+                        rowFeeAmount,
+                        rowFeePercent,
+                        rowIsFeeExempt,
                         baseEst,
                         estCap,
                         cumulativeQty,
@@ -27207,14 +28144,27 @@ export default function TechnicalOffice() {
                     };
 
                     const toggleCbsRowSign = (rowId: string) => {
+                      const targetRow = minInlineMetres.find((r) => r.id === rowId);
+                      const currentVal = Number(
+                        targetRow?.employerTotal ??
+                          targetRow?.consultantTotal ??
+                          targetRow?.contractorTotal ??
+                          targetRow?.partialTotal ??
+                          0,
+                      );
+                      const targetSign = currentVal < 0 ? 1 : -1;
+                      if (targetSign < 0 && !isRectificationMode) {
+                        setToast({
+                          message:
+                            "ثبت مقدار منفی / کسر پیشرفت فقط در صورت‌جلسه «اصلاحی / برگشت مقدار (+/-)» مجاز است.",
+                          type: "error",
+                        });
+                        return;
+                      }
                       setMinInlineMetres((prev) =>
                         prev.map((r) => {
                           if (r.id !== rowId) return r;
                           const next = { ...r, isManualPartialTotal: true };
-                          const targetSign =
-                            Number(r.employerTotal ?? r.consultantTotal ?? r.contractorTotal ?? r.partialTotal ?? 0) < 0
-                              ? 1
-                              : -1;
                           if (canEditContractor) {
                             const baseC =
                               next.contractorTotal !== undefined && next.contractorTotal !== null
@@ -27545,43 +28495,82 @@ export default function TechnicalOffice() {
                       minForm.qcSheetRef,
                     ].filter((v) => Boolean(String(v || "").trim())).length;
 
-                    const minuteDescriptionTemplates = isBreakdownContract
-                      ? [
-                          {
-                            label: "گواهی پیشرفت بسته کاری CBS",
-                            text: "بدین‌وسیله گواهی می‌شود پیشرفت فیزیکی و کارکرد اجرایی بسته‌های کاری مندرج در جدول ذیل، مطابق ساختار شکست مصوب قرارداد (CBS) و کنترل کیفی کارگاهی، در حضور نمایندگان پیمانکار و دستگاه نظارت مورد بازدید و تایید قرار گرفت.",
-                          },
-                          {
-                            label: "تحقق مایلستون و مرحله پرداخت",
-                            text: "مطابق برنامه زمان‌بندی و ساختار شکست مصوب پیمان، تحقق مرحله اجرایی (Milestone) و تکمیل تعهدات مربوطه کنترل گردیده و درصد کارکرد تاییدشده جهت اعمال در صورت‌وضعیت بلامانع است.",
-                          },
-                          {
-                            label: "پوشیده شدن و کنترل فنی",
-                            text: "بدین‌وسیله گواهی می‌شود عملیات اجرایی در موقعیت فوق مطابق نقشه‌های مصوب اجرا، کنترل و تایید گردیده و بستر جهت اجرای مرحله بعدی بلامانع است.",
-                          },
-                          {
-                            label: "مصالح و تجهیزات پای‌کار",
-                            text: "مقادیر مصالح و تجهیزات مشروحه زیر مطابق مشخصات فنی پیمان وارد کارگاه گردیده، در محل مجاز دپو شده و جهت درج در کارکرد دوره تایید می‌گردد.",
-                          },
-                        ]
-                      : [
-                          {
-                            label: "عملیات پوشیده شدن (پنهان‌کار)",
-                            text: "بدین‌وسیله گواهی می‌شود عملیات اجرایی در موقعیت فوق مطابق نقشه‌های مصوب اجرا، کنترل ابعاد و تایید گردیده و بستر جهت اجرای مرحله بعدی و پوشیده شدن بلامانع است.",
-                          },
-                          {
-                            label: "تحویل بستر و خاکبرداری",
-                            text: "عملیات خاکبرداری و رگلاژ بستر تا ترازهای مندرج در نقشه‌های اجرایی انجام شده و ابعاد و رقوم برداشت‌شده در حضور نماینده دستگاه نظارت و پیمانکار مورد تایید می‌باشد.",
-                          },
-                          {
-                            label: "آرماتوربندی، قالب‌بندی و بتن‌ریزی",
-                            text: "کنترل آرماتوربندی، قالب‌بندی، کاور بتن و اجرای بتن‌ریزی طبق مشخصات فنی خصوصی و نقشه‌های اجرایی انجام گردید و احجام طبق جدول ریزمتره پیوست محاسبه شده است.",
-                          },
-                          {
-                            label: "مصالح پای‌کار",
-                            text: "مقادیر مصالح مشروحه زیر مطابق مشخصات فنی پیمان وارد کارگاه گردیده، در انبار/محل مجاز کارگاهی دپو شده و جهت درج در مصالح پای‌کار صورت‌وضعیت تایید می‌گردد.",
-                          },
-                        ];
+                    const minuteDescriptionTemplates =
+                      currentProject?.contractType === "LUMP_SUM"
+                        ? [
+                            {
+                              label: "تحقق مرحله پرداخت (Milestone)",
+                              text: "بدین‌وسیله گواهی می‌شود تعهدات فنی و اجرایی مرحله پرداخت (Milestone) مندرج در جدول ذیل مطابق مشخصات فنی، نقشه‌های مصوب و شروط تحقق قرارداد سرجمع تکمیل گردیده و آزادسازی درصد کارکرد مربوطه در صورت‌وضعیت بلامانع است.",
+                            },
+                            {
+                              label: "تکمیل و تحویل فاز اجرایی",
+                              text: "در حضور نمایندگان پیمانکار و دستگاه نظارت، بازدید میدانی از جبهه کاری انجام پذیرفت و تحویل بخش/فاز اجرایی مطابق ساختار شکست مبنای پیمان سرجمع مورد تأیید قرار گرفت.",
+                            },
+                            {
+                              label: "تأیید کنترل کیفی و آزمایش‌ها",
+                              text: "نتایج آزمایش‌های کنترل کیفی (QC)، مستندات فنی و چک‌لیست‌های بازرسی مربوط به مراحل مندرج در جدول ذیل بررسی و منطبق با الزامات پیمان سرجمع تأیید گردید.",
+                            },
+                            {
+                              label: "عملیات پوشیده شدن (پنهان‌کار)",
+                              text: "بدین‌وسیله گواهی می‌شود عملیات پنهان‌کار در موقعیت فوق مطابق نقشه‌های اجرایی کنترل و تأیید گردیده و ادامه مراحل بعدی بدون ایجاد تغییر در مبلغ مقطوع پیمان بلامانع است.",
+                            },
+                          ]
+                        : currentProject?.contractType === "COST_PLUS"
+                          ? [
+                              {
+                                label: "تأیید هزینه‌های مستقیم و فاکتورهای مثبته",
+                                text: "اسناد مثبته مالی، فاکتورهای خرید و صورت‌حساب‌های هزینه‌های مستقیم انجام‌شده در دوره مطابق جدول ذیل بررسی و با رعایت ضوابط قرارداد مدیریت پیمان (Cost-Plus) و سقف مصوب (GMP) جهت بازپرداخت و اعمال حق‌الزحمه تأیید گردید.",
+                              },
+                              {
+                                label: "کارکرد پیمانکاران جزء و دستمزد",
+                                text: "صورت‌کارکرد اکیپ‌های اجرایی، دستمزد نیروی انسانی و پیمانکاران جزء پس از تطبیق با گزارش‌های روزانه کارگاه و مجوزهای صادره، در سرفصل‌های هزینه جدول ذیل مورد تأیید قرار گرفت.",
+                              },
+                              {
+                                label: "هزینه‌های معاف از حق‌الزحمه / تنخواه",
+                                text: "اقلام هزینه‌ای مشمول معافیت حق‌الزحمه مدیریت پیمان (نرخ ۰٪) و هزینه‌های تنخواه کارگاهی بر اساس رسیدهای مستند کنترل و صرفاً به میزان هزینه مستقیم واقعی جهت درج در صورت‌حساب تأیید گردید.",
+                              },
+                              {
+                                label: "ورود و مصرف مصالح و تجهیزات کارگاه",
+                                text: "مصالح و تجهیزات خریداری‌شده مطابق اسناد حمل، رسید انبار و فاکتورهای رسمی بررسی گردید و هزینه واقعی آن‌ها جهت منظور نمودن در سرفصل مربوطه قرارداد مدیریت پیمان تأیید می‌شود.",
+                              },
+                            ]
+                          : isBreakdownContract
+                            ? [
+                                {
+                                  label: "گواهی پیشرفت بسته کاری CBS",
+                                  text: "بدین‌وسیله گواهی می‌شود پیشرفت فیزیکی و کارکرد اجرایی بسته‌های کاری مندرج در جدول ذیل، مطابق ساختار شکست مصوب قرارداد (CBS) و کنترل کیفی کارگاهی، در حضور نمایندگان پیمانکار و دستگاه نظارت مورد بازدید و تایید قرار گرفت.",
+                                },
+                                {
+                                  label: "تحقق مایلستون و مرحله پرداخت",
+                                  text: "مطابق برنامه زمان‌بندی و ساختار شکست مصوب پیمان، تحقق مرحله اجرایی (Milestone) و تکمیل تعهدات مربوطه کنترل گردیده و درصد کارکرد تاییدشده جهت اعمال در صورت‌وضعیت بلامانع است.",
+                                },
+                                {
+                                  label: "پوشیده شدن و کنترل فنی",
+                                  text: "بدین‌وسیله گواهی می‌شود عملیات اجرایی در موقعیت فوق مطابق نقشه‌های مصوب اجرا، کنترل و تایید گردیده و بستر جهت اجرای مرحله بعدی بلامانع است.",
+                                },
+                                {
+                                  label: "مصالح و تجهیزات پای‌کار",
+                                  text: "مقادیر مصالح و تجهیزات مشروحه زیر مطابق مشخصات فنی پیمان وارد کارگاه گردیده، در محل مجاز دپو شده و جهت درج در کارکرد دوره تایید می‌گردد.",
+                                },
+                              ]
+                            : [
+                                {
+                                  label: "عملیات پوشیده شدن (پنهان‌کار)",
+                                  text: "بدین‌وسیله گواهی می‌شود عملیات اجرایی در موقعیت فوق مطابق نقشه‌های مصوب اجرا، کنترل ابعاد و تایید گردیده و بستر جهت اجرای مرحله بعدی و پوشیده شدن بلامانع است.",
+                                },
+                                {
+                                  label: "تحویل بستر و خاکبرداری",
+                                  text: "عملیات خاکبرداری و رگلاژ بستر تا ترازهای مندرج در نقشه‌های اجرایی انجام شده و ابعاد و رقوم برداشت‌شده در حضور نماینده دستگاه نظارت و پیمانکار مورد تایید می‌باشد.",
+                                },
+                                {
+                                  label: "آرماتوربندی، قالب‌بندی و بتن‌ریزی",
+                                  text: "کنترل آرماتوربندی، قالب‌بندی، کاور بتن و اجرای بتن‌ریزی طبق مشخصات فنی خصوصی و نقشه‌های اجرایی انجام گردید و احجام طبق جدول ریزمتره پیوست محاسبه شده است.",
+                                },
+                                {
+                                  label: "مصالح پای‌کار",
+                                  text: "مقادیر مصالح مشروحه زیر مطابق مشخصات فنی پیمان وارد کارگاه گردیده، در انبار/محل مجاز کارگاهی دپو شده و جهت درج در مصالح پای‌کار صورت‌وضعیت تایید می‌گردد.",
+                                },
+                              ];
 
                     return (
                       <>
@@ -28101,16 +29090,18 @@ export default function TechnicalOffice() {
                                 <Scale size={18} className="shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
                                 <div className="space-y-0.5 text-xs">
                                   <div className="font-black">
-                                    کنترل سقف قرارداد و ساختار شکست مصوب (CBS)
+                                    {currentProject?.contractType === "LUMP_SUM"
+                                      ? "کنترل سقف مراحل پرداخت قرارداد سرجمع (Lump Sum)"
+                                      : "کنترل سقف قرارداد و ساختار شکست مصوب (CBS)"}
                                   </div>
                                   <p className="text-[11px] font-bold text-rose-800 dark:text-rose-300 leading-relaxed">
                                     {cbsGovernance.hasOverCap &&
-                                      `${cbsGovernance.overCapPackages.length.toLocaleString("fa-IR")} بسته کاری از سقف ۱۰۰٪ پیش‌بینی‌شده عبور کرده است (${cbsGovernance.overCapPackages
+                                      `${cbsGovernance.overCapPackages.length.toLocaleString("fa-IR")} ${currentProject?.contractType === "LUMP_SUM" ? "مرحله پرداخت" : "بسته کاری"} از سقف ۱۰۰٪ پیش‌بینی‌شده عبور کرده است (${cbsGovernance.overCapPackages
                                         .slice(0, 2)
                                         .map((p) => `${p.code}: ${p.cumulativePct.toFixed(1)}٪`)
                                         .join("، ")}). `}
                                     {cbsGovernance.hasUnmatched &&
-                                      `${cbsGovernance.unmatchedCodes.length.toLocaleString("fa-IR")} ردیف فاقد کد منطبق در ساختار شکست مبنای پروژه است.`}
+                                      `${cbsGovernance.unmatchedCodes.length.toLocaleString("fa-IR")} ردیف فاقد کد منطبق در ساختار مبنای پروژه است.`}
                                   </p>
                                 </div>
                               </div>
@@ -28119,11 +29110,123 @@ export default function TechnicalOffice() {
                                 onClick={handleRouteCbsToVariation}
                                 className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-black transition-all cursor-pointer whitespace-nowrap"
                               >
-                                <span>اصلاح بودجه / تغییر مقادیر CBS</span>
+                                <span>اصلاح بودجه / تغییر مقادیر</span>
                                 <ArrowLeftCircle size={14} />
                               </button>
                             </div>
                           )}
+
+                        {/* Live Cost-Plus Direct Cost / Fee Breakdown & GMP Headroom Banner */}
+                        {currentProject?.contractType === "COST_PLUS" && (() => {
+                          const cpTerms: any = (currentProject as any)?.costPlusTerms || {};
+                          const gmpCeiling = Number(cpTerms.gmpCeiling || 0);
+                          const inlineFeeSum = inlineCoeffSum - inlineRawSum;
+                          const exemptCount = enrichedInlineRows.filter((r) => r.rowIsFeeExempt).length;
+                          const otherActiveMinIds = new Set(
+                            minutes
+                              .filter(
+                                (m) =>
+                                  String(m.projectId) === String(selectedProjectId) &&
+                                  m.id !== editingId &&
+                                  !(m as any).isArchived &&
+                                  !(m as any).isSuperseded &&
+                                  String(m.status || "").toUpperCase() !== "REJECTED",
+                              )
+                              .map((m) => m.id),
+                          );
+                          const otherProjSpend = metres
+                            .filter(
+                              (m) =>
+                                String(m.projectId) === String(selectedProjectId) &&
+                                !(m as any).isArchived &&
+                                m.minuteId !== editingId &&
+                                (!m.minuteId || otherActiveMinIds.has(m.minuteId)),
+                            )
+                            .reduce((s, m) => {
+                              const qv = Number(m.employerTotal ?? m.consultantTotal ?? m.contractorTotal ?? m.partialTotal ?? 0);
+                              const upv = Number(getRowEffectivePrice(m)) || 0;
+                              const mv = resolveBreakdownWorkMultiplier({
+                                project: currentProject,
+                                itemCode: m.itemCode,
+                                cbsNodeId: (m as any).cbsNodeId,
+                                cbsNodes,
+                                independentCoefficient: m.independentCoefficient,
+                                itemType: m.itemType,
+                              }).total;
+                              return s + qv * upv * mv;
+                            }, 0);
+                          const projectedCumSpend = otherProjSpend + inlineCoeffSum;
+                          const gmpPct = gmpCeiling > 0 ? (projectedCumSpend / gmpCeiling) * 100 : 0;
+                          const isOverGmp = gmpCeiling > 0 && projectedCumSpend > gmpCeiling;
+                          const currency = currentProject?.currency || "ریال";
+                          return (
+                            <div
+                              className={`rounded-2xl border p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3 ${
+                                isOverGmp
+                                  ? "bg-rose-50/90 border-rose-300 text-rose-950"
+                                  : "bg-indigo-50/60 border-indigo-200 text-indigo-950"
+                              }`}
+                            >
+                              <div className="space-y-1">
+                                <div className="flex flex-wrap items-center gap-2 text-xs font-black">
+                                  <Scale size={15} className={isOverGmp ? "text-rose-600" : "text-indigo-600"} />
+                                  <span>
+                                    تفکیک مالی مدیریت پیمان (هزینه مستقیم + حق‌الزحمه مدیریت)
+                                  </span>
+                                  {exemptCount > 0 && (
+                                    <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-black">
+                                      {exemptCount.toLocaleString("fa-IR")} ردیف معاف از حق‌الزحمه (۰٪)
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-bold">
+                                  <span>
+                                    هزینه مستقیم این ص.ج:{" "}
+                                    <strong className="font-mono tabular-nums">
+                                      {Math.round(inlineRawSum).toLocaleString("fa-IR")}
+                                    </strong>{" "}
+                                    {currency}
+                                  </span>
+                                  <span>
+                                    حق‌الزحمه مدیریت:{" "}
+                                    <strong className="font-mono tabular-nums text-amber-800">
+                                      +{Math.round(inlineFeeSum).toLocaleString("fa-IR")}
+                                    </strong>{" "}
+                                    {currency}
+                                  </span>
+                                  <span>
+                                    جمع کل:{" "}
+                                    <strong className="font-mono tabular-nums">
+                                      {Math.round(inlineCoeffSum).toLocaleString("fa-IR")}
+                                    </strong>{" "}
+                                    {currency}
+                                  </span>
+                                </div>
+                              </div>
+                              {gmpCeiling > 0 && (
+                                <div className="shrink-0 text-left space-y-1 min-w-[200px]">
+                                  <div className="flex items-center justify-between gap-2 text-[10.5px] font-black">
+                                    <span>سقف تضمین‌شده GMP:</span>
+                                    <span className={`font-mono tabular-nums ${isOverGmp ? "text-rose-700" : "text-indigo-800"}`}>
+                                      {gmpPct.toFixed(1)}٪
+                                    </span>
+                                  </div>
+                                  <div className="w-full h-1.5 bg-white/80 rounded-full overflow-hidden border border-black/10">
+                                    <div
+                                      className={`h-full rounded-full ${isOverGmp ? "bg-rose-600" : gmpPct >= 85 ? "bg-amber-500" : "bg-indigo-600"}`}
+                                      style={{ width: `${Math.min(100, Math.max(0, gmpPct))}%` }}
+                                    />
+                                  </div>
+                                  <div className="text-[9.5px] font-mono tabular-nums font-bold opacity-80">
+                                    {isOverGmp
+                                      ? `عبور از سقف به میزان ${Math.round(projectedCumSpend - gmpCeiling).toLocaleString("fa-IR")} ${currency}`
+                                      : `ظرفیت باقیمانده: ${Math.round(gmpCeiling - projectedCumSpend).toLocaleString("fa-IR")} ${currency}`}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
 
                         {/* Informational Contractual Banner: Allowed Unbudgeted Base Price List Items */}
                         {!isBreakdownContract &&
@@ -28181,9 +29284,18 @@ export default function TechnicalOffice() {
                                   {isBreakdownContract && (
                                     <span className="px-2 py-0.5 rounded-md bg-amber-100/80 text-amber-900 border border-amber-200 text-[10px] font-black shrink-0">
                                       {currentProject?.contractType === "COST_PLUS"
-                                        ? `امانی (Cost-Plus · ضریب بالاسری: ${Number(currentProject?.coefficients?.overhead || 1).toFixed(2)})`
+                                        ? (() => {
+                                            const cp = (currentProject as any)?.costPlusTerms || {};
+                                            const baseFee = Number(cp.baseManagementFeePercent ?? cp.managementFeePercent ?? 0);
+                                            const feeText =
+                                              cp.feeModel === "TIERED_BY_CATEGORY"
+                                                ? "تعرفه پلکانی سرفصل‌ها"
+                                                : `حق‌الزحمه پایه: ${baseFee}٪`;
+                                            const gmpText = Number(cp.gmpCeiling || 0) > 0 ? " · دارای سقف GMP" : "";
+                                            return `مدیریت پیمان (Cost-Plus · ${feeText}${gmpText})`;
+                                          })()
                                         : currentProject?.contractType === "LUMP_SUM"
-                                          ? "مقطوع (Lump Sum · سقف ۱۰۰٪)"
+                                          ? `سرجمع (Lump Sum · ضریب پایه ۱٫۰۰ · تغییرات مجاز ±${resolveContractVariationCeilingPercent(currentProject)}٪)`
                                           : "ساختار شکست (CBS · سقف ۱۰۰٪)"}
                                     </span>
                                   )}
@@ -28301,6 +29413,7 @@ export default function TechnicalOffice() {
                                     downloadRizMetrehSampleExcel(
                                       currentProject?.title,
                                       isBreakdownContract,
+                                      currentProject?.contractType,
                                     )
                                   }
                                   className="px-2.5 py-2 hover:bg-stone-100 dark:hover:bg-slate-700 text-stone-600 dark:text-slate-300 text-[11px] font-bold transition-colors inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
@@ -28580,7 +29693,11 @@ export default function TechnicalOffice() {
                                         consultantVal,
                                         employerVal,
                                         cbsPkg,
+                                        rowRaw,
                                         rowCoeff,
+                                        rowFeeAmount,
+                                        rowFeePercent,
+                                        rowIsFeeExempt,
                                         estCap,
                                         usagePct,
                                         pkgWeight,
@@ -28755,6 +29872,28 @@ export default function TechnicalOffice() {
                                                 <div className="text-[9px] font-mono tabular-nums text-stone-500">
                                                   بودجه: {Math.round(cbsPkg.budget).toLocaleString("fa-IR")}
                                                 </div>
+                                                {currentProject?.contractType === "COST_PLUS" && (
+                                                  <span
+                                                    className={`inline-block px-1.5 py-0.5 rounded font-black text-[8.5px] border ${
+                                                      rowIsFeeExempt
+                                                        ? "bg-emerald-50 text-emerald-800 border-emerald-200"
+                                                        : "bg-indigo-50 text-indigo-800 border-indigo-200"
+                                                    }`}
+                                                  >
+                                                    {rowIsFeeExempt
+                                                      ? "معاف از حق‌الزحمه (۰٪)"
+                                                      : `حق‌الزحمه: ${rowFeePercent.toLocaleString("fa-IR")}٪`}
+                                                  </span>
+                                                )}
+                                                {currentProject?.contractType === "LUMP_SUM" &&
+                                                  (cbsPkg.milestoneCondition || cbsPkg.targetDate) && (
+                                                    <div
+                                                      className="text-[8.5px] font-bold text-sky-800 bg-sky-50 border border-sky-200 rounded px-1 py-0.5 line-clamp-2"
+                                                      title={cbsPkg.milestoneCondition || ""}
+                                                    >
+                                                      {cbsPkg.milestoneCondition || `موعد: ${cbsPkg.targetDate}`}
+                                                    </div>
+                                                  )}
                                               </div>
                                             ) : (
                                               <input
@@ -29052,6 +30191,13 @@ export default function TechnicalOffice() {
                                             >
                                               {Math.round(rowCoeff).toLocaleString("fa-IR")}
                                             </div>
+                                            {currentProject?.contractType === "COST_PLUS" && (
+                                              <div className="text-[8.5px] font-mono tabular-nums font-bold text-indigo-700">
+                                                {rowIsFeeExempt
+                                                  ? `مستقیم: ${Math.round(rowRaw).toLocaleString("fa-IR")} (معاف)`
+                                                  : `مستقیم: ${Math.round(rowRaw).toLocaleString("fa-IR")} + حق‌الزحمه: ${Math.round(rowFeeAmount).toLocaleString("fa-IR")}`}
+                                              </div>
+                                            )}
                                             <div className="text-[9px] font-mono tabular-nums text-stone-400">
                                               {activeIsPercentBasis
                                                 ? `درصد موثر: ${qty.toLocaleString("fa-IR")}٪ (وزنی: ${thisRowEquivWeightedPct.toLocaleString("fa-IR")}٪ · ${thisRowEquivQty.toLocaleString("fa-IR")} ${pkgRawUnit})`
@@ -29065,12 +30211,19 @@ export default function TechnicalOffice() {
                                               <button
                                                 type="button"
                                                 onClick={() => toggleCbsRowSign(row.id)}
+                                                disabled={!isRectificationMode && !(qty < 0 || row.isDeduction)}
                                                 className={`px-1.5 py-1 rounded-md text-[10px] font-black border transition-all ${
                                                   qty < 0 || row.isDeduction
                                                     ? "bg-rose-100 text-rose-800 border-rose-300"
-                                                    : "bg-stone-100 text-stone-600 border-stone-200 hover:bg-amber-50"
+                                                    : !isRectificationMode
+                                                      ? "bg-stone-50 text-stone-300 border-stone-200 cursor-not-allowed"
+                                                      : "bg-stone-100 text-stone-600 border-stone-200 hover:bg-amber-50"
                                                 }`}
-                                                title="تغییر علامت ردیف بین کارکرد (+) و کسر/اصلاح (−)"
+                                                title={
+                                                  !isRectificationMode && !(qty < 0 || row.isDeduction)
+                                                    ? "کسر منفی فقط در صورت‌جلسه اصلاحی / برگشت مقدار (+/-) فعال است"
+                                                    : "تغییر علامت ردیف بین کارکرد (+) و کسر/اصلاح (−)"
+                                                }
                                               >
                                                 {qty < 0 || row.isDeduction ? "−" : "+"}
                                               </button>
@@ -30805,6 +31958,7 @@ export default function TechnicalOffice() {
                                         ),
                                       );
                                       const extraction = extractRemainingOnSiteLotsForStatement({
+                                        project: currentProject,
                                         projectMrs,
                                         projectMiv,
                                         projectMrv,
@@ -30813,8 +31967,25 @@ export default function TechnicalOffice() {
                                         defaultPayablePercent: projectMosPercent,
                                         existingTitles,
                                       });
+                                      if (extraction.blockedReason) {
+                                        setToast({
+                                          message: extraction.blockedReason,
+                                          type: "error",
+                                        });
+                                        return;
+                                      }
                                       if (extraction.items.length === 0) {
                                         const hints: string[] = [];
+                                        if ((extraction.skippedUnapprovedCount || 0) > 0) {
+                                          hints.push(
+                                            `${(extraction.skippedUnapprovedCount || 0).toLocaleString("fa-IR")} ردیف در انتظار تایید گردش کار`,
+                                          );
+                                        }
+                                        if ((extraction.skippedFreeIssueCount || 0) > 0) {
+                                          hints.push(
+                                            `${(extraction.skippedFreeIssueCount || 0).toLocaleString("fa-IR")} ردیف مصالح امانی کارفرما`,
+                                          );
+                                        }
                                         if (extraction.skippedQuarantineCount > 0) {
                                           hints.push(
                                             `${extraction.skippedQuarantineCount.toLocaleString("fa-IR")} ردیف در قرنطینه/مردود QC`,
@@ -30829,7 +32000,7 @@ export default function TechnicalOffice() {
                                           message:
                                             hints.length > 0
                                               ? `ردیف جدید قابل پرداخت پای‌کار یافت نشد (${hints.join("؛ ")})`
-                                              : "ردیف جدید مشمول مصالح پای‌کار (تاییدشده QC با مانده مصرف‌نشده) در انبار یافت نشد",
+                                              : "ردیف جدید مشمول مصالح پای‌کار (تاییدشده گردش‌کار و QC با مانده مصرف‌نشده) در انبار یافت نشد",
                                           type: "info",
                                         });
                                         return;
@@ -30847,7 +32018,7 @@ export default function TechnicalOffice() {
                                         ),
                                       });
                                       setToast({
-                                        message: `${extraction.items.length.toLocaleString("fa-IR")} ردیف مانده مصالح پای‌کار تاییدشده با ضریب ${projectMosPercent.toLocaleString("fa-IR")}٪ ماده ۳۷ فراخوانی شد`,
+                                        message: `${extraction.items.length.toLocaleString("fa-IR")} ردیف مانده مصالح پای‌کار تاییدشده با ضریب ${extraction.payablePercentUsed.toLocaleString("fa-IR")}٪ ماده ۳۷ فراخوانی شد`,
                                         type: "success",
                                       });
                                     }}
@@ -33584,7 +34755,11 @@ export default function TechnicalOffice() {
                       <div className="flex items-center gap-2">
                         <span className="px-3 py-1 rounded-xl bg-[#faf8f4] border border-[#e5ded0] text-[10px] font-black text-stone-700 font-mono tabular-nums">
                           {isCbsModal
-                            ? `سقف مجاز تغییرات پیمان: ±${(currentProject as any)?.cbsTerms?.maxVariationCeilingPercent ?? (currentProject as any)?.lumpSumTerms?.maxVariationCeilingPercent ?? (currentProject as any)?.costPlusTerms?.maxVariationCeilingPercent ?? 25}٪ مبلغ پایه`
+                            ? currentProject?.contractType === "COST_PLUS"
+                              ? resolveEffectiveGmpCeiling(currentProject) > 0
+                                ? `سقف تضمین‌شده GMP: ${resolveEffectiveGmpCeiling(currentProject).toLocaleString("fa-IR")} ریال`
+                                : "قرارداد مدیریت پیمان (بدون سقف GMP ثابت)"
+                              : `سقف مجاز تغییرات پیمان: ±${resolveContractVariationCeilingPercent(currentProject)}٪ مبلغ پایه`
                             : "سقف قانونی افزایش/کاهش: ±۲۵٪ مبلغ اولیه پیمان"}
                         </span>
                       </div>
@@ -33635,17 +34810,21 @@ export default function TechnicalOffice() {
                             </label>
                             <select
                               value={variationForm.variationType || "QUANTITY_CHANGE"}
-                              onChange={(e) =>
+                              onChange={(e) => {
+                                const nextType = e.target.value as any;
                                 setVariationForm({
                                   ...variationForm,
-                                  variationType: e.target.value as any,
-                                })
-                              }
+                                  variationType: nextType,
+                                  ...(nextType !== "CEILING_AMENDMENT" ? { gmpCeilingDelta: undefined } : {}),
+                                });
+                              }}
                               className="w-full p-3 bg-[#faf8f4] rounded-xl font-bold text-xs text-stone-800 outline-none border border-[#e5ded0] focus:bg-white focus:border-amber-500 transition-all cursor-pointer"
                             >
                               {Object.entries(VARIATION_TYPE_LABELS).map(([k, lbl]) => (
                                 <option key={k} value={k}>
-                                  {lbl}
+                                  {k === "CEILING_AMENDMENT" && currentProject?.contractType === "COST_PLUS"
+                                    ? "الحاقیه اصلاح سقف تضمین‌شده (GMP)"
+                                    : lbl}
                                 </option>
                               ))}
                             </select>
@@ -33667,6 +34846,59 @@ export default function TechnicalOffice() {
                               placeholder="اختیاری (مثلاً ۱۴۰۴/۱۲۵)"
                             />
                           </div>
+
+                          {currentProject?.contractType === "COST_PLUS" &&
+                            variationForm.variationType === "CEILING_AMENDMENT" && (() => {
+                              const gmpRole = resolveBreakdownOrgRole(
+                                SystemAdminService.getCurrentUser() || currentUser,
+                                currentProject,
+                              );
+                              const stNorm = String(variationForm.status || "DRAFT").trim().toUpperCase();
+                              const isDraftOrRej = !editingId || stNorm === "DRAFT" || stNorm === "REJECTED";
+                              const isGmpInputLocked = Boolean(
+                                variationForm.isFinalFrozen ||
+                                  (!gmpRole.isSystemAdmin && !isDraftOrRej && !gmpRole.canEditEmployer),
+                              );
+                              const curEffGmp = resolveEffectiveGmpCeiling(currentProject);
+                              const curGmpDelta = Number((variationForm as any).gmpCeilingDelta || 0);
+                              const nextGmpPreview = curEffGmp + (Number.isFinite(curGmpDelta) ? curGmpDelta : 0);
+                              return (
+                                <div className="md:col-span-12 p-4 rounded-2xl bg-amber-50/70 border border-amber-300/80 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+                                  <div className="space-y-1">
+                                    <label className="text-[11px] font-black text-amber-950 block">
+                                      تغییر مبلغ سقف تضمین‌شده (GMP Delta — {currUnit})
+                                    </label>
+                                    <p className="text-[10px] font-bold text-amber-800/90">
+                                      سقف فعلی GMP: <span className="font-mono font-black">{curEffGmp.toLocaleString("fa-IR")}</span> {currUnit} ← سقف جدید پس از تصویب:{" "}
+                                      <span className="font-mono font-black text-stone-900">{Math.max(0, nextGmpPreview).toLocaleString("fa-IR")}</span> {currUnit}
+                                    </p>
+                                  </div>
+                                  <div className="w-full md:w-64">
+                                    <input
+                                      type="number"
+                                      step="1000000"
+                                      disabled={isGmpInputLocked}
+                                      value={(variationForm as any).gmpCeilingDelta ?? ""}
+                                      onChange={(e) => {
+                                        const raw = e.target.value;
+                                        if (raw === "") {
+                                          setVariationForm({ ...variationForm, gmpCeilingDelta: undefined });
+                                          return;
+                                        }
+                                        const parsed = Number(raw);
+                                        if (!Number.isFinite(parsed)) return;
+                                        setVariationForm({
+                                          ...variationForm,
+                                          gmpCeilingDelta: Math.round(parsed),
+                                        });
+                                      }}
+                                      placeholder="مثلاً +5000000000 یا -2000000000"
+                                      className="w-full p-2.5 bg-white rounded-xl font-black font-mono text-xs text-center outline-none border border-amber-300 focus:border-amber-600 disabled:opacity-60 disabled:cursor-not-allowed"
+                                    />
+                                  </div>
+                                </div>
+                              );
+                            })()}
                         </>
                       )}
 
@@ -34191,6 +35423,110 @@ export default function TechnicalOffice() {
                         </button>
                       </div>
                     </div>
+
+                    {/* Contract-Specific Metadata Row for New Breakdown Items (Cost-Plus fee/category & Lump-Sum milestone) */}
+                    {isCbsModal && currentProject?.contractType === "COST_PLUS" && (
+                      <div className="pt-3 border-t border-[#ece5d8] grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                        <div className="md:col-span-4 space-y-1">
+                          <label className="text-[10px] font-black text-stone-500 block">
+                            دسته‌بندی هزینه (جهت حق‌الزحمه پلکانی)
+                          </label>
+                          <select
+                            value={(variationNewItem as any).costCategory || "GENERAL"}
+                            onChange={(e) =>
+                              setVariationNewItem({
+                                ...variationNewItem,
+                                costCategory: e.target.value as any,
+                              })
+                            }
+                            className="w-full px-3 py-2 bg-[#faf8f4] rounded-xl font-bold text-xs text-stone-800 border border-[#e5ded0] outline-none focus:border-amber-500 h-[40px] cursor-pointer"
+                          >
+                            <option value="GENERAL">عمومی / متفرقه</option>
+                            <option value="MACHINERY_EQUIPMENT">تجهیزات و ماشین‌آلات</option>
+                            <option value="MATERIALS">مصالح و کالای مصرفی</option>
+                            <option value="LABOR_SUBCONTRACTOR">دستمزد و پیمانکاران جزء</option>
+                          </select>
+                        </div>
+                        <div className="md:col-span-3 space-y-1">
+                          <label className="text-[10px] font-black text-stone-500 block">
+                            درصد حق‌الزحمه اختصاصی (اختیاری)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={100}
+                            step="0.5"
+                            disabled={Boolean((variationNewItem as any).isFeeExempt)}
+                            value={(variationNewItem as any).costPlusFeePercent ?? ""}
+                            onChange={(e) =>
+                              setVariationNewItem({
+                                ...variationNewItem,
+                                costPlusFeePercent: e.target.value === "" ? undefined : Number(e.target.value),
+                              })
+                            }
+                            placeholder="پیش‌فرض قرارداد"
+                            className="w-full px-3 py-2 bg-[#faf8f4] focus:bg-white rounded-xl font-mono font-bold text-xs text-center border border-[#e5ded0] focus:border-amber-500 outline-none h-[40px] disabled:opacity-50"
+                          />
+                        </div>
+                        <div className="md:col-span-5 flex items-center h-[40px]">
+                          <label className="inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-[#faf8f4] border border-[#e5ded0] cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={Boolean((variationNewItem as any).isFeeExempt)}
+                              onChange={(e) =>
+                                setVariationNewItem({
+                                  ...variationNewItem,
+                                  isFeeExempt: e.target.checked,
+                                  ...(e.target.checked ? { costPlusFeePercent: 0 } : { costPlusFeePercent: undefined }),
+                                })
+                              }
+                              className="w-4 h-4 accent-amber-600 rounded"
+                            />
+                            <span className="text-[11px] font-black text-stone-700">
+                              معاف از حق‌الزحمه مدیریت پیمان (Fee Exempt)
+                            </span>
+                          </label>
+                        </div>
+                      </div>
+                    )}
+
+                    {isCbsModal && currentProject?.contractType === "LUMP_SUM" && (
+                      <div className="pt-3 border-t border-[#ece5d8] grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                        <div className="md:col-span-8 space-y-1">
+                          <label className="text-[10px] font-black text-stone-500 block">
+                            شرط تحقق مایلستون / معیار تحویل سرجمع (اختیاری)
+                          </label>
+                          <input
+                            type="text"
+                            value={(variationNewItem as any).milestoneCondition || ""}
+                            onChange={(e) =>
+                              setVariationNewItem({
+                                ...variationNewItem,
+                                milestoneCondition: e.target.value,
+                              })
+                            }
+                            placeholder="مثلاً: اتمام عملیات و تأیید صورت‌جلسه آزمایش‌های فنی توسط مشاور"
+                            className="w-full px-3 py-2 bg-[#faf8f4] focus:bg-white rounded-xl font-bold text-xs border border-[#e5ded0] focus:border-amber-500 outline-none h-[40px]"
+                          />
+                        </div>
+                        <div className="md:col-span-4 space-y-1">
+                          <label className="text-[10px] font-black text-stone-500 block">
+                            تاریخ هدف تحویل مایلستون
+                          </label>
+                          <ShamsiDatePicker
+                            value={(variationNewItem as any).targetDate || ""}
+                            onChange={(val) =>
+                              setVariationNewItem({
+                                ...variationNewItem,
+                                targetDate: val,
+                              })
+                            }
+                            inputClassName="!p-2 !bg-[#faf8f4] focus:!bg-white !rounded-xl !font-bold !text-xs outline-none !border !border-[#e5ded0] focus:!border-amber-500 !text-center !h-[40px]"
+                            placeholder="۱۴۰۴/۰۶/۳۰"
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   {/* Real-time Weight Balance Indicator for Breakdown Contracts */}
@@ -35116,22 +36452,90 @@ export default function TechnicalOffice() {
                                             title={item.description}
                                           >
                                             {canEditNewRowMeta ? (
-                                              <input
-                                                type="text"
-                                                value={item.description || ""}
-                                                onChange={(e) =>
-                                                  updateVariationItem(item.code, "description", e.target.value)
-                                                }
-                                                placeholder="شرح ردیف جدید..."
-                                                className="w-full py-1 px-2 rounded-lg bg-white border border-emerald-400 text-[11px] font-bold text-stone-900 outline-none focus:ring-2 focus:ring-emerald-300"
-                                              />
+                                              <div className="w-full space-y-1">
+                                                <input
+                                                  type="text"
+                                                  value={item.description || ""}
+                                                  onChange={(e) =>
+                                                    updateVariationItem(item.code, "description", e.target.value)
+                                                  }
+                                                  placeholder="شرح ردیف جدید..."
+                                                  className="w-full py-1 px-2 rounded-lg bg-white border border-emerald-400 text-[11px] font-bold text-stone-900 outline-none focus:ring-2 focus:ring-emerald-300"
+                                                />
+                                                {currentProject?.contractType === "COST_PLUS" && (
+                                                  <div className="flex flex-wrap items-center gap-1.5 text-[9px] font-bold">
+                                                    {item.isFeeExempt ? (
+                                                      <span className="px-1.5 py-0.2 rounded bg-sky-50 text-sky-700 border border-sky-200">
+                                                        معاف از حق‌الزحمه (۰٪)
+                                                      </span>
+                                                    ) : (
+                                                      <span className="px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-mono tabular-nums">
+                                                        حق‌الزحمه: {Number(((item.mult || 1) - 1) * 100).toFixed(1)}٪
+                                                      </span>
+                                                    )}
+                                                  </div>
+                                                )}
+                                                {currentProject?.contractType === "LUMP_SUM" &&
+                                                  (item.milestoneCondition || item.targetDate) && (
+                                                    <div className="flex flex-wrap items-center gap-1.5 text-[9px] font-bold text-amber-800">
+                                                      {item.milestoneCondition && (
+                                                        <span className="truncate max-w-[220px]">
+                                                          مایلستون: {item.milestoneCondition}
+                                                        </span>
+                                                      )}
+                                                      {item.targetDate && (
+                                                        <span className="font-mono text-stone-500">
+                                                          · تحویل: {item.targetDate}
+                                                        </span>
+                                                      )}
+                                                    </div>
+                                                  )}
+                                              </div>
                                             ) : (
-                                              <div className="leading-snug line-clamp-2">
-                                                {item.description}
-                                                {hasChildren && (
+                                              <div className="leading-snug w-full">
+                                                <div className="line-clamp-2">{item.description}</div>
+                                                {hasChildren ? (
                                                   <span className="block text-[9px] font-bold text-stone-400">
                                                     سرفصل تجمیعی
                                                   </span>
+                                                ) : (
+                                                  <>
+                                                    {currentProject?.contractType === "COST_PLUS" && (
+                                                      <div className="flex flex-wrap items-center gap-1 mt-0.5 text-[9px] font-bold">
+                                                        {item.isFeeExempt ? (
+                                                          <span className="px-1.5 py-0.2 rounded bg-sky-50 text-sky-700 border border-sky-200">
+                                                            معاف از حق‌الزحمه
+                                                          </span>
+                                                        ) : (
+                                                          <span className="px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-mono tabular-nums">
+                                                            دستمزد: {Number(((item.mult || 1) - 1) * 100).toFixed(1)}٪
+                                                          </span>
+                                                        )}
+                                                      </div>
+                                                    )}
+                                                    {currentProject?.contractType === "LUMP_SUM" &&
+                                                      (item.milestoneCondition ||
+                                                        item.targetDate ||
+                                                        Math.abs((item.mult || 1) - 1) > 0.0001) && (
+                                                        <div className="flex flex-wrap items-center gap-1 mt-0.5 text-[9px] font-bold">
+                                                          {item.milestoneCondition && (
+                                                            <span className="text-amber-700 truncate max-w-[190px]">
+                                                              شرط: {item.milestoneCondition}
+                                                            </span>
+                                                          )}
+                                                          {item.targetDate && (
+                                                            <span className="font-mono text-stone-500">
+                                                              {item.milestoneCondition ? "· " : ""}تحویل: {item.targetDate}
+                                                            </span>
+                                                          )}
+                                                          {Math.abs((item.mult || 1) - 1) > 0.0001 && (
+                                                            <span className="px-1 py-0.2 rounded bg-amber-50 text-amber-800 border border-amber-200 font-mono tabular-nums">
+                                                              ×{Number(item.mult || 1).toFixed(2)}
+                                                            </span>
+                                                          )}
+                                                        </div>
+                                                      )}
+                                                  </>
                                                 )}
                                               </div>
                                             )}
@@ -35735,16 +37139,16 @@ export default function TechnicalOffice() {
 
                         {/* Section 4: Live Financial Cover Sheet (Breakdown Ceiling Summary OR Fehrest Baha Article 29) */}
                         {isCBS && (() => {
-                          const maxCeiling = Number(
-                            (currentProject as any)?.cbsTerms?.maxVariationCeilingPercent ??
-                              (currentProject as any)?.lumpSumTerms?.maxVariationCeilingPercent ??
-                              (currentProject as any)?.costPlusTerms?.maxVariationCeilingPercent ??
-                              25,
-                          );
-                          const isOverCeiling =
-                            Math.abs(liveBd.netPctOfContract) > maxCeiling ||
-                            liveBd.additionPctOfContract > maxCeiling ||
-                            liveBd.reductionPctOfContract > maxCeiling;
+                          const isCostPlusVo = currentProject?.contractType === "COST_PLUS";
+                          const isLumpSumVo = currentProject?.contractType === "LUMP_SUM";
+                          const isCeilingAmendModal =
+                            String(variationForm.variationType || "").trim().toUpperCase() === "CEILING_AMENDMENT";
+                          const maxCeiling = resolveContractVariationCeilingPercent(currentProject);
+                          const effectiveGmpForVo = isCostPlusVo ? resolveEffectiveGmpCeiling(currentProject) : 0;
+                          const gmpDeltaModal = isCostPlusVo && isCeilingAmendModal
+                            ? Math.round(Number((variationForm as any).gmpCeilingDelta || 0))
+                            : 0;
+                          const effectiveGmpAfterVo = Math.max(0, effectiveGmpForVo + gmpDeltaModal);
 
                           const baseInitialBudget =
                             Number(currentProject?.initialBudget || 0) ||
@@ -35753,13 +37157,32 @@ export default function TechnicalOffice() {
                             .filter(
                               (r) =>
                                 r.status === "APPROVED" &&
-                                (!editingId || r.sourceVariationId !== editingId),
+                                String(r.type || "").toUpperCase() !== "PRICE_ADJUSTMENT" &&
+                                (!editingId || (r.sourceVariationId !== editingId && r.id !== `rev_vo_${editingId}`)),
                             )
                             .reduce((s, r) => s + Number(r.amountDifference || 0), 0);
-                          const projectedContractTotal =
-                            baseInitialBudget +
-                            priorApprovedRevsDelta +
-                            Math.round(liveBd.netDiffWithCoeff);
+                          const currentVoWeightedDelta =
+                            Math.round(liveBd.netDiffWithCoeff) !== 0
+                              ? Math.round(liveBd.netDiffWithCoeff)
+                              : gmpDeltaModal;
+                          const cumulativeNetDelta = priorApprovedRevsDelta + currentVoWeightedDelta;
+                          const cumulativeNetPct =
+                            baseInitialBudget > 0 ? (cumulativeNetDelta / baseInitialBudget) * 100 : 0;
+                          const projectedContractTotal = baseInitialBudget + cumulativeNetDelta;
+
+                          const isOverCeiling = isCostPlusVo
+                            ? !isCeilingAmendModal &&
+                              effectiveGmpForVo > 0 &&
+                              Math.round(liveBd.totalEffWithCoeff) > effectiveGmpForVo
+                            : !isCeilingAmendModal &&
+                              maxCeiling > 0 &&
+                              (Math.abs(cumulativeNetPct) > maxCeiling ||
+                                liveBd.additionPctOfContract > maxCeiling ||
+                                liveBd.reductionPctOfContract > maxCeiling);
+
+                          const lumpVarCoeff = isLumpSumVo
+                            ? resolveLumpSumVariationEffectiveCoeff(currentProject)
+                            : 1;
 
                           return (
                             <div className="bg-white rounded-3xl border border-[#e5ded0] shadow-sm overflow-hidden">
@@ -35770,10 +37193,14 @@ export default function TechnicalOffice() {
                                   </div>
                                   <div>
                                     <h4 className="text-sm font-black text-stone-900">
-                                      ۴. پیش‌نمایش زنده مالی تغییر مقادیر پیمان و کنترل سقف قرارداد
+                                      ۴. پیش‌نمایش زنده مالی تغییر مقادیر پیمان و کنترل تجمعی سقف قرارداد
                                     </h4>
                                     <p className="text-[11px] font-bold text-stone-500 mt-0.5">
-                                      زنجیره مالی مبلغ اولیه، الحاقیه‌های مصوب قبلی، اثر سند فعلی و مبلغ روزآمد پیمان (ملاک: {activeRoleLabel})
+                                      زنجیره مالی مبلغ اولیه، الحاقیه‌های مصوب قبلی، اثر سند فعلی و مبلغ روزآمد پیمان (ملاک: {activeRoleLabel}
+                                      {isLumpSumVo && Math.abs(lumpVarCoeff - 1) > 0.0001
+                                        ? ` · ضریب تغییرات سرجمع: ${lumpVarCoeff}`
+                                        : ""}
+                                      )
                                     </p>
                                   </div>
                                 </div>
@@ -35781,12 +37208,24 @@ export default function TechnicalOffice() {
                                   className={`px-3 py-1.5 rounded-xl text-[11px] font-black border font-mono tabular-nums ${
                                     isOverCeiling
                                       ? "bg-rose-50 text-rose-700 border-rose-200"
-                                      : "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                      : isCeilingAmendModal
+                                        ? "bg-amber-50 text-amber-900 border-amber-300"
+                                        : "bg-emerald-50 text-emerald-700 border-emerald-200"
                                   }`}
                                 >
-                                  {isOverCeiling
-                                    ? `عبور از سقف مجاز (±${maxCeiling}٪ پیمان)`
-                                    : `منطبق با سقف مجاز (±${maxCeiling}٪ پیمان)`}
+                                  {isCostPlusVo
+                                    ? isCeilingAmendModal
+                                      ? `اصلاح سقف GMP (${gmpDeltaModal >= 0 ? "+" : ""}${gmpDeltaModal.toLocaleString("fa-IR")})`
+                                      : effectiveGmpForVo > 0
+                                        ? isOverCeiling
+                                          ? "عبور از سقف تضمین‌شده (GMP)"
+                                          : "منطبق با سقف تضمین‌شده (GMP)"
+                                        : "مدیریت پیمان (بدون سقف GMP)"
+                                    : isCeilingAmendModal
+                                      ? "الحاقیه اصلاح سقف قرارداد"
+                                      : isOverCeiling
+                                        ? `عبور تجمعی از سقف مجاز (±${maxCeiling}٪ پیمان)`
+                                        : `منطبق با سقف تجمعی مجاز (±${maxCeiling}٪ پیمان)`}
                                 </span>
                               </div>
 
@@ -35794,16 +37233,21 @@ export default function TechnicalOffice() {
                                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                                   <div className="p-4 rounded-2xl bg-[#faf8f4] border border-[#e5ded0]">
                                     <span className="text-[10px] font-black text-stone-500 block">
-                                      مبلغ اولیه پیمان (ثابت)
+                                      {isCostPlusVo && effectiveGmpForVo > 0
+                                        ? "سقف تضمین‌شده فعلی (GMP)"
+                                        : "مبلغ اولیه پیمان (ثابت)"}
                                     </span>
                                     <div className="text-base font-black font-mono tabular-nums text-stone-900 mt-1">
-                                      {baseInitialBudget.toLocaleString("fa-IR")}{" "}
+                                      {(isCostPlusVo && effectiveGmpForVo > 0
+                                        ? effectiveGmpForVo
+                                        : baseInitialBudget
+                                      ).toLocaleString("fa-IR")}{" "}
                                       <span className="text-[10px] font-sans text-stone-400">{currUnit}</span>
                                     </div>
                                     <span className="text-[10px] font-bold text-stone-400 mt-1 block font-mono tabular-nums">
-                                      الحاقیه‌های مصوب قبلی:{" "}
-                                      {priorApprovedRevsDelta > 0 ? "+" : ""}
-                                      {priorApprovedRevsDelta.toLocaleString("fa-IR")}
+                                      {isCostPlusVo && isCeilingAmendModal
+                                        ? `سقف جدید GMP: ${effectiveGmpAfterVo.toLocaleString("fa-IR")}`
+                                        : `الحاقیه‌های مصوب قبلی: ${priorApprovedRevsDelta > 0 ? "+" : ""}${priorApprovedRevsDelta.toLocaleString("fa-IR")}`}
                                     </span>
                                   </div>
 
@@ -35836,21 +37280,26 @@ export default function TechnicalOffice() {
                                   <div className="p-4 rounded-2xl bg-amber-50/60 border border-amber-200/90">
                                     <div className="flex items-center justify-between">
                                       <span className="text-[10px] font-black text-amber-900">
-                                        مبلغ روزآمد پیمان
+                                        {isCostPlusVo
+                                          ? "جمع تعهدات پیش‌بینی‌شده (با دستمزد)"
+                                          : "مبلغ روزآمد تجمعی پیمان"}
                                       </span>
                                       <span className="text-[10px] font-mono tabular-nums font-black text-amber-800 bg-white px-1.5 py-0.5 rounded border border-amber-200">
-                                        {liveBd.netPctOfContract > 0 ? "+" : ""}
-                                        {liveBd.netPctOfContract.toFixed(2)}٪
+                                        {cumulativeNetPct > 0 ? "+" : ""}
+                                        {cumulativeNetPct.toFixed(2)}٪ تجمعی
                                       </span>
                                     </div>
                                     <div className="text-base font-black font-mono tabular-nums text-stone-900 mt-1">
-                                      {projectedContractTotal.toLocaleString("fa-IR")}{" "}
+                                      {(isCostPlusVo
+                                        ? Math.round(liveBd.totalEffWithCoeff)
+                                        : projectedContractTotal
+                                      ).toLocaleString("fa-IR")}{" "}
                                       <span className="text-[10px] font-sans text-stone-500">{currUnit}</span>
                                     </div>
                                     <span className="text-[10px] font-bold text-stone-600 mt-1 block font-mono tabular-nums">
                                       اثر خالص سند فعلی:{" "}
-                                      {liveBd.netDiffWithCoeff > 0 ? "+" : ""}
-                                      {Math.round(liveBd.netDiffWithCoeff).toLocaleString("fa-IR")} {currUnit}
+                                      {currentVoWeightedDelta > 0 ? "+" : ""}
+                                      {currentVoWeightedDelta.toLocaleString("fa-IR")} {currUnit}
                                     </span>
                                   </div>
                                 </div>
@@ -36715,14 +38164,22 @@ export default function TechnicalOffice() {
                 </div>
                 <div>
                   <h3 className="text-base font-black">
-                    {isBreakdownContract
-                      ? "ساختار شکست قرارداد (CBS) — انتخاب بسته‌های کاری جهت درج در صورت‌جلسه"
-                      : "دفترچه‌های فهرست‌بهای ثبت‌شده در قرارداد (انتخاب آیتم جهت درج در ریزمتره صورت‌جلسه)"}
+                    {currentProject?.contractType === "LUMP_SUM"
+                      ? "مراحل پرداخت قرارداد سرجمع (Lump Sum) — انتخاب مایلستون‌ها جهت درج در صورت‌جلسه"
+                      : currentProject?.contractType === "COST_PLUS"
+                        ? "سرفصل‌های هزینه قرارداد مدیریت پیمان (Cost-Plus) — انتخاب ردیف جهت درج در صورت‌جلسه"
+                        : isBreakdownContract
+                          ? "ساختار شکست قرارداد (CBS) — انتخاب بسته‌های کاری جهت درج در صورت‌جلسه"
+                          : "دفترچه‌های فهرست‌بهای ثبت‌شده در قرارداد (انتخاب آیتم جهت درج در ریزمتره صورت‌جلسه)"}
                   </h3>
                   <p className="text-[11px] text-stone-400 font-bold mt-0.5">
-                    {isBreakdownContract
-                      ? "بسته‌های کاری مورد نظر را از ساختار شکست مصوب انتخاب کرده و درصد پیشرفت / کارکرد را به صورت تکی یا گروهی به صورت‌جلسه اضافه نمایید"
-                      : "فهرست‌بهای مورد نظر را انتخاب کرده و ردیف‌های اجرایی را به صورت تکی یا گروهی به جدول ریزمتره این صورت‌جلسه اضافه نمایید"}
+                    {currentProject?.contractType === "LUMP_SUM"
+                      ? "مراحل پرداخت و شروط تحقق مایلستون‌های مصوب سرجمع را انتخاب کرده و درصد پیشرفت را به صورت تکی یا گروهی به صورت‌جلسه اضافه نمایید"
+                      : currentProject?.contractType === "COST_PLUS"
+                        ? "سرفصل‌های هزینه مستقیم (به‌همراه نرخ حق‌الزحمه یا معافیت هر ردیف) را انتخاب کرده و به جدول صورت‌جلسه اضافه نمایید"
+                        : isBreakdownContract
+                          ? "بسته‌های کاری مورد نظر را از ساختار شکست مصوب انتخاب کرده و درصد پیشرفت / کارکرد را به صورت تکی یا گروهی به صورت‌جلسه اضافه نمایید"
+                          : "فهرست‌بهای مورد نظر را انتخاب کرده و ردیف‌های اجرایی را به صورت تکی یا گروهی به جدول ریزمتره این صورت‌جلسه اضافه نمایید"}
                   </p>
                 </div>
               </div>
@@ -37446,7 +38903,12 @@ export default function TechnicalOffice() {
                               isUnbudgetedBasePriceListAllowed(currentProject);
                             const mult = getMultipliers(catItem.code, "NORMAL", 1, {
                               isUnbudgetedBasePriceListItem: isUnbudgetedAllowedBase,
+                              priceListId: catItem.bookId,
+                              cbsNodeId: catItem.cbsPkg?.id,
                             });
+                            const isCpCatalog = currentProject?.contractType === "COST_PLUS";
+                            const isLsCatalog = currentProject?.contractType === "LUMP_SUM";
+                            const catFeePct = Number(((mult.total - 1) * 100).toFixed(2));
                             const inMinutePartCount = minInlineMetres.filter(
                               (m) =>
                                 (catItem.cbsPkg && (m as any).cbsNodeId === catItem.cbsPkg.id) ||
@@ -37529,10 +38991,31 @@ export default function TechnicalOffice() {
                                   <p className="font-bold text-stone-800 leading-relaxed">
                                     {catItem.description}
                                   </p>
-                                  <div className="flex items-center gap-2 mt-1">
+                                  <div className="flex items-center flex-wrap gap-1.5 mt-1">
                                     <span className="text-[10px] text-stone-500 font-bold bg-stone-100 px-2 py-0.5 rounded">
                                       {catItem.bookTitle}
                                     </span>
+                                    {isCpCatalog && catItem.cbsPkg && (
+                                      catItem.cbsPkg.isFeeExempt || catFeePct <= 0.001 ? (
+                                        <span className="text-[9px] font-black text-teal-800 bg-teal-50 border border-teal-200 px-1.5 py-0.5 rounded">
+                                          معاف از حق‌الزحمه (۰٪)
+                                        </span>
+                                      ) : (
+                                        <span className="text-[9px] font-black text-indigo-800 bg-indigo-50 border border-indigo-200 px-1.5 py-0.5 rounded">
+                                          حق‌الزحمه {catFeePct.toLocaleString("fa-IR")}٪
+                                        </span>
+                                      )
+                                    )}
+                                    {isLsCatalog && catItem.cbsPkg?.milestoneCondition && (
+                                      <span className="text-[9px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded">
+                                        شرط تحقق: {catItem.cbsPkg.milestoneCondition}
+                                      </span>
+                                    )}
+                                    {isLsCatalog && catItem.cbsPkg?.targetDate && (
+                                      <span className="text-[9px] font-mono text-stone-600 bg-stone-100 px-1.5 py-0.5 rounded">
+                                        موعد: {catItem.cbsPkg.targetDate}
+                                      </span>
+                                    )}
                                     {alreadyInMinute && (
                                       <span className="text-[9px] font-black text-emerald-700">
                                         ✓ درج‌شده در همین صورت‌جلسه ({inMinutePartCount.toLocaleString("fa-IR")} بخش)
@@ -37551,10 +39034,24 @@ export default function TechnicalOffice() {
 
                                 <td className="py-2.5 px-3 text-center border-l border-[#ece5d8]/50">
                                   <span
-                                    className="font-mono tabular-nums font-bold text-amber-800 bg-amber-50 px-2 py-0.5 rounded border border-amber-200 text-[11px]"
-                                    title={`ضریب فصل ${catItem.chapterCode}: ${mult.chapterCoeff.toFixed(2)}`}
+                                    className={`font-mono tabular-nums font-bold px-2 py-0.5 rounded border text-[11px] ${
+                                      isCpCatalog && (catItem.cbsPkg?.isFeeExempt || catFeePct <= 0.001)
+                                        ? "text-teal-800 bg-teal-50 border-teal-200"
+                                        : "text-amber-800 bg-amber-50 border-amber-200"
+                                    }`}
+                                    title={
+                                      isCpCatalog
+                                        ? catItem.cbsPkg?.isFeeExempt || catFeePct <= 0.001
+                                          ? "سرفصل معاف از حق‌الزحمه مدیریت پیمان"
+                                          : `حق‌الزحمه مدیریت پیمان: ${catFeePct}٪`
+                                        : `ضریب فصل ${catItem.chapterCode}: ${mult.chapterCoeff.toFixed(2)}`
+                                    }
                                   >
-                                    {mult.total.toFixed(4)}
+                                    {isCpCatalog
+                                      ? catItem.cbsPkg?.isFeeExempt || catFeePct <= 0.001
+                                        ? "۰٪ معاف"
+                                        : `+${catFeePct}٪`
+                                      : mult.total.toFixed(4)}
                                   </span>
                                 </td>
 
@@ -39423,6 +40920,7 @@ export default function TechnicalOffice() {
                   getStatementItems={getStatementItems}
                   getStmtFinancialBreakdown={getStmtFinancialBreakdown}
                   renderStatementReportHeader={renderStatementReportHeader}
+                  cbsNodes={cbsNodes}
                 />
               )}
 
@@ -39432,6 +40930,7 @@ export default function TechnicalOffice() {
                   currentProject={currentProject}
                   getStatementItems={getStatementItems}
                   renderStatementReportHeader={renderStatementReportHeader}
+                  cbsNodes={cbsNodes}
                 />
               )}
 

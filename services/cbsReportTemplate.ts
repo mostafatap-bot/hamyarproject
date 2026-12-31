@@ -11,10 +11,31 @@ import {
   resolveAggregatedSignatories,
 } from './officialReportTemplate';
 
+import {
+  computeCostPlusBaselineSummary,
+  normalizeCbsCode,
+  resolveCostPlusNodeFeeInfo,
+} from '../utils/cbsSync';
+import { calculateShamsiDayDiff } from '../utils/dateUtils';
+
+export const sanitizeExcelCell = (value: unknown): string | number => {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : 0;
+  }
+  if (value === null || value === undefined) return '';
+  const str = String(value);
+  if (/^[\t\r]*[=+\-@]/.test(str)) {
+    return `'${str}`;
+  }
+  return str;
+};
+
 export interface CbsReportNode {
   id: string;
   projectId?: string;
   code: string;
+  wbsCode?: string;
+  targetDate?: string;
   title: string;
   description?: string;
   parentId: string | null;
@@ -22,10 +43,15 @@ export interface CbsReportNode {
   unit?: string;
   weightPercent?: number;
   budget?: number;
+  directCostAmount?: number;
   quantity?: number;
   unitPrice?: number;
   milestoneCondition?: string;
   costPlusFeePercent?: number;
+  isFeeExempt?: boolean;
+  costCategory?: string;
+  costPlusCategory?: string;
+  costPlusBudgetMode?: 'DIRECT_COST' | 'FEE_INCLUSIVE';
 }
 
 export interface CbsReportStatementValue {
@@ -306,7 +332,7 @@ export const computeCbsDeductionsFromProject = (
     ? Number(
         (project as any)?.costPlusTerms?.baseManagementFeePercent ??
           (project as any)?.costPlusTerms?.managementFeePercent ??
-          12,
+          0,
       )
     : 0;
 
@@ -325,6 +351,13 @@ export const computeCbsDeductionsFromProject = (
   const effectivePeriodGross = periodGross + managementFeeAmount;
   const effectivePrevGross = prevGross + prevManagementFeeAmount;
   const cumulativeGross = effectivePrevGross + effectivePeriodGross;
+
+  const deductionsOnFeeOnly = Boolean(
+    isCostPlus && (project as any)?.costPlusTerms?.deductionsOnFeeOnly,
+  );
+  const dedBasisPeriod = deductionsOnFeeOnly ? managementFeeAmount : effectivePeriodGross;
+  const dedBasisPrev = deductionsOnFeeOnly ? prevManagementFeeAmount : effectivePrevGross;
+  const dedBasisCum = dedBasisPrev + dedBasisPeriod;
 
   const performanceBondPercent =
     project?.goodPerformanceRetentionPercent !== undefined
@@ -359,8 +392,8 @@ export const computeCbsDeductionsFromProject = (
       ),
   );
 
-  const rawPrevAdvance = applyDedFlag ? Math.round((effectivePrevGross * advancePercent) / 100) : 0;
-  const rawCumAdvance = applyDedFlag ? Math.round((cumulativeGross * advancePercent) / 100) : 0;
+  const rawPrevAdvance = applyDedFlag ? Math.round((dedBasisPrev * advancePercent) / 100) : 0;
+  const rawCumAdvance = applyDedFlag ? Math.round((dedBasisCum * advancePercent) / 100) : 0;
   const cappedPrevAdvance =
     totalAdvanceGranted > 0 ? Math.min(totalAdvanceGranted, rawPrevAdvance) : rawPrevAdvance;
   const cumAdvanceAmortization =
@@ -370,26 +403,26 @@ export const computeCbsDeductionsFromProject = (
     : 0;
 
   const performanceBond = applyDedFlag
-    ? Math.round((effectivePeriodGross * performanceBondPercent) / 100)
+    ? Math.round((dedBasisPeriod * performanceBondPercent) / 100)
     : 0;
-  const insurance = applyDedFlag ? Math.round((effectivePeriodGross * insurancePercent) / 100) : 0;
+  const insurance = applyDedFlag ? Math.round((dedBasisPeriod * insurancePercent) / 100) : 0;
   const withholdingTax = applyDedFlag
-    ? Math.round((effectivePeriodGross * withholdingTaxPercent) / 100)
+    ? Math.round((dedBasisPeriod * withholdingTaxPercent) / 100)
     : 0;
   const totalDeductions = performanceBond + insurance + withholdingTax + advanceAmortization;
-  const vatAmount = applyVatFlag ? Math.round((effectivePeriodGross * vatPercent) / 100) : 0;
+  const vatAmount = applyVatFlag ? Math.round((dedBasisPeriod * vatPercent) / 100) : 0;
   const netPayable = Math.round(effectivePeriodGross - totalDeductions + vatAmount);
 
   const cumPerformanceBond = applyDedFlag
-    ? Math.round((cumulativeGross * performanceBondPercent) / 100)
+    ? Math.round((dedBasisCum * performanceBondPercent) / 100)
     : 0;
-  const cumInsurance = applyDedFlag ? Math.round((cumulativeGross * insurancePercent) / 100) : 0;
+  const cumInsurance = applyDedFlag ? Math.round((dedBasisCum * insurancePercent) / 100) : 0;
   const cumWithholdingTax = applyDedFlag
-    ? Math.round((cumulativeGross * withholdingTaxPercent) / 100)
+    ? Math.round((dedBasisCum * withholdingTaxPercent) / 100)
     : 0;
   const cumTotalDeductions =
     cumPerformanceBond + cumInsurance + cumWithholdingTax + cumAdvanceAmortization;
-  const cumVatAmount = applyVatFlag ? Math.round((cumulativeGross * vatPercent) / 100) : 0;
+  const cumVatAmount = applyVatFlag ? Math.round((dedBasisCum * vatPercent) / 100) : 0;
   const cumNetPayable = Math.round(cumulativeGross - cumTotalDeductions + cumVatAmount);
   const remainingAdvanceBalance = Math.max(0, totalAdvanceGranted - cumAdvanceAmortization);
 
@@ -450,32 +483,64 @@ export const computeCbsStatementReportBreakdown = (
     );
   });
 
+  const isCostPlusProj = project?.contractType === 'COST_PLUS';
+  const maxCumPctPerNode = isCostPlusProj ? 500 : 125;
   const defaultFeePct = Number(
     (project as any)?.costPlusTerms?.baseManagementFeePercent ??
       (project as any)?.costPlusTerms?.managementFeePercent ??
-      12,
+      0,
+  );
+
+  // H4: Normalize Cost-Plus FEE_INCLUSIVE / directCostAmount / legacy fee-inclusive budgets
+  const leafNodesOnly = nodes.filter((n) => (childrenMap.get(n.id) || []).length === 0);
+  const rawLeafBudgetSum = leafNodesOnly.reduce(
+    (s, n) => s + (rollups[n.id]?.budget ?? Number(n.budget || 0)),
+    0,
+  );
+  const isLegacyFeeInclusiveNodes = Boolean(
+    isCostPlusProj &&
+      leafNodesOnly.length > 0 &&
+      leafNodesOnly.every((n) => !n.costPlusBudgetMode && n.directCostAmount === undefined) &&
+      Number(project?.baseBudget || 0) > 0 &&
+      Number(project?.initialBudget || 0) > Number(project?.baseBudget || 0) &&
+      Math.abs(rawLeafBudgetSum - Number(project?.initialBudget || 0)) <=
+        Math.max(1000, Number(project?.initialBudget || 0) * 0.005),
   );
 
   const nodeMetricMap = new Map<string, CbsTreeNodeComputed>();
 
   const calcNode = (node: CbsReportNode, depth: number): CbsTreeNodeComputed => {
     const ch = childrenMap.get(node.id) || [];
-    const budget = rollups[node.id]?.budget ?? Number(node.budget || 0);
+    const rawBudget = rollups[node.id]?.budget ?? Number(node.budget || 0);
     const weightPercent = rollups[node.id]?.weightPercent ?? Number(node.weightPercent || 0);
-    const feePercent =
-      node.costPlusFeePercent !== undefined ? Number(node.costPlusFeePercent) : defaultFeePct;
+    const feePercent = isCostPlusProj
+      ? resolveCostPlusNodeFeeInfo(node, project, undefined, rawBudget).feePercent
+      : node.costPlusFeePercent !== undefined
+        ? Number(node.costPlusFeePercent)
+        : defaultFeePct;
 
     if (ch.length === 0) {
+      const budget =
+        isCostPlusProj &&
+        node.directCostAmount !== undefined &&
+        Number.isFinite(Number(node.directCostAmount))
+          ? Math.max(0, Number(node.directCostAmount))
+          : isCostPlusProj &&
+              (node.costPlusBudgetMode === 'FEE_INCLUSIVE' || isLegacyFeeInclusiveNodes) &&
+              feePercent > 0
+            ? Math.round(rawBudget / (1 + feePercent / 100))
+            : rawBudget;
+
       let prevPct = 0;
       prevStatements.forEach((ps) => {
         const pv = (ps.values || []).find((v) => v.cbsId === node.id);
         if (pv) prevPct += Number(pv.currentProgressPercent || 0);
       });
-      prevPct = Math.min(100, Math.max(0, prevPct));
+      prevPct = Math.min(maxCumPctPerNode, Math.max(0, prevPct));
 
       const sv = (statement.values || []).find((v) => v.cbsId === node.id);
       const currPct = sv ? Number(sv.currentProgressPercent || 0) : 0;
-      const cumPct = Math.min(100, prevPct + currPct);
+      const cumPct = Math.min(maxCumPctPerNode, Math.max(0, prevPct + currPct));
 
       const contP =
         sv?.contractorProgressPercent !== undefined && sv?.contractorProgressPercent !== null
@@ -493,8 +558,7 @@ export const computeCbsStatementReportBreakdown = (
       const prevVal = Math.round((prevPct / 100) * budget);
       const currVal = Math.round((currPct / 100) * budget);
       const cumVal = Math.round((cumPct / 100) * budget);
-      const periodFeeVal =
-        project?.contractType === 'COST_PLUS' ? Math.round((currVal * feePercent) / 100) : 0;
+      const periodFeeVal = isCostPlusProj ? Math.round((currVal * feePercent) / 100) : 0;
 
       const item: CbsTreeNodeComputed = {
         node,
@@ -525,6 +589,8 @@ export const computeCbsStatementReportBreakdown = (
     }
 
     const childMetrics = ch.map((c) => calcNode(c, depth + 1));
+    const childBudgetSum = childMetrics.reduce((s, c) => s + c.budget, 0);
+    const budget = childBudgetSum > 0 ? childBudgetSum : rawBudget;
     const prevVal = childMetrics.reduce((s, c) => s + c.prevVal, 0);
     const currVal = childMetrics.reduce((s, c) => s + c.currVal, 0);
     const cumVal = childMetrics.reduce((s, c) => s + c.cumVal, 0);
@@ -535,7 +601,7 @@ export const computeCbsStatementReportBreakdown = (
 
     const prevPct = budget > 0 ? (prevVal / budget) * 100 : 0;
     const currPct = budget > 0 ? (currVal / budget) * 100 : 0;
-    const cumPct = Math.min(100, prevPct + currPct);
+    const cumPct = Math.min(maxCumPctPerNode, Math.max(0, prevPct + currPct));
 
     const item: CbsTreeNodeComputed = {
       node,
@@ -587,10 +653,33 @@ export const computeCbsStatementReportBreakdown = (
 
   let periodFeeSum = 0;
   let prevFeeSum = 0;
-  leaves.forEach((l) => {
-    periodFeeSum += (l.currVal * l.feePercent) / 100;
-    prevFeeSum += (l.prevVal * l.feePercent) / 100;
-  });
+  if (isCostPlusProj) {
+    leaves.forEach((l) => {
+      periodFeeSum += (l.currVal * l.feePercent) / 100;
+      prevFeeSum += (l.prevVal * l.feePercent) / 100;
+    });
+
+    const cpTerms: any = (project as any)?.costPlusTerms || {};
+    if (cpTerms.feeModel === 'FIXED_FEE_PLUS_PERCENT' && Number(cpTerms.fixedMonthlyFeeAmount || 0) > 0) {
+      const monthlyFee = Math.max(0, Number(cpTerms.fixedMonthlyFeeAmount || 0));
+      const computeFixedFeeForStmt = (st: any, hasActivity: boolean): number => {
+        const sStart = String(st?.startDate || st?.periodStartDate || st?.periodStart || '').trim();
+        const sEnd = String(st?.endDate || st?.periodEndDate || st?.periodEnd || '').trim();
+        if (sStart && sEnd) {
+          const days = calculateShamsiDayDiff(sStart, sEnd);
+          if (Number.isFinite(days) && days > 0) {
+            return Math.round(monthlyFee * Math.min(60, days / 30));
+          }
+        }
+        return hasActivity ? Math.round(monthlyFee) : 0;
+      };
+      periodFeeSum += computeFixedFeeForStmt(statement, periodGross !== 0);
+      prevStatements.forEach((ps) => {
+        const psHasAct = (ps.values || []).some((v) => Number(v.currentProgressPercent || 0) !== 0);
+        prevFeeSum += computeFixedFeeForStmt(ps, psHasAct);
+      });
+    }
+  }
 
   const baseDeductions = computeCbsDeductionsFromProject(
     project,
@@ -720,7 +809,7 @@ export const computeCbsStatementReportBreakdown = (
       periodAmount: rm?.currVal || 0,
       cumAmount: cumAmt,
       remainingAmount: Math.max(0, budget - cumAmt),
-      cumPct: budget > 0 ? Math.min(100, (cumAmt / budget) * 100) : 0,
+      cumPct: budget > 0 ? (cumAmt / budget) * 100 : 0,
       leafCount: rLeaves.length,
     };
   });
@@ -748,6 +837,60 @@ const renderContractInfoGridHtml = (
 ) => {
   const currency = project?.currency || 'ریال';
   const meta = getContractTypeMeta(project?.contractType);
+  const isLumpSum = project?.contractType === 'LUMP_SUM';
+  const isCostPlus = project?.contractType === 'COST_PLUS';
+  const lsTerms = project?.lumpSumTerms;
+  const cpTerms = project?.costPlusTerms;
+
+  let contractTermsHtml = '';
+  if (isLumpSum && lsTerms) {
+    const valBasis =
+      lsTerms.variationValuationBasis === 'CONTRACT_BREAKDOWN'
+        ? 'آنالیز و تفکیک پیمان'
+        : lsTerms.variationValuationBasis === 'AGREED_INVOICE'
+          ? 'توافق‌نامه و فاکتور'
+          : 'فهرست‌بهای مبنا';
+    const adjLabel =
+      lsTerms.adjustmentType === 'INDEX_BASED'
+        ? 'تعدیل شاخصی'
+        : lsTerms.adjustmentType === 'FORMULA_BASED'
+          ? 'تعدیل فرمولی'
+          : 'مقطوع (بدون تعدیل)';
+    contractTermsHtml = `
+      <div class="meta-strip-cell"><strong>مبنای ارزیابی تغییرات:</strong> ${escapeHtml(valBasis)}${lsTerms.variationReferencePriceList ? ` (${escapeHtml(lsTerms.variationReferencePriceList)})` : ''}</div>
+      <div class="meta-strip-cell"><strong>سقف مجاز تغییرات:</strong> ±${formatFaNumber(lsTerms.maxVariationCeilingPercent ?? 10)}٪ · ضریب ${formatFaNumber(lsTerms.variationCoefficient ?? 1)} (${formatFaNumber(lsTerms.variationPlusMinusPercent ?? 0)}٪)</div>
+      <div class="meta-strip-cell"><strong>وضعیت تعدیل:</strong> ${escapeHtml(adjLabel)}</div>
+      ${lsTerms.milestonePaymentPolicy ? `<div class="meta-strip-cell" style="grid-column: span 3;"><strong>ضابطه پرداخت مراحل:</strong> ${escapeHtml(lsTerms.milestonePaymentPolicy)}</div>` : ''}
+    `;
+  } else if (isCostPlus && cpTerms) {
+    const feeModelLabel =
+      cpTerms.feeModel === 'TIERED_BY_CATEGORY'
+        ? `طبقه‌بندی‌شده (مصالح ${cpTerms.materialsFeePercent ?? 0}٪ / دستمزد ${cpTerms.laborSubcontractorFeePercent ?? 0}٪ / ماشین‌آلات ${cpTerms.machineryEquipmentFeePercent ?? 0}٪)`
+        : cpTerms.feeModel === 'FIXED_FEE_PLUS_PERCENT'
+          ? `ثابت ماهانه (${formatFaCurrency(cpTerms.fixedMonthlyFeeAmount || 0)} ${escapeHtml(currency)}) + ${cpTerms.baseManagementFeePercent ?? 0}٪`
+          : `درصدی یکنواخت (${cpTerms.baseManagementFeePercent ?? 0}٪)`;
+    const approvedRevDelta = Array.isArray(project?.revisions)
+      ? project!.revisions
+          .filter((r: any) => !r?.status || String(r.status).toUpperCase() === 'APPROVED')
+          .reduce((s: number, r: any) => s + Number(r?.amountDifference || 0), 0)
+      : 0;
+    const rawGmp = Number(cpTerms.gmpCeiling || 0);
+    const effectiveGmp = rawGmp > 0 ? Math.max(0, Math.round(rawGmp + approvedRevDelta)) : 0;
+    const gmpText =
+      effectiveGmp > 0
+        ? `${formatFaCurrency(effectiveGmp)} ${escapeHtml(currency)}${approvedRevDelta !== 0 ? ` (با احتساب الحاقیه مصوب)` : ''}`
+        : 'بدون سقف تضمینی (GMP)';
+    const revolvingText =
+      Number(cpTerms.revolvingFundAmount || 0) > 0
+        ? `${formatFaCurrency(cpTerms.revolvingFundAmount || 0)} ${escapeHtml(currency)} (شارژ در ${formatFaNumber(cpTerms.revolvingFundReplenishPercent ?? 70)}٪)`
+        : 'ثبت نشده';
+    contractTermsHtml = `
+      <div class="meta-strip-cell"><strong>مدل حق‌الزحمه:</strong> ${escapeHtml(feeModelLabel)}</div>
+      <div class="meta-strip-cell"><strong>سقف تضمینی GMP:</strong> ${gmpText}</div>
+      <div class="meta-strip-cell"><strong>تنخواه گردان / کسور:</strong> ${revolvingText} · ${cpTerms.deductionsOnFeeOnly ? 'کسور صرفاً بر کارمزد' : 'کسور بر کل صورت‌هزینه'}</div>
+    `;
+  }
+
   return `
     <div class="meta-strip">
       <div class="meta-strip-cell"><strong>کارفرما:</strong> ${escapeHtml(project?.employerName || '---')}</div>
@@ -760,6 +903,7 @@ const renderContractInfoGridHtml = (
           ? `<div class="meta-strip-cell"><strong>دوره کارکرد:</strong> ${escapeHtml(statement.startDate || statement.date)} الی ${escapeHtml(statement.endDate || statement.date)}</div>`
           : `<div class="meta-strip-cell"><strong>شماره پیمان:</strong> ${escapeHtml(project?.contractNumber || '---')}</div>`
       }
+      ${contractTermsHtml}
     </div>
   `;
 };
@@ -1238,10 +1382,10 @@ export const exportCbsStatementReportXlsx = ({
       const bd = computeCbsStatementReportBreakdown(s, sorted, nodes, project);
       return {
         'ردیف': i + 1,
-        'شماره': s.number,
-        'نوع': getStatementTypeLabel(s.statementType),
-        'بازه': `${s.startDate || s.date} الی ${s.endDate || s.date}`,
-        'شرح': s.description || '',
+        'شماره': sanitizeExcelCell(s.number),
+        'نوع': sanitizeExcelCell(getStatementTypeLabel(s.statementType)),
+        'بازه': sanitizeExcelCell(`${s.startDate || s.date} الی ${s.endDate || s.date}`),
+        'شرح': sanitizeExcelCell(s.description || ''),
         'پیشرفت دوره (%)': Number(bd.weightedPeriodPct.toFixed(2)),
         'ناخالص دوره': bd.deductions.effectivePeriodGross,
         'جمع کسورات': bd.deductions.totalDeductions,
@@ -1255,8 +1399,8 @@ export const exportCbsStatementReportXlsx = ({
     if (config.kind === 'CHAPTERS_SUMMARY') {
       const rows = bd.rootChapters.map((rc, i) => ({
         'ردیف': i + 1,
-        'کد': rc.code,
-        'عنوان سرفصل': rc.title,
+        'کد': sanitizeExcelCell(rc.code),
+        'عنوان سرفصل': sanitizeExcelCell(rc.title),
         'وزن %': rc.weightPercent,
         'مبلغ پیمان': rc.budget,
         'تجمعی قبل': rc.prevAmount,
@@ -1267,8 +1411,8 @@ export const exportCbsStatementReportXlsx = ({
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'خلاصه سرفصل ها');
     } else {
       const rows = bd.orderedNodes.map((r) => ({
-        'کد': r.node.code,
-        'شرح': r.node.title,
+        'کد': sanitizeExcelCell(r.node.code),
+        'شرح': sanitizeExcelCell(r.node.title),
         'نوع': r.isLeaf ? 'بسته اجرایی' : 'سرفصل',
         'وزن %': r.weightPercent,
         'مبلغ مبنا': r.budget,
@@ -1323,6 +1467,29 @@ export const buildOfficialCbsBaselineReportParts = ({
   }, 0);
   const realizedPct = totalBudget > 0 ? (totalEarned / totalBudget) * 100 : 0;
 
+  const approvedRevisionsDelta = Array.isArray(project?.revisions)
+    ? project!.revisions
+        .filter((r: any) => !r.status || r.status === 'APPROVED')
+        .reduce((s: number, r: any) => s + Number(r.amountDifference || 0), 0)
+    : 0;
+  const costPlusSummary = isCostPlus
+    ? computeCostPlusBaselineSummary(
+        leafNodes,
+        project,
+        undefined,
+        (n) => rollups[n.id]?.budget ?? Number(n.budget || 0),
+      )
+    : null;
+  const mappingByCode = new Map<string, any>();
+  (project?.cbsMapping || []).forEach((m) => {
+    const k = normalizeCbsCode(m.cbsCode);
+    if (k && !mappingByCode.has(k)) mappingByCode.set(k, m);
+  });
+  (project?.wbsScheduleMapping || []).forEach((m) => {
+    const k = normalizeCbsCode(m.cbsCode);
+    if (k && !mappingByCode.has(k)) mappingByCode.set(k, m);
+  });
+
   let reportTitle = 'برآورد و ساختار شکست هزینه مبنای پیمان (CBS)';
   if (isLumpSum) reportTitle = 'جدول تفکیک مبلغ پیمان و مراحل پرداخت (قرارداد سرجمع)';
   if (isCostPlus) reportTitle = 'ساختار مراکز هزینه هدف و حق‌الزحمه (قرارداد مدیریت پیمان)';
@@ -1342,25 +1509,104 @@ export const buildOfficialCbsBaselineReportParts = ({
         : sourceNodes;
 
   const totalEtc = Math.max(0, totalBudget - totalEarned);
+  const isFilteredScope = config.scopeMode === 'ACTIVE_FILTERS' && config.kind !== 'ROOT_CHAPTERS';
+  const renderedIds = new Set(rowsToRender.map((r) => r.id));
+  const topRenderedRows = rowsToRender.filter((r) => !r.parentId || !renderedIds.has(r.parentId));
+  const renderedBudgetSum = isFilteredScope
+    ? topRenderedRows.reduce((s, n) => s + (rollups[n.id]?.budget ?? Number(n.budget || 0)), 0)
+    : totalBudget;
+  const renderedWeightSum = isFilteredScope
+    ? Number(
+        topRenderedRows
+          .reduce((s, n) => s + (rollups[n.id]?.weightPercent ?? Number(n.weightPercent || 0)), 0)
+          .toFixed(2),
+      )
+    : 100;
+  const renderedEarnedSum = isFilteredScope
+    ? topRenderedRows.reduce((s, n) => {
+        const b = rollups[n.id]?.budget ?? Number(n.budget || 0);
+        const p = getRealizedPct(n.id);
+        return s + Math.round((b * p) / 100);
+      }, 0)
+    : totalEarned;
+  const renderedEtcSum = Math.max(0, renderedBudgetSum - renderedEarnedSum);
+  const renderedRealizedPct = renderedBudgetSum > 0 ? (renderedEarnedSum / renderedBudgetSum) * 100 : 0;
 
-  const innerSectionsHtml = `
-    ${config.includeContractTermsBox ? renderContractInfoGridHtml(project) : ''}
+  const renderedCostPlusStats = (() => {
+    if (!isCostPlus || !costPlusSummary) return null;
+    if (!isFilteredScope) {
+      return {
+        directTotal: costPlusSummary.directCostTotal,
+        variableFee: costPlusSummary.variableFeeTotal,
+        withVariableFee: costPlusSummary.directCostTotal + costPlusSummary.variableFeeTotal,
+        effectivePct: costPlusSummary.effectiveFeePercent,
+      };
+    }
+    const collectSubtreeLeaves = (node: CbsReportNode, visited = new Set<string>()): CbsReportNode[] => {
+      if (visited.has(node.id)) return [];
+      visited.add(node.id);
+      const ch = childrenMap.get(node.id) || [];
+      if (ch.length === 0) return [node];
+      return ch.flatMap((c) => collectSubtreeLeaves(c, new Set(visited)));
+    };
+    let dir = 0;
+    let fee = 0;
+    const seenLeaves = new Set<string>();
+    topRenderedRows.forEach((topNode) => {
+      collectSubtreeLeaves(topNode).forEach((leaf) => {
+        if (seenLeaves.has(leaf.id)) return;
+        seenLeaves.add(leaf.id);
+        const b = rollups[leaf.id]?.budget ?? Number(leaf.budget || 0);
+        const mapRow = mappingByCode.get(normalizeCbsCode(leaf.code));
+        const cp = resolveCostPlusNodeFeeInfo(leaf, project, mapRow, b);
+        dir += cp.directCost;
+        fee += cp.feeAmount;
+      });
+    });
+    return {
+      directTotal: dir,
+      variableFee: fee,
+      withVariableFee: dir + fee,
+      effectivePct: dir > 0 ? Number(((fee / dir) * 100).toFixed(2)) : 0,
+    };
+  })();
+
+  const baseDescCols = 3 + (isLumpSum ? 2 : 0) + (config.includeUnitPriceCols ? 3 : 0);
+
+  const kpiBoxesHtml =
+    isCostPlus && costPlusSummary
+      ? `
+    <div class="kpi-grid-4">
+      <div class="kpi-box"><div class="kpi-lbl">جمع هزینه‌های مستقیم هدف</div><div class="kpi-val">${formatFaCurrency(costPlusSummary.directCostTotal)} ${escapeHtml(currency)}</div></div>
+      <div class="kpi-box"><div class="kpi-lbl">حق‌الزحمه مدیریت پیمان (${costPlusSummary.effectiveFeePercent.toFixed(2)}٪ مؤثر)</div><div class="kpi-val">${formatFaCurrency(costPlusSummary.totalManagementFee)} ${escapeHtml(currency)}</div></div>
+      <div class="kpi-box"><div class="kpi-lbl">جمع کل تعهد پیمان (مستقیم + کارمزد)</div><div class="kpi-val">${formatFaCurrency(costPlusSummary.totalCommitmentWithFee)} ${escapeHtml(currency)}</div></div>
+      <div class="kpi-box"><div class="kpi-lbl">${costPlusSummary.gmpCeiling > 0 ? `سقف تضمینی GMP (مصرف ${costPlusSummary.gmpUtilizationPct.toFixed(1)}٪)` : 'ارزش کسب‌شده مصوب (EV)'}</div><div class="kpi-val">${costPlusSummary.gmpCeiling > 0 ? `${formatFaCurrency(costPlusSummary.gmpCeiling)} ${escapeHtml(currency)}` : `${formatFaCurrency(totalEarned)} (${realizedPct.toFixed(1)}٪)`}</div></div>
+    </div>
+  `
+      : `
     <div class="kpi-grid-4">
       <div class="kpi-box"><div class="kpi-lbl">مبلغ برآورد مبنا (BAC)</div><div class="kpi-val">${formatFaCurrency(totalBudget)} ${escapeHtml(currency)}</div></div>
       <div class="kpi-box"><div class="kpi-lbl">تعداد ردیف‌های گزارش</div><div class="kpi-val">${formatFaNumber(rowsToRender.length)} ردیف</div></div>
-      <div class="kpi-box"><div class="kpi-lbl">ارزش کسب‌شده (EV)</div><div class="kpi-val">${formatFaCurrency(totalEarned)} (${realizedPct.toFixed(1)}٪)</div></div>
+      <div class="kpi-box"><div class="kpi-lbl">ارزش کسب‌شده مصوب (EV)</div><div class="kpi-val">${formatFaCurrency(totalEarned)} (${realizedPct.toFixed(1)}٪)</div></div>
       <div class="kpi-box"><div class="kpi-lbl">مانده کار (ETC)</div><div class="kpi-val">${formatFaCurrency(totalEtc)} ${escapeHtml(currency)}</div></div>
     </div>
+  `;
+
+  const innerSectionsHtml = `
+    ${config.includeContractTermsBox ? renderContractInfoGridHtml(project) : ''}
+    ${kpiBoxesHtml}
     <table class="official-table">
       <thead>
         <tr>
           <th style="width:5%">ردیف</th>
-          <th style="width:10%">کد</th>
+          <th style="width:9%">کد</th>
           <th>شرح ${escapeHtml(meta.itemLabel)}</th>
-          ${config.includeUnitPriceCols ? '<th style="width:8%">واحد</th><th style="width:9%">مقدار</th><th style="width:11%">فی واحد</th>' : ''}
-          <th style="width:8%">وزن ٪</th>
-          <th style="width:14%">${escapeHtml(meta.budgetColLabel)}</th>
-          ${config.includeProgressCols ? '<th style="width:8%">محقق٪</th><th style="width:12%">مانده ETC</th>' : ''}
+          ${isLumpSum ? '<th style="width:9%">کد WBS</th><th style="width:10%">تاریخ هدف</th>' : ''}
+          ${config.includeUnitPriceCols ? '<th style="width:7%">واحد</th><th style="width:8%">مقدار</th><th style="width:10%">فی واحد</th>' : ''}
+          <th style="width:7%">وزن ٪</th>
+          <th style="width:13%">${escapeHtml(isCostPlus ? 'هزینه مستقیم هدف' : meta.budgetColLabel)}</th>
+          ${isCostPlus ? '<th style="width:9%">نرخ کارمزد</th><th style="width:13%">جمع با کارمزد</th>' : ''}
+          ${config.includeProgressCols ? '<th style="width:8%">محقق مصوب٪</th><th style="width:11%">مانده ETC</th>' : ''}
         </tr>
       </thead>
       <tbody>
@@ -1372,11 +1618,27 @@ export const buildOfficialCbsBaselineReportParts = ({
             const etc = Math.max(0, aggB - Math.round((aggB * pct) / 100));
             const isLeaf = (childrenMap.get(node.id) || []).length === 0;
             const indent = config.kind === 'FULL_TREE' ? (node.level || 0) * 14 : 0;
+            const mapRow = mappingByCode.get(normalizeCbsCode(node.code));
+            const wbsCode = node.wbsCode || mapRow?.wbsCode || '—';
+            const targetDate = node.targetDate || mapRow?.targetDate || mapRow?.baselineEndDate || '—';
+            const milestoneCond = node.milestoneCondition || mapRow?.milestoneCondition || '';
+            const cpInfo = isCostPlus
+              ? resolveCostPlusNodeFeeInfo(node, project, mapRow, aggB)
+              : null;
             return `
               <tr class="${!isLeaf && config.kind === 'FULL_TREE' ? 'subtotal-row' : ''}">
                 <td class="c">${formatFaNumber(idx + 1)}</td>
                 <td class="c mono">${escapeHtml(node.code)}</td>
-                <td style="padding-right:${6 + indent}px">${!isLeaf ? '<strong>' : ''}${escapeHtml(node.title)}${!isLeaf ? '</strong>' : ''}</td>
+                <td style="padding-right:${6 + indent}px">
+                  <div>${!isLeaf ? '<strong>' : ''}${escapeHtml(node.title)}${!isLeaf ? '</strong>' : ''}${isCostPlus && cpInfo?.isFeeExempt ? ' <span style="font-size:8.5px;color:#0369a1;font-weight:bold;">(معاف از کارمزد)</span>' : ''}</div>
+                  ${isLumpSum && milestoneCond ? `<div style="font-size:8.5px;color:#92400e;margin-top:2px;">شرط آزادسازی: ${escapeHtml(milestoneCond)}</div>` : ''}
+                  ${isCostPlus && cpInfo?.costCategory ? `<div style="font-size:8.5px;color:#475569;margin-top:2px;">دسته هزینه: ${escapeHtml(cpInfo.costCategory)}</div>` : ''}
+                </td>
+                ${
+                  isLumpSum
+                    ? `<td class="c mono">${escapeHtml(wbsCode)}</td><td class="c mono">${escapeHtml(targetDate)}</td>`
+                    : ''
+                }
                 ${
                   config.includeUnitPriceCols
                     ? `<td class="c">${escapeHtml(node.unit || '—')}</td><td class="c mono">${formatFaNumber(node.quantity || 0)}</td><td class="c mono">${formatFaCurrency(node.unitPrice || 0)}</td>`
@@ -1384,6 +1646,11 @@ export const buildOfficialCbsBaselineReportParts = ({
                 }
                 <td class="c mono">${effW.toFixed(2)}٪</td>
                 <td class="c mono"><strong>${formatFaCurrency(aggB)}</strong></td>
+                ${
+                  isCostPlus && cpInfo
+                    ? `<td class="c mono">${cpInfo.isFeeExempt ? 'معاف (۰٪)' : `${cpInfo.feePercent}٪`}</td><td class="c mono"><strong>${formatFaCurrency(cpInfo.totalWithFee)}</strong></td>`
+                    : ''
+                }
                 ${
                   config.includeProgressCols
                     ? `<td class="c mono">${pct.toFixed(1)}٪</td><td class="c mono">${formatFaCurrency(etc)}</td>`
@@ -1395,16 +1662,59 @@ export const buildOfficialCbsBaselineReportParts = ({
           .join('')}
       </tbody>
       <tfoot>
-        <tr class="totals-row">
-          <td colspan="${config.includeUnitPriceCols ? 6 : 3}">جمع کل ساختار شکست مبنای پیمان (نسخه ${escapeHtml(currentVersion)})</td>
-          <td class="c mono">۱۰۰.۰۰٪</td>
-          <td class="c mono">${formatFaCurrency(totalBudget)} ${escapeHtml(currency)}</td>
+        <tr class="${isCostPlus && !isFilteredScope ? 'subtotal-row' : 'totals-row'}">
+          <td colspan="${baseDescCols}">${
+            isFilteredScope
+              ? `جمع ردیف‌های فیلترشده (${formatFaNumber(rowsToRender.length)} ردیف · نسخه ${escapeHtml(currentVersion)})`
+              : isCostPlus
+                ? `جمع کل هزینه‌های مستقیم هدف (نسخه ${escapeHtml(currentVersion)})`
+                : `جمع کل ساختار شکست مبنای پیمان (نسخه ${escapeHtml(currentVersion)})`
+          }</td>
+          <td class="c mono">${renderedWeightSum.toFixed(2)}٪</td>
+          <td class="c mono">${formatFaCurrency(renderedBudgetSum)} ${escapeHtml(currency)}</td>
+          ${
+            isCostPlus && renderedCostPlusStats
+              ? `<td class="c mono">${renderedCostPlusStats.effectivePct.toFixed(2)}٪</td><td class="c mono">${formatFaCurrency(renderedCostPlusStats.withVariableFee)} ${escapeHtml(currency)}</td>`
+              : ''
+          }
           ${
             config.includeProgressCols
-              ? `<td class="c mono">${realizedPct.toFixed(1)}٪</td><td class="c mono">${formatFaCurrency(totalEtc)}</td>`
+              ? `<td class="c mono">${renderedRealizedPct.toFixed(1)}٪</td><td class="c mono">${formatFaCurrency(renderedEtcSum)}</td>`
               : ''
           }
         </tr>
+        ${
+          isCostPlus && costPlusSummary && !isFilteredScope
+            ? `
+        <tr>
+          <td colspan="${baseDescCols + 1}"><strong>اضافه می‌شود: حق‌الزحمه مدیریت پیمان${costPlusSummary.fixedMonthlyFeeTotal > 0 ? ` (کارمزد درصدی: ${formatFaCurrency(costPlusSummary.variableFeeTotal)} + ثابت ماهانه ${formatFaNumber(costPlusSummary.fixedMonthlyFeeMonths)} ماه: ${formatFaCurrency(costPlusSummary.fixedMonthlyFeeTotal)})` : ''}</strong></td>
+          <td class="c mono">+${formatFaCurrency(costPlusSummary.totalManagementFee)}</td>
+          <td class="c mono">${costPlusSummary.effectiveFeePercent.toFixed(2)}٪</td>
+          <td class="c mono"><strong>${formatFaCurrency(costPlusSummary.totalManagementFee)} ${escapeHtml(currency)}</strong></td>
+          ${config.includeProgressCols ? '<td colspan="2" class="c">—</td>' : ''}
+        </tr>
+        <tr class="totals-row">
+          <td colspan="${baseDescCols + 1}">جمع کل تعهد مالی پیمان (هزینه مستقیم + حق‌الزحمه مدیریت پیمان)</td>
+          <td class="c mono">${formatFaCurrency(costPlusSummary.directCostTotal)}</td>
+          <td class="c mono">${costPlusSummary.effectiveFeePercent.toFixed(2)}٪</td>
+          <td class="c mono"><strong>${formatFaCurrency(costPlusSummary.totalCommitmentWithFee)} ${escapeHtml(currency)}</strong></td>
+          ${config.includeProgressCols ? `<td class="c mono">${realizedPct.toFixed(1)}٪</td><td class="c mono">${formatFaCurrency(totalEtc)}</td>` : ''}
+        </tr>
+        ${
+          costPlusSummary.gmpCeiling > 0
+            ? `
+        <tr>
+          <td colspan="${baseDescCols + 2}"><strong>سقف تضمینی هزینه (GMP)</strong> · حاشیه امن باقیمانده: <span class="mono">${formatFaCurrency(costPlusSummary.gmpHeadroom)} ${escapeHtml(currency)}</span></td>
+          <td class="c mono">${costPlusSummary.gmpUtilizationPct.toFixed(1)}٪ مصرف</td>
+          <td class="c mono"><strong>${formatFaCurrency(costPlusSummary.gmpCeiling)} ${escapeHtml(currency)}</strong></td>
+          ${config.includeProgressCols ? '<td colspan="2" class="c">—</td>' : ''}
+        </tr>
+        `
+            : ''
+        }
+        `
+            : ''
+        }
       </tfoot>
     </table>
   `;
@@ -1452,27 +1762,66 @@ export const exportCbsBaselineReportXlsx = ({
         ? sourceNodes.filter((n) => (childrenMap.get(n.id) || []).length === 0)
         : sourceNodes;
 
+  const isLumpSum = project?.contractType === 'LUMP_SUM';
+  const isCostPlus = project?.contractType === 'COST_PLUS';
+  const mappingByCode = new Map<string, any>();
+  (project?.cbsMapping || []).forEach((m) => {
+    const k = normalizeCbsCode(m.cbsCode);
+    if (k && !mappingByCode.has(k)) mappingByCode.set(k, m);
+  });
+  (project?.wbsScheduleMapping || []).forEach((m) => {
+    const k = normalizeCbsCode(m.cbsCode);
+    if (k && !mappingByCode.has(k)) mappingByCode.set(k, m);
+  });
+
   const excelRows = rowsToRender.map((node, idx) => {
     const aggB = rollups[node.id]?.budget ?? Number(node.budget || 0);
     const effW = rollups[node.id]?.weightPercent ?? Number(node.weightPercent || 0);
     const pct = getRealizedPct(node.id);
     const earned = Math.round((aggB * pct) / 100);
+    const mapRow = mappingByCode.get(normalizeCbsCode(node.code));
+    const cpInfo = isCostPlus ? resolveCostPlusNodeFeeInfo(node, project, mapRow, aggB) : null;
     return {
       'ردیف': idx + 1,
-      'کد': node.code,
-      'عنوان': node.title,
-      'واحد': node.unit || '-',
+      'کد': sanitizeExcelCell(node.code),
+      ...(isLumpSum
+        ? {
+            'کد WBS': sanitizeExcelCell(node.wbsCode || mapRow?.wbsCode || '-'),
+            'تاریخ هدف': sanitizeExcelCell(node.targetDate || mapRow?.targetDate || mapRow?.baselineEndDate || '-'),
+          }
+        : {}),
+      'عنوان': sanitizeExcelCell(node.title),
+      ...(isCostPlus
+        ? {
+            'دسته هزینه': sanitizeExcelCell(cpInfo?.costCategory || '-'),
+          }
+        : {}),
+      'واحد': sanitizeExcelCell(node.unit || '-'),
       'مقدار': Number(node.quantity || 0),
       'فی واحد': Number(node.unitPrice || 0),
       'وزن (%)': effW,
-      'برآورد مبنا (BAC)': aggB,
-      'درصد محقق شده': Number(pct.toFixed(2)),
-      'ارزش کسب شده (EV)': earned,
+      [isCostPlus ? 'هزینه مستقیم هدف' : 'برآورد مبنا (BAC)']: aggB,
+      ...(isCostPlus && cpInfo
+        ? {
+            'وضعیت کارمزد': cpInfo.isFeeExempt ? 'معاف از کارمزد' : 'مشمول کارمزد',
+            'نرخ کارمزد (%)': cpInfo.isFeeExempt ? 0 : cpInfo.feePercent,
+            'مبلغ کارمزد': cpInfo.feeAmount,
+            'جمع با کارمزد': cpInfo.totalWithFee,
+          }
+        : {}),
+      ...(isLumpSum
+        ? {
+            'شرط آزادسازی مرحله': sanitizeExcelCell(node.milestoneCondition || mapRow?.milestoneCondition || '-'),
+          }
+        : {}),
+      'درصد مصوب': Number(pct.toFixed(2)),
+      'ارزش کسب شده مصوب (EV)': earned,
       'مانده (ETC)': Math.max(0, aggB - earned),
     };
   });
 
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(excelRows), 'ساختار شکست مبنا');
-  XLSX.writeFile(wb, `CBS_Baseline_${config.kind}_${project?.contractNumber || 'Project'}.xlsx`);
+  const safeNum = String(project?.contractNumber || 'Project').replace(/[^a-zA-Z0-9_-]/g, '_');
+  XLSX.writeFile(wb, `CBS_Baseline_${config.kind}_${safeNum}.xlsx`);
 };

@@ -114,6 +114,17 @@ const RISK_META: Record<string, { label: string; style: string }> = {
   CRITICAL: { label: 'حیاتی / Hold Point', style: 'background:#fef2f2;border-color:#dc2626;color:#991b1b;' },
 };
 
+const getContractScopeLabel = (project?: Project): string => {
+  const ct = String(project?.contractType || '').trim().toUpperCase();
+  if (ct === 'LUMP_SUM') return 'بسته کاری سرجمع (CBS)';
+  if (ct === 'COST_PLUS') return 'مرکز هزینه مدیریت پیمان (CBS)';
+  if (ct === 'CBS') return 'ردیف ساختار شکست (CBS)';
+  return 'ردیف فهرست بها';
+};
+
+const getPermitScopeCode = (p: WorkPermit): string =>
+  String(p.estimateItemCode || (p as any).cbsNodeId || p.wbsCode || '').trim();
+
 const VALIDITY_STYLE: Record<string, string> = {
   VALID: 'background:#ecfdf5;border-color:#10b981;color:#065f46;',
   NOT_STARTED: 'background:#eef2ff;border-color:#6366f1;color:#3730a3;',
@@ -395,10 +406,10 @@ const renderSinglePermitReport = (
           <td class="spec-val">${escapeHtml(p.subcontractorName || p.permitReceiverName || '---')}</td>
         </tr>
         <tr>
-          <td class="spec-lbl">ردیف برآورد / فهرست بها و حجم</td>
+          <td class="spec-lbl">${escapeHtml(getContractScopeLabel(ws.input.project))} و حجم</td>
           <td class="spec-val">${
-            p.estimateItemCode
-              ? `<span class="mono-code">${escapeHtml(p.estimateItemCode)}</span>${
+            getPermitScopeCode(p)
+              ? `<span class="mono-code">${escapeHtml(getPermitScopeCode(p))}</span>${
                   p.estimatedVolume
                     ? ` — ${formatFaNumber(p.estimatedVolume)} ${escapeHtml(p.volumeUnit || '')}`
                     : ''
@@ -742,7 +753,7 @@ const renderSummaryAllReport = (
           </td>
           <td class="desc-cell">
             <div>IFC: ${escapeHtml(p.linkedDrawingNumber || '—')} ${p.drawingRevision ? `(${escapeHtml(p.drawingRevision)})` : ''}</div>
-            ${p.estimateItemCode ? `<div class="row-subnote">فهرست بها: ${escapeHtml(p.estimateItemCode)}${p.estimatedVolume ? ` (${formatFaNumber(p.estimatedVolume)} ${escapeHtml(p.volumeUnit || '')})` : ''}${p.linkedMaterialRef ? ` · MIV: ${escapeHtml(p.linkedMaterialRef)}` : ''}</div>` : p.linkedMaterialRef ? `<div class="row-subnote">حواله MIV: ${escapeHtml(p.linkedMaterialRef)}</div>` : ''}
+            ${getPermitScopeCode(p) ? `<div class="row-subnote">${escapeHtml(getContractScopeLabel(ws.input.project))}: ${escapeHtml(getPermitScopeCode(p))}${p.estimatedVolume ? ` (${formatFaNumber(p.estimatedVolume)} ${escapeHtml(p.volumeUnit || '')})` : ''}${p.linkedMaterialRef ? ` · MIV: ${escapeHtml(p.linkedMaterialRef)}` : ''}</div>` : p.linkedMaterialRef ? `<div class="row-subnote">حواله MIV: ${escapeHtml(p.linkedMaterialRef)}</div>` : ''}
             <div class="row-subnote">${prereqNo ? `پیش‌نیاز: ${escapeHtml(prereqNo)} (${e.prerequisiteCleared === false ? 'ناقص ✕' : 'تایید ✓'})` : 'اولین مرحله (بدون پیش‌نیاز)'}</div>
           </td>
           <td class="center-cell">${formatFaNumber(e.passedChecklistCount)} / ${formatFaNumber(e.checklistTotal)}</td>
@@ -1142,7 +1153,7 @@ export const exportWorkPermitsReportCsv = (
     rows.push(['بازه تاریخ و ساعت اعتبار', `${p.date} تا ${p.endDate || p.date}`, `${p.startTime || '08:00'} تا ${p.endTime || '17:00'}`]);
     rows.push(['موقعیت / آکس / تراز', p.location, [p.axisRange, p.elevationLevel].filter(Boolean).join(' · ')]);
     rows.push(['نقشه اجرایی مرجع (IFC)', p.linkedDrawingNumber || '', p.drawingRevision || '']);
-    rows.push(['ردیف فهرست بها و حجم برآوردی', p.estimateItemCode || '', p.estimatedVolume ? `${p.estimatedVolume} ${p.volumeUnit || ''}`.trim() : '']);
+    rows.push([`${getContractScopeLabel(ws.input.project)} و حجم برآوردی`, getPermitScopeCode(p), p.estimatedVolume ? `${p.estimatedVolume} ${p.volumeUnit || ''}`.trim() : '']);
     rows.push(['کد WBS و حواله مصالح (MIV)', p.wbsCode || '', p.linkedMaterialRef || '']);
     rows.push(['مجوز ایمنی (HSE) و صورت‌جلسه متصل', e.hsePermitNumber || p.linkedHsePermitNumber || '', p.linkedMinuteNumber || e.hseLabel]);
     rows.push([
@@ -1227,7 +1238,7 @@ export const exportWorkPermitsReportCsv = (
     });
   } else {
     filePrefix = 'WorkPermits_Registry';
-    headers = ['ردیف', 'شماره مجوز', 'نوع عملیات مهندسی', 'تاریخ شروع اعتبار', 'تاریخ پایان اعتبار', 'ساعت مجاز', 'وضعیت اعتبار', 'موقعیت', 'آکس و تراز', 'نقشه IFC', 'ردیف فهرست بها', 'حجم برآوردی', 'کد WBS', 'حواله مصالح (MIV)', 'مجوز ایمنی HSE', 'شماره صورت‌جلسه', 'مجوز مرحله پیش‌نیاز', 'چک‌لیست مشاور', 'دیسیپلین‌های پیمانکار', 'دیسیپلین‌های مشاور', 'وضعیت گردش کار'];
+    headers = ['ردیف', 'شماره مجوز', 'نوع عملیات مهندسی', 'تاریخ شروع اعتبار', 'تاریخ پایان اعتبار', 'ساعت مجاز', 'وضعیت اعتبار', 'موقعیت', 'آکس و تراز', 'نقشه IFC', getContractScopeLabel(ws.input.project), 'حجم برآوردی', 'کد WBS', 'حواله مصالح (MIV)', 'مجوز ایمنی HSE', 'شماره صورت‌جلسه', 'مجوز مرحله پیش‌نیاز', 'چک‌لیست مشاور', 'دیسیپلین‌های پیمانکار', 'دیسیپلین‌های مشاور', 'وضعیت گردش کار'];
     ws.scopedItems.forEach((e, idx) => {
       const p = e.permit;
       const opTitle = (p.operationTypeCustom || '').trim() || e.catLabel;
@@ -1252,7 +1263,7 @@ export const exportWorkPermitsReportCsv = (
         p.location,
         [p.axisRange, p.elevationLevel].filter(Boolean).join(' · '),
         [p.linkedDrawingNumber, p.drawingRevision].filter(Boolean).join(' '),
-        p.estimateItemCode || '',
+        getPermitScopeCode(p),
         p.estimatedVolume ? `${p.estimatedVolume} ${p.volumeUnit || ''}`.trim() : '',
         p.wbsCode || '',
         p.linkedMaterialRef || '',

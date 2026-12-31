@@ -304,7 +304,7 @@ const estimateAdjustmentPayableFallback = (
   const cbsStmt = linkedStmt as CbsStatementLike | undefined;
   if (cbsStmt && Array.isArray((cbsStmt as any).values) && Array.isArray(adj.periods) && adj.periods.length > 0) {
     const pid = String(adj.projectId || project?.id || '').trim();
-    const cbsCfg = resolveCbsAdjustmentConfig(project, adj);
+    const cbsCfg = resolveCbsAdjustmentConfig(project, adj, { enforceContractTerms: true });
     const cbsBd = computeCbsStatementPeriodBreakdown({
       projectId: pid,
       statement: cbsStmt,
@@ -335,6 +335,17 @@ const estimateAdjustmentPayableFallback = (
           amountMap: cbsBd.chapterMap,
           selectedCodes: selectedCodes.length > 0 ? selectedCodes : undefined,
         });
+        const voPortion = resolveCbsRootEffectiveAmountFromBreakdown({
+          rootCode: normCode,
+          cbsNodes,
+          projectId: pid,
+          amountMap: cbsBd.voChapterMap,
+          selectedCodes: selectedCodes.length > 0 ? selectedCodes : undefined,
+        });
+        const effectiveVoBase =
+          idx.starredBaseIndex && Number(idx.starredBaseIndex) > 0
+            ? Number(idx.starredBaseIndex)
+            : (cbsBd.voWeightedBaseIndexMap.get(normCode) ?? adj.starredBaseIndexOverride);
         grossTotal += computeAdjustmentChapterValue({
           amount,
           baseIdx: Number(idx.baseIndex || 0),
@@ -343,6 +354,8 @@ const estimateAdjustmentPayableFallback = (
           coeff,
           delayType: adj.delayType,
           capIdx: idx.capIndex,
+          starredPortionAmount: voPortion,
+          starredBaseIndexOverride: effectiveVoBase,
           adjustableFactor: cbsCfg.adjustableFactor,
         }).val;
       }
@@ -736,8 +749,12 @@ export default function FinanceAccounting({
       const netPayable = estimateAdjustmentPayableFallback(adj, linkedStmt, proj, cbsNodes);
       const pay = computeStatementPaymentSummary(adj as any, Math.max(0, netPayable), nowMs, 20);
       const cTypeUpper = String(proj?.contractType || '').trim().toUpperCase();
-      const isCbsLikeAdj = cTypeUpper === 'CBS' || cTypeUpper === 'LUMP_SUM';
-      const adjDocLabel = isCbsLikeAdj ? 'تعدیل قرارداد EPC/CBS' : 'تعدیل آحاد بها';
+      const adjDocLabel =
+        cTypeUpper === 'LUMP_SUM'
+          ? 'تعدیل قرارداد سرجمع'
+          : cTypeUpper === 'CBS'
+            ? 'تعدیل قرارداد EPC/CBS'
+            : 'تعدیل آحاد بها';
       items.push({
         key: `ADJ:${adj.id}`,
         id: adj.id,

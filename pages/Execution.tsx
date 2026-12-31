@@ -88,6 +88,7 @@ import {
   findMatchingBreakdownPackage,
   isBreakdownProjectType,
 } from "../services/minutesMetreService";
+import { resolveCostPlusNodeFeeInfo } from "../utils/cbsSync";
 import { getTodayShamsi } from "../utils/dateUtils";
 import {
   computeExecutionMaterialQuotas,
@@ -301,17 +302,12 @@ export default function Execution() {
     return allEstimates.filter((e: any) => String(e.projectId) === String(selectedProjectId));
   }, [allEstimates, selectedProjectId]);
 
-  const cbsNodes = useMemo<(CbsNode & { milestoneCondition?: string; costPlusFeePercent?: number })[]>(() => {
+  const cbsNodes = useMemo<(CbsNode & { milestoneCondition?: string; costPlusFeePercent?: number; isFeeExempt?: boolean })[]>(() => {
     try {
       const saved = localStorage.getItem("hamyar_cbs_nodes");
       const allNodes: CbsNode[] = saved ? JSON.parse(saved) : DEFAULT_CBS_NODES;
       const proj = projects.find((p: any) => String(p.id) === String(selectedProjectId));
       const contractKind = resolveExecutionContractType(proj?.contractType);
-      const defaultFee = Number(
-        (proj as any)?.costPlusTerms?.baseManagementFeePercent ??
-        (proj as any)?.costPlusTerms?.managementFeePercent ??
-        12
-      );
       const wbsMap = new Map<string, any>();
       (proj?.wbsScheduleMapping || proj?.cbsMapping || []).forEach((w: any) => {
         if (w.cbsCode) wbsMap.set(String(w.cbsCode).trim(), w);
@@ -325,13 +321,21 @@ export default function Execution() {
           const uniqueId = seenIds.has(rawId) ? `${rawId}_dup${idx}` : rawId;
           seenIds.add(uniqueId);
           const wbs = wbsMap.get(String(n.code || '').trim());
+          const feeInfo =
+            contractKind === 'COST_PLUS'
+              ? resolveCostPlusNodeFeeInfo(n, proj, wbs, Number(n.budget || 0))
+              : { feePercent: 0, isFeeExempt: false };
           return {
             ...n,
             id: uniqueId,
             milestoneCondition: (n as any).milestoneCondition || wbs?.milestoneCondition || (contractKind === 'LUMP_SUM' ? 'تحویل و تایید صورت‌جلسه انجام مرحله' : ''),
-            costPlusFeePercent: (n as any).costPlusFeePercent !== undefined
-              ? Number((n as any).costPlusFeePercent)
-              : (wbs?.costPlusFeePercent !== undefined ? Number(wbs.costPlusFeePercent) : defaultFee)
+            isFeeExempt: contractKind === 'COST_PLUS' ? feeInfo.isFeeExempt : Boolean((n as any).isFeeExempt),
+            costPlusFeePercent:
+              contractKind === 'COST_PLUS'
+                ? feeInfo.feePercent
+                : (n as any).costPlusFeePercent !== undefined
+                  ? Number((n as any).costPlusFeePercent)
+                  : (wbs?.costPlusFeePercent !== undefined ? Number(wbs.costPlusFeePercent) : 0),
           };
         });
       }
@@ -341,24 +345,31 @@ export default function Execution() {
         ? proj.wbsScheduleMapping
         : (proj?.cbsMapping || []);
       if (wbsSource.length > 0) {
-        return wbsSource.map((w: any, idx: number) => ({
-          id: `node_auto_${selectedProjectId}_${String(w.cbsCode || idx).replace(/\./g, '_')}_${idx}`,
-          projectId: selectedProjectId,
-          code: String(w.cbsCode || '').trim(),
-          title: w.description || `فعالیت ${w.cbsCode}`,
-          parentId: null,
-          level: 1,
-          sortOrder: idx + 1,
-          status: 'APPROVED' as any,
-          unit: w.unit || (contractKind === 'LUMP_SUM' ? 'مرحله' : contractKind === 'COST_PLUS' ? 'بسته هزینه' : 'پروژه'),
-          weightPercent: Number(w.weightPercent || 0),
-          budget: Number(w.allocatedAmount || 0),
-          quantity: Number(w.quantity || 1),
-          unitPrice: Number(w.unitPrice || w.allocatedAmount || 0),
-          isActive: true,
-          milestoneCondition: w.milestoneCondition || (contractKind === 'LUMP_SUM' ? 'تحویل و تایید صورت‌جلسه انجام مرحله' : ''),
-          costPlusFeePercent: w.costPlusFeePercent !== undefined ? Number(w.costPlusFeePercent) : defaultFee
-        }));
+        return wbsSource.map((w: any, idx: number) => {
+          const feeInfo =
+            contractKind === 'COST_PLUS'
+              ? resolveCostPlusNodeFeeInfo(w, proj, w, Number(w.allocatedAmount || 0))
+              : { feePercent: 0, isFeeExempt: false };
+          return {
+            id: `node_auto_${selectedProjectId}_${String(w.cbsCode || idx).replace(/\./g, '_')}_${idx}`,
+            projectId: selectedProjectId,
+            code: String(w.cbsCode || '').trim(),
+            title: w.description || `فعالیت ${w.cbsCode}`,
+            parentId: null,
+            level: 1,
+            sortOrder: idx + 1,
+            status: 'APPROVED' as any,
+            unit: w.unit || (contractKind === 'LUMP_SUM' ? 'مرحله' : contractKind === 'COST_PLUS' ? 'بسته هزینه' : 'پروژه'),
+            weightPercent: Number(w.weightPercent || 0),
+            budget: Number(w.allocatedAmount || 0),
+            quantity: Number(w.quantity || 1),
+            unitPrice: Number(w.unitPrice || w.allocatedAmount || 0),
+            isActive: true,
+            milestoneCondition: w.milestoneCondition || (contractKind === 'LUMP_SUM' ? 'تحویل و تایید صورت‌جلسه انجام مرحله' : ''),
+            isFeeExempt: contractKind === 'COST_PLUS' ? feeInfo.isFeeExempt : Boolean(w.isFeeExempt),
+            costPlusFeePercent: contractKind === 'COST_PLUS' ? feeInfo.feePercent : (w.costPlusFeePercent !== undefined ? Number(w.costPlusFeePercent) : 0),
+          };
+        });
       }
 
       return DEFAULT_CBS_NODES;
@@ -827,7 +838,7 @@ export default function Execution() {
     const defaultFeePct = Number(
       (currentProject as any)?.costPlusTerms?.baseManagementFeePercent ??
       (currentProject as any)?.costPlusTerms?.managementFeePercent ??
-      12
+      0
     );
 
     activeReports.forEach((r) => {
@@ -856,7 +867,22 @@ export default function Execution() {
         totalCbsWeightLogged += Number(wi.weightPercent || 0);
         if (resolvedContractType === "COST_PLUS") {
           const cost = Number(wi.actualCost || 0);
-          const feePct = wi.costPlusFeePercent !== undefined ? Number(wi.costPlusFeePercent) : defaultFeePct;
+          const matchedNode = cbsNodes.find(
+            (n) =>
+              (wi.cbsNodeId && String(n.id) === String(wi.cbsNodeId)) ||
+              (wi.itemCode && String(n.code || "").trim() === String(wi.itemCode || "").trim())
+          );
+          const feeInfo = resolveCostPlusNodeFeeInfo(
+            matchedNode || { costCategory: wi.costCategory },
+            currentProject,
+            undefined,
+            cost
+          );
+          const feePct = feeInfo.isFeeExempt
+            ? 0
+            : wi.costPlusFeePercent !== undefined
+              ? Number(wi.costPlusFeePercent)
+              : feeInfo.feePercent ?? defaultFeePct;
           totalActualCost += cost;
           totalEstimatedFee += (cost * feePct) / 100;
           const cat = wi.costCategory || "LABOR_SUBCONTRACTOR";
@@ -1467,7 +1493,7 @@ export default function Execution() {
     const defaultFee = Number(
       (currentProject as any)?.costPlusTerms?.baseManagementFeePercent ??
       (currentProject as any)?.costPlusTerms?.managementFeePercent ??
-      12
+      0
     );
     setFormWorkItems([
       ...formWorkItems,
@@ -1809,6 +1835,27 @@ export default function Execution() {
       if (pStat.isSwo) {
         showToast(
           `خطای حاکمیتی مجوز کار (${matchedP.number}): این مجوز در وضعیت توقف (SWO/Hold) قرار دارد${matchedP.suspensionReason ? ` — علت: ${matchedP.suspensionReason}` : ""}. تا رفع توقف، ثبت کارکرد روزانه مجاز نیست.`,
+          "error"
+        );
+        return;
+      }
+      if (pStat.validity === "EXPIRED") {
+        showToast(
+          `خطای حاکمیتی مجوز کار (${matchedP.number}): اعتبار این مجوز منقضی شده است. تا تمدید رسمی توسط مهندس مشاور، ثبت کارکرد روزانه مجاز نیست.`,
+          "error"
+        );
+        return;
+      }
+      if (pStat.validity === "CLOSED") {
+        showToast(
+          `خطای حاکمیتی مجوز کار (${matchedP.number}): این مجوز اختتام‌یافته (بسته‌شده) است و ثبت کارکرد جدید با آن مجاز نیست.`,
+          "error"
+        );
+        return;
+      }
+      if (pStat.validity === "NOT_STARTED") {
+        showToast(
+          `خطای حاکمیتی مجوز کار (${matchedP.number}): تاریخ شروع اعتبار این مجوز هنوز فرا نرسیده است. ثبت کارکرد روزانه پیش از شروع اعتبار مجاز نیست.`,
           "error"
         );
         return;
@@ -2654,7 +2701,14 @@ export default function Execution() {
         location: minuteLoc,
         discipline: resolvedDiscipline,
         disciplineTitle: resolvedDisciplineTitle,
-        minuteCategory: "WORK_VOLUME",
+        minuteCategory:
+          resolvedContractType === "LUMP_SUM"
+            ? "MILESTONE_DELIVERY"
+            : resolvedContractType === "COST_PLUS"
+              ? "COST_PLUS_EXPENSE"
+              : resolvedContractType === "CBS"
+                ? "PROGRESS_CBS"
+                : "WORK_VOLUME",
         linkedPermitId: linkedPermitObj?.id,
         cbsBasisMode: isBreakdown ? (pctRowCount >= qtyRowCount ? "PERCENT" : "QUANTITY") : undefined,
         status: WorkflowStatus.IN_REVIEW,
@@ -5420,19 +5474,49 @@ export default function Execution() {
                                 />
                               </div>
                               <div>
-                                <label className="block text-[10px] font-black text-stone-500 mb-1">ضریب کارمزد مدیریت پیمان (%)</label>
-                                <input
-                                  type="number"
-                                  step="0.5"
-                                  min={0}
-                                  value={row.costPlusFeePercent ?? ((currentProject as any)?.costPlusTerms?.baseManagementFeePercent || 12)}
-                                  onChange={(e) => {
-                                    const updated = [...formWorkItems];
-                                    updated[idx].costPlusFeePercent = parseFloat(toEnglishDigits(e.target.value)) || 0;
-                                    setFormWorkItems(updated);
-                                  }}
-                                  className="w-full px-3 py-1.5 bg-white border border-[#e5ded0] rounded-xl text-xs font-black text-center"
-                                />
+                                {(() => {
+                                  const matchedFeeNode = row.cbsNodeId
+                                    ? cbsNodes.find((n) => String(n.id) === String(row.cbsNodeId))
+                                    : undefined;
+                                  const resolvedNodeFee = resolveCostPlusNodeFeeInfo(
+                                    matchedFeeNode || { costCategory: row.costCategory },
+                                    currentProject,
+                                    undefined,
+                                    Number(row.actualCost || 0)
+                                  );
+                                  const effectiveFeeVal = resolvedNodeFee.isFeeExempt
+                                    ? 0
+                                    : row.costPlusFeePercent !== undefined
+                                      ? row.costPlusFeePercent
+                                      : resolvedNodeFee.feePercent;
+                                  return (
+                                    <>
+                                      <label className="block text-[10px] font-black text-stone-500 mb-1">
+                                        ضریب کارمزد مدیریت پیمان (%)
+                                        {resolvedNodeFee.isFeeExempt && (
+                                          <span className="mr-1.5 text-[9px] text-teal-700 bg-teal-50 border border-teal-200 px-1.5 py-0.5 rounded">
+                                            معاف از حق‌الزحمه (۰٪)
+                                          </span>
+                                        )}
+                                      </label>
+                                      <input
+                                        type="number"
+                                        step="0.5"
+                                        min={0}
+                                        disabled={resolvedNodeFee.isFeeExempt}
+                                        value={effectiveFeeVal}
+                                        onChange={(e) => {
+                                          const updated = [...formWorkItems];
+                                          updated[idx].costPlusFeePercent = parseFloat(toEnglishDigits(e.target.value)) || 0;
+                                          setFormWorkItems(updated);
+                                        }}
+                                        className={`w-full px-3 py-1.5 border border-[#e5ded0] rounded-xl text-xs font-black text-center ${
+                                          resolvedNodeFee.isFeeExempt ? "bg-teal-50/50 text-teal-800 cursor-not-allowed" : "bg-white"
+                                        }`}
+                                      />
+                                    </>
+                                  );
+                                })()}
                               </div>
                               <div>
                                 <label className="block text-[10px] font-black text-stone-500 mb-1">شماره فاکتور / سند مثبته مالی</label>
@@ -5639,11 +5723,11 @@ export default function Execution() {
                         const matchedPermit = projectPermits.find((p) => p.number === row.permitNumber);
                         if (!matchedPermit) return null;
                         const pStat = getPermitExecutionStatus(matchedPermit);
-                        const isBlocking = !pStat.isIssued || pStat.isSwo;
                         const isExpired = pStat.validity === "EXPIRED";
                         const isClosed = pStat.validity === "CLOSED";
                         const isNotStarted = pStat.validity === "NOT_STARTED";
-                        if (!isBlocking && !isExpired && !isClosed && !isNotStarted) return null;
+                        const isBlocking = !pStat.isIssued || pStat.isSwo || isExpired || isClosed || isNotStarted;
+                        if (!isBlocking) return null;
                         const statusLabel = !pStat.isIssued
                           ? "صادر نشده (در انتظار تایید نهایی مشاور)"
                           : pStat.isSwo
@@ -5654,20 +5738,12 @@ export default function Execution() {
                                 ? "در انتظار شروع تاریخ اعتبار"
                                 : "اختتام‌یافته (بسته‌شده)";
                         return (
-                          <div
-                            className={`p-2.5 rounded-xl border text-[11px] font-bold flex items-center gap-2 ${
-                              isBlocking
-                                ? "bg-rose-50 border-rose-300 text-rose-900"
-                                : "bg-amber-50 border-amber-300 text-amber-900"
-                            }`}
-                          >
-                            <ShieldAlert size={15} className={isBlocking ? "text-rose-600 shrink-0" : "text-amber-600 shrink-0"} />
+                          <div className="p-2.5 rounded-xl border text-[11px] font-bold flex items-center gap-2 bg-rose-50 border-rose-300 text-rose-900">
+                            <ShieldAlert size={15} className="text-rose-600 shrink-0" />
                             <span>
                               هشدار حاکمیتی مجوز کار ({matchedPermit.number}): این مجوز در وضعیت «{statusLabel}» قرار دارد
                               {matchedPermit.suspensionReason ? ` — علت: ${matchedPermit.suspensionReason}` : ""}.
-                              {isBlocking
-                                ? " ذخیره گزارش روزانه با این مجوز مسدود است."
-                                : " لطفاً تاریخ کارکرد یا تمدید مجوز را کنترل نمایید."}
+                              {" "}ذخیره گزارش روزانه با این مجوز مسدود است.
                             </span>
                           </div>
                         );

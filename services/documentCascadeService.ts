@@ -790,6 +790,9 @@ export class DocumentCascadeService {
         );
       };
 
+      const projCbsNodesForEst = safeParseArray('hamyar_cbs_nodes').filter(
+        (n: any) => n && (!n.projectId || String(n.projectId).trim() === pId),
+      );
       const nextEsts: any[] = [];
       for (const est of storedEsts) {
         if (!est || String(est.projectId || '').trim() !== pId) {
@@ -838,7 +841,11 @@ export class DocumentCascadeService {
             String(est.code || est.itemCode || ''),
             itemType,
             est.independentCoefficient,
-            { priceListId: est.priceListId },
+            {
+              priceListId: est.priceListId,
+              cbsNodeId: (est as any).cbsNodeId,
+              cbsNodes: projCbsNodesForEst,
+            },
           ).total || 1;
         const nextTotal = Math.round(replayQty * Number(est.unitPrice || 0) * mult);
 

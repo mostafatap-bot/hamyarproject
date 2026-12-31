@@ -195,36 +195,51 @@ export const exportAdjustmentTemplateToExcel = (
       starredBaseIndex?: number;
       periodTitle?: string;
     }[];
-  }[]
+  }[],
+  options?: { isCbsMode?: boolean; isLumpSum?: boolean }
 ) => {
   const wb = XLSX.utils.book_new();
+  const isCbsMode = Boolean(options?.isCbsMode);
+  const isLumpSum = Boolean(options?.isLumpSum);
+
+  const templateTitle = isLumpSum
+    ? `قالب شاخص‌های تعدیل قرارداد سرجمع (بخشنامه ۶۴۰۵) - پروژه: ${projectTitle}`
+    : isCbsMode
+      ? `قالب شاخص‌های تعدیل قرارداد EPC/CBS (نشریه ۵۴۹۰) - پروژه: ${projectTitle}`
+      : `قالب شاخص‌های تعدیل بخشنامه ۱۷۳۰۷۳/۱۰۱ - پروژه: ${projectTitle}`;
+
+  const codeColLabel = isCbsMode ? 'کد سرفصل / مرحله' : 'کد فصل';
+  const titleColLabel = isCbsMode ? 'عنوان سرفصل / مرحله' : 'عنوان فصل';
+  const workColLabel = isCbsMode ? 'کارکرد مشمول دوره (ریال)' : 'کارکرد خالص دوره (ریال)';
+  const starredColLabel = isCbsMode ? 'شاخص مبنای بسته جدید VO (I0*)' : 'شاخص مبنای ستاره‌دار (I0*)';
+  const discPrefixLabel = isCbsMode ? 'بخش / رشته' : 'رشته / دفترچه';
 
   chaptersByDiscipline.forEach((disc) => {
     const hasMultiplePeriods = new Set(disc.items.map((i) => i.periodTitle || '').filter(Boolean)).size > 1;
     const headerRow = hasMultiplePeriods
       ? [
           'عنوان دوره / سه‌ماهه',
-          'کد فصل',
-          'عنوان فصل',
-          'کارکرد خالص دوره (ریال)',
+          codeColLabel,
+          titleColLabel,
+          workColLabel,
           'شاخص مبنای پیمان (I0)',
           'شاخص دوره کارکرد (I)',
           'شاخص سقف مجاز (I_cap)',
-          'شاخص مبنای ستاره‌دار (I0*)',
+          starredColLabel,
         ]
       : [
-          'کد فصل',
-          'عنوان فصل',
-          'کارکرد خالص دوره (ریال)',
+          codeColLabel,
+          titleColLabel,
+          workColLabel,
           'شاخص مبنای پیمان (I0)',
           'شاخص دوره کارکرد (I)',
           'شاخص سقف مجاز (I_cap)',
-          'شاخص مبنای ستاره‌دار (I0*)',
+          starredColLabel,
         ];
 
     const wsData: string[][] = [
-      [`قالب شاخص‌های تعدیل بخشنامه ۱۷۳۰۷۳/۱۰۱ - پروژه: ${projectTitle}`],
-      [`صورت‌وضعیت شماره: ${statementNumber}`, `رشته / دفترچه: ${disc.disciplineTitle}`],
+      [templateTitle],
+      [`صورت‌وضعیت شماره: ${statementNumber}`, `${discPrefixLabel}: ${disc.disciplineTitle}`],
       [], // Empty row
       headerRow,
     ];
@@ -257,6 +272,7 @@ export interface ParsedIndexRow {
   disciplineTitle?: string;
   periodTitle?: string;
   chapterCode: string;
+  rawChapterCode?: string;
   baseIndex?: number;
   performanceIndex?: number;
   capIndex?: number;
@@ -271,7 +287,8 @@ const toEnglishNumStr = (val: any): string =>
     .trim();
 
 /**
- * Pure workbook parser supporting single/multi-sheet, multi-period, I_cap, and per-chapter I0* columns.
+ * Pure workbook parser supporting single/multi-sheet, multi-period, I_cap, per-chapter/VO I0*,
+ * and hierarchical CBS/Lump-Sum codes (e.g., 01.02, 02.01.03, E-01).
  */
 export const parseAdjustmentIndicesFromWorkbook = (wb: XLSX.WorkBook): {
   rows: ParsedIndexRow[];
@@ -296,11 +313,14 @@ export const parseAdjustmentIndicesFromWorkbook = (wb: XLSX.WorkBook): {
     const jsonData = XLSX.utils.sheet_to_json(ws, { header: 1 }) as any[][];
     if (!jsonData || jsonData.length === 0) return;
 
-    // Look for header row containing "فصل" or "کد" AND "شاخص"
+    // Look for header row containing "فصل"/"سرفصل"/"مرحله"/"کد" AND "شاخص"
     let headerIdx = -1;
     for (let r = 0; r < Math.min(10, jsonData.length); r++) {
       const rowStr = (jsonData[r] || []).join(' ');
-      if ((rowStr.includes('فصل') || rowStr.includes('کد')) && rowStr.includes('شاخص')) {
+      if (
+        (rowStr.includes('فصل') || rowStr.includes('سرفصل') || rowStr.includes('مرحله') || rowStr.includes('کد')) &&
+        rowStr.includes('شاخص')
+      ) {
         headerIdx = r;
         break;
       }
@@ -308,7 +328,13 @@ export const parseAdjustmentIndicesFromWorkbook = (wb: XLSX.WorkBook): {
     if (headerIdx === -1) {
       for (let r = 0; r < Math.min(10, jsonData.length); r++) {
         const rowStr = (jsonData[r] || []).join(' ');
-        if (rowStr.includes('فصل') || rowStr.includes('شاخص') || rowStr.includes('کد')) {
+        if (
+          rowStr.includes('فصل') ||
+          rowStr.includes('سرفصل') ||
+          rowStr.includes('مرحله') ||
+          rowStr.includes('شاخص') ||
+          rowStr.includes('کد')
+        ) {
           headerIdx = r;
           break;
         }
@@ -342,6 +368,8 @@ export const parseAdjustmentIndicesFromWorkbook = (wb: XLSX.WorkBook): {
       }
       if (
         str.includes('ستاره') ||
+        str.includes('بسته جدید') ||
+        lower.includes('vo') ||
         lower.includes('i0*') ||
         str.includes('I۰*') ||
         str.includes('I₀*')
@@ -353,15 +381,19 @@ export const parseAdjustmentIndicesFromWorkbook = (wb: XLSX.WorkBook): {
         if (capIdxCol === -1) capIdxCol = colIdx;
         return;
       }
-      if (str.includes('رشته') || str.includes('دفترچه')) {
+      if (str.includes('رشته') || str.includes('دفترچه') || (str.includes('بخش') && !str.includes('بخشنامه'))) {
         if (discCol === -1) discCol = colIdx;
         return;
       }
       if (
         str.includes('کد فصل') ||
         str.includes('شماره فصل') ||
+        str.includes('کد سرفصل') ||
+        str.includes('کد مرحله') ||
         (str.includes('کد') && !str.includes('عنوان')) ||
-        str === 'فصل'
+        str === 'فصل' ||
+        str === 'سرفصل' ||
+        str === 'مرحله'
       ) {
         if (codeCol === -1) codeCol = colIdx;
         return;
@@ -418,9 +450,14 @@ export const parseAdjustmentIndicesFromWorkbook = (wb: XLSX.WorkBook): {
       const rawCode = String(row[codeCol] || '').trim();
       if (!rawCode || rawCode.toLowerCase().includes('جمع') || rawCode.toLowerCase().includes('کل')) continue;
 
-      const cleanCh = toEnglishNumStr(rawCode).replace(/[^0-9]/g, '');
-      if (!cleanCh) continue;
-      const padCh = cleanCh.length === 1 ? '0' + cleanCh : cleanCh.substring(0, 2);
+      const rawNormalized = toEnglishNumStr(rawCode).replace(/\s+/g, '');
+      const cleanCh = rawNormalized.replace(/[^0-9]/g, '');
+      const hasAlnum = /[A-Za-z0-9]/.test(rawNormalized);
+      if (!cleanCh && !hasAlnum) continue;
+      const isHierarchicalOrAlpha = /[.\-_A-Za-z]/.test(rawNormalized);
+      const padCh = cleanCh
+        ? (cleanCh.length === 1 ? '0' + cleanCh : cleanCh.substring(0, 2))
+        : rawNormalized;
 
       let rowDiscipline = sheetDiscipline;
       if (discCol !== -1 && row[discCol]) {
@@ -444,7 +481,8 @@ export const parseAdjustmentIndicesFromWorkbook = (wb: XLSX.WorkBook): {
       rows.push({
         disciplineKey: rowDiscipline,
         periodTitle,
-        chapterCode: padCh,
+        chapterCode: isHierarchicalOrAlpha ? rawNormalized : padCh,
+        rawChapterCode: rawNormalized,
         baseIndex: !isNaN(baseVal) && baseVal > 0 ? baseVal : undefined,
         performanceIndex: !isNaN(perfVal) && perfVal > 0 ? perfVal : undefined,
         capIndex: !isNaN(capVal) && capVal > 0 ? capVal : undefined,

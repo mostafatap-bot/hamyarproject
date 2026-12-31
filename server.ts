@@ -17,16 +17,26 @@ import {
   compareStatementsSequence,
   computeAdjustmentChapterValue,
   computeCbsStatementPeriodBreakdown,
+  evaluateStatementDelayStatus,
   hasPostedAccountingJournalForStatement,
   isAdjustmentRecordApproved,
   isProjectAdjustmentDisabled,
+  isStatementEmployerApproved,
   normalizeCbsCodeClean,
   recomputeUnitPriceStatementSnapshot,
   resolveAdjustmentNetAmount,
   resolveCbsAdjustmentConfig,
   resolveCbsRootEffectiveAmountFromBreakdown,
 } from './services/financialCalculationEngine';
-import { addDaysToShamsiDate } from './utils/dateUtils';
+import { addDaysToShamsiDate, calculateShamsiDayDiff } from './utils/dateUtils';
+import {
+  computeMaterialsInventory,
+  normalizeInvoiceRef,
+  resolveMaterialsOnSiteGovernance,
+  roundQty,
+  validateMivBeforeSave,
+  validateMrvBeforeSave,
+} from './services/materialsInventoryEngine';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -250,6 +260,7 @@ interface AuthenticatedRequest extends Request {
 
 function startWorkerServer() {
   const app = express();
+  app.disable('x-powered-by');
   const workerId = cluster.worker ? `Worker-${cluster.worker.id}` : 'Single-Worker';
 
   let inMemoryBackup: {
@@ -584,6 +595,11 @@ function startWorkerServer() {
         weightPercent: number;
         origBudget: number;
         isLumpSumRow: boolean;
+        costCategory?: string;
+        isFeeExempt?: boolean;
+        costPlusFeePercent?: number;
+        milestoneCondition?: string;
+        targetDate?: string;
       }
     >();
 
@@ -664,6 +680,35 @@ function startWorkerServer() {
       totalOrigBudget += origBudget;
       totalFinalBudget += effBudget;
 
+      const itemCostCategory =
+        typeof vItem.costCategory === 'string' && vItem.costCategory.trim()
+          ? vItem.costCategory.trim().slice(0, 120)
+          : existing?.costCategory;
+      const itemIsFeeExempt =
+        vItem.isFeeExempt !== undefined
+          ? Boolean(vItem.isFeeExempt)
+          : existing?.isFeeExempt !== undefined
+            ? Boolean(existing.isFeeExempt)
+            : undefined;
+      const rawItemFeePct =
+        vItem.costPlusFeePercent !== undefined && vItem.costPlusFeePercent !== null && vItem.costPlusFeePercent !== ''
+          ? Number(vItem.costPlusFeePercent)
+          : existing?.costPlusFeePercent !== undefined && existing?.costPlusFeePercent !== null
+            ? Number(existing.costPlusFeePercent)
+            : undefined;
+      const itemCostPlusFeePercent =
+        rawItemFeePct !== undefined && Number.isFinite(rawItemFeePct)
+          ? Math.min(100, Math.max(0, rawItemFeePct))
+          : undefined;
+      const itemMilestoneCondition =
+        typeof vItem.milestoneCondition === 'string' && vItem.milestoneCondition.trim()
+          ? vItem.milestoneCondition.trim().slice(0, 500)
+          : existing?.milestoneCondition;
+      const itemTargetDate =
+        typeof vItem.targetDate === 'string' && vItem.targetDate.trim()
+          ? vItem.targetDate.trim().slice(0, 32)
+          : existing?.targetDate;
+
       leafByNormCode.set(normCode, {
         code: normCode,
         normCode,
@@ -685,6 +730,11 @@ function startWorkerServer() {
         weightPercent: finalWeight,
         origBudget,
         isLumpSumRow: isLump,
+        ...(itemCostCategory ? { costCategory: itemCostCategory } : {}),
+        ...(itemIsFeeExempt !== undefined ? { isFeeExempt: itemIsFeeExempt } : {}),
+        ...(itemCostPlusFeePercent !== undefined ? { costPlusFeePercent: itemCostPlusFeePercent } : {}),
+        ...(itemMilestoneCondition ? { milestoneCondition: itemMilestoneCondition } : {}),
+        ...(itemTargetDate ? { targetDate: itemTargetDate } : {}),
       });
     }
 
@@ -694,6 +744,51 @@ function startWorkerServer() {
       totalFinalBudget: Math.round(totalFinalBudget),
       netAmountDelta: Math.round(totalFinalBudget - totalOrigBudget),
     };
+  };
+
+  const isGmpCeilingAmendmentRevisionOnServer = (rev: any): boolean => {
+    if (!rev || typeof rev !== 'object' || rev.isArchived === true) return false;
+    const st = String(rev.status || 'APPROVED').trim().toUpperCase();
+    if (st !== 'APPROVED' && st !== 'APPROVED_BY_EMPLOYER' && st !== 'FINAL_APPROVED') return false;
+    const rType = String(rev.type || '').trim().toUpperCase();
+    if (rType === 'PRICE_ADJUSTMENT' || rType === 'TIME_EXTENSION') return false;
+    if (
+      rev.gmpCeilingDelta !== undefined &&
+      rev.gmpCeilingDelta !== null &&
+      Number.isFinite(Number(rev.gmpCeilingDelta))
+    ) {
+      return true;
+    }
+    const voType = String(rev.variationType || '').trim().toUpperCase();
+    if (voType === 'CEILING_AMENDMENT') return true;
+    if (String(rev.sourceOrigin || '').trim().toUpperCase() === 'TECHNICAL_OFFICE_VARIATION') {
+      return false;
+    }
+    return rType === 'AMENDMENT';
+  };
+
+  const resolveEffectiveGmpCeilingOnServer = (project: any, excludeVariationId = ''): number => {
+    const cpTerms = project?.costPlusTerms || {};
+    const rawGmp = Math.max(0, Math.round(Number(cpTerms.gmpCeiling || 0)));
+    if (rawGmp <= 0) return 0;
+    const revs = Array.isArray(project?.revisions) ? project.revisions : [];
+    let gmpDelta = 0;
+    for (const r of revs) {
+      if (!isGmpCeilingAmendmentRevisionOnServer(r)) continue;
+      if (
+        excludeVariationId &&
+        (String(r?.sourceVariationId || '').trim() === excludeVariationId ||
+          String(r?.id || '').trim() === `rev_vo_${excludeVariationId}`)
+      ) {
+        continue;
+      }
+      const d =
+        r.gmpCeilingDelta !== undefined && r.gmpCeilingDelta !== null && Number.isFinite(Number(r.gmpCeilingDelta))
+          ? Number(r.gmpCeilingDelta)
+          : Number(r.amountDifference || 0);
+      if (Number.isFinite(d)) gmpDelta += d;
+    }
+    return Math.max(0, Math.round(rawGmp + gmpDelta));
   };
 
   const resolveBreakdownVariationMultiplierOnServer = (
@@ -709,23 +804,74 @@ function startWorkerServer() {
         return Number.isFinite(ic) && ic > 0 ? ic : 1;
       }
       const ls = project?.lumpSumTerms;
-      const coef =
-        ls?.variationCoefficient !== undefined
-          ? Number(ls.variationCoefficient)
-          : ls?.variationPlusMinusPercent !== undefined
-            ? 1 + Number(ls.variationPlusMinusPercent) / 100
-            : 1;
+      const baseCoefRaw = Number(ls?.variationCoefficient);
+      const baseCoef =
+        ls?.variationCoefficient !== undefined &&
+        ls?.variationCoefficient !== null &&
+        ls?.variationCoefficient !== '' &&
+        Number.isFinite(baseCoefRaw) &&
+        baseCoefRaw > 0
+          ? baseCoefRaw
+          : 1;
+      const pmRaw = Number(ls?.variationPlusMinusPercent);
+      const pmFactor =
+        ls?.variationPlusMinusPercent !== undefined &&
+        ls?.variationPlusMinusPercent !== null &&
+        ls?.variationPlusMinusPercent !== '' &&
+        Number.isFinite(pmRaw)
+          ? 1 + Math.max(-99, Math.min(200, pmRaw)) / 100
+          : 1;
+      const coef = Number((baseCoef * pmFactor).toFixed(6));
       return Number.isFinite(coef) && coef > 0 ? coef : 1;
     }
     if (cType === 'COST_PLUS' || cType.includes('مدیریت پیمان')) {
-      const feePct = Number(
-        existingNode?.costPlusFeePercent ??
-          project?.costPlusTerms?.baseManagementFeePercent ??
-          project?.costPlusTerms?.managementFeePercent ??
+      const isExempt =
+        item?.isFeeExempt !== undefined
+          ? Boolean(item.isFeeExempt)
+          : Boolean(existingNode?.isFeeExempt);
+      if (isExempt) return 1;
+
+      const cpTerms = project?.costPlusTerms || {};
+      const baseFee = Number(
+        cpTerms.baseManagementFeePercent ??
+          cpTerms.managementFeePercent ??
           project?.costPlusFeePercent ??
-          12
+          0
       );
-      return Number((1 + (Number.isFinite(feePct) && feePct >= 0 ? feePct : 12) / 100).toFixed(4));
+      const safeBaseFee = Number.isFinite(baseFee) && baseFee >= 0 ? Math.min(100, baseFee) : 0;
+
+      let feePct = safeBaseFee;
+      if (
+        item?.costPlusFeePercent !== undefined &&
+        item?.costPlusFeePercent !== null &&
+        item?.costPlusFeePercent !== '' &&
+        Number.isFinite(Number(item.costPlusFeePercent))
+      ) {
+        feePct = Math.min(100, Math.max(0, Number(item.costPlusFeePercent)));
+      } else if (
+        existingNode?.costPlusFeePercent !== undefined &&
+        existingNode?.costPlusFeePercent !== null &&
+        Number.isFinite(Number(existingNode.costPlusFeePercent))
+      ) {
+        feePct = Math.min(100, Math.max(0, Number(existingNode.costPlusFeePercent)));
+      } else if (cpTerms.feeModel === 'TIERED_BY_CATEGORY') {
+        const cat = String(item?.costCategory || existingNode?.costCategory || '');
+        const catUpper = cat.toUpperCase();
+        if (cat.includes('ماشین') || cat.includes('تجهیز کارگاه') || catUpper.includes('MACHINERY')) {
+          feePct = Math.min(100, Math.max(0, Number(cpTerms.machineryEquipmentFeePercent ?? safeBaseFee)));
+        } else if (
+          cat.includes('مصالح') ||
+          cat.includes('تجهیزات') ||
+          catUpper.includes('MATERIAL') ||
+          catUpper.includes('EQUIPMENT')
+        ) {
+          feePct = Math.min(100, Math.max(0, Number(cpTerms.materialsFeePercent ?? safeBaseFee)));
+        } else {
+          feePct = Math.min(100, Math.max(0, Number(cpTerms.laborSubcontractorFeePercent ?? safeBaseFee)));
+        }
+      }
+
+      return Number((1 + (Number.isFinite(feePct) && feePct >= 0 ? feePct : 0) / 100).toFixed(4));
     }
     return 1;
   };
@@ -753,7 +899,16 @@ function startWorkerServer() {
         const mult = resolveBreakdownVariationMultiplierOnServer(project, vItem, existingNode);
         weightedDelta += (leaf.budget - leaf.origBudget) * mult;
       }
-      return Math.round(weightedDelta);
+      const roundedWeighted = Math.round(weightedDelta);
+      if (
+        roundedWeighted === 0 &&
+        String(vo.variationType || '').trim().toUpperCase() === 'CEILING_AMENDMENT' &&
+        Number.isFinite(Number(vo.gmpCeilingDelta)) &&
+        Number(vo.gmpCeilingDelta) !== 0
+      ) {
+        return Math.round(Number(vo.gmpCeilingDelta));
+      }
+      return roundedWeighted;
     }
     if (Number.isFinite(Number(vo.netAmountDelta))) {
       return Math.round(Number(vo.netAmountDelta));
@@ -818,6 +973,223 @@ function startWorkerServer() {
     return { isEmployerActor, isOrgLeadership, isEmployerContractManager };
   };
 
+  const clampNumOnServer = (val: any, min: number, max: number, fallback: number): number => {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+  };
+
+  const sanitizeAndValidateContractDraftOnServer = (
+    rawInc: any,
+    options?: { existingDraft?: any }
+  ): { ok: boolean; sanitized?: any; reason?: string } => {
+    if (!rawInc || typeof rawInc !== 'object') return { ok: false, reason: 'ساختار قرارداد نامعتبر است.' };
+    const inc = { ...rawInc };
+
+    // Validate financial budgets are finite & non-negative
+    const rawInitBudget = inc.initialBudget !== undefined ? Number(inc.initialBudget) : 0;
+    if (!Number.isFinite(rawInitBudget) || rawInitBudget < 0) {
+      return { ok: false, reason: 'مبلغ اولیه قرارداد نمی‌تواند منفی یا نامعتبر باشد.' };
+    }
+    inc.initialBudget = Math.round(rawInitBudget);
+
+    if (inc.baseBudget !== undefined) {
+      const rawBase = Number(inc.baseBudget);
+      if (!Number.isFinite(rawBase) || rawBase < 0) {
+        return { ok: false, reason: 'مبلغ پایه قرارداد نمی‌تواند منفی یا نامعتبر باشد.' };
+      }
+      inc.baseBudget = Math.round(rawBase);
+    }
+
+    // Clamp statutory percentage fields into [0, 100]
+    if (inc.advancePaymentPercent !== undefined) {
+      inc.advancePaymentPercent = clampNumOnServer(inc.advancePaymentPercent, 0, 100, 0);
+    }
+    if (inc.advancePaymentDeductionPercent !== undefined) {
+      inc.advancePaymentDeductionPercent = clampNumOnServer(inc.advancePaymentDeductionPercent, 0, 100, 0);
+    }
+    if (inc.goodPerformanceRetentionPercent !== undefined) {
+      inc.goodPerformanceRetentionPercent = clampNumOnServer(inc.goodPerformanceRetentionPercent, 0, 100, 10);
+    }
+    if (inc.insurancePercent !== undefined) {
+      inc.insurancePercent = clampNumOnServer(inc.insurancePercent, 0, 100, 5);
+    }
+    if (inc.taxPercent !== undefined) {
+      inc.taxPercent = inc.isTaxExempt ? 0 : clampNumOnServer(inc.taxPercent, 0, 100, 3);
+    }
+    if (inc.vatPercent !== undefined) {
+      inc.vatPercent = inc.includeVat === false ? 0 : clampNumOnServer(inc.vatPercent, 0, 100, 10);
+    }
+
+    // Prevent non-admin users from injecting pre-approved revisions on unapproved drafts
+    if (Array.isArray(inc.revisions)) {
+      const existingApprovedIds = new Set<string>(
+        Array.isArray(options?.existingDraft?.revisions)
+          ? options!.existingDraft.revisions
+              .filter((r: any) => String(r?.status || '').toUpperCase() === 'APPROVED')
+              .map((r: any) => String(r?.id || '').trim())
+              .filter(Boolean)
+          : []
+      );
+      inc.revisions = inc.revisions
+        .filter((r: any) => r && typeof r === 'object')
+        .map((r: any) => {
+          const rid = String(r.id || '').trim();
+          const st = String(r.status || 'DRAFT').toUpperCase();
+          if (st === 'APPROVED' && !existingApprovedIds.has(rid)) {
+            return { ...r, status: 'UNDER_REVIEW' };
+          }
+          return r;
+        });
+    }
+
+    const cType = String(inc.contractType || '').trim().toUpperCase();
+
+    if (cType === 'LUMP_SUM') {
+      const ls = inc.lumpSumTerms && typeof inc.lumpSumTerms === 'object' ? inc.lumpSumTerms : {};
+      const validBasis = new Set(['CONTRACT_BREAKDOWN', 'BASE_PRICE_LIST', 'AGREED_INVOICE']);
+      const validAdj = new Set(['FIXED_NO_ADJUSTMENT', 'INDEX_BASED', 'FORMULA_BASED']);
+      inc.lumpSumTerms = {
+        ...ls,
+        variationValuationBasis: validBasis.has(String(ls.variationValuationBasis || ''))
+          ? ls.variationValuationBasis
+          : 'BASE_PRICE_LIST',
+        variationReferencePriceList:
+          typeof ls.variationReferencePriceList === 'string'
+            ? ls.variationReferencePriceList.trim().slice(0, 200)
+            : '',
+        variationPlusMinusPercent: clampNumOnServer(ls.variationPlusMinusPercent, -100, 100, 0),
+        variationCoefficient:
+          ls.variationCoefficient !== undefined && ls.variationCoefficient !== ''
+            ? clampNumOnServer(ls.variationCoefficient, 0, 10, 1)
+            : undefined,
+        maxVariationCeilingPercent: clampNumOnServer(ls.maxVariationCeilingPercent, 0, 100, 10),
+        adjustmentType: validAdj.has(String(ls.adjustmentType || ''))
+          ? ls.adjustmentType
+          : 'FIXED_NO_ADJUSTMENT',
+        milestonePaymentPolicy:
+          typeof ls.milestonePaymentPolicy === 'string'
+            ? ls.milestonePaymentPolicy.trim().slice(0, 1000)
+            : ls.milestonePaymentPolicy,
+      };
+
+      if (Array.isArray(inc.cbsMapping) && inc.cbsMapping.length > 0) {
+        let totalWeight = 0;
+        const cleanMapping = [];
+        for (const row of inc.cbsMapping) {
+          if (!row || typeof row !== 'object') return { ok: false };
+          const w = Number(row.financialWeightPercent ?? row.weightPercent ?? 0);
+          const amt = Number(row.allocatedAmount ?? 0);
+          if (!Number.isFinite(w) || w < 0 || w > 100 || !Number.isFinite(amt) || amt < 0) {
+            return { ok: false };
+          }
+          totalWeight += w;
+          cleanMapping.push({
+            ...row,
+            cbsCode: String(row.cbsCode || '').trim().slice(0, 64),
+            description: String(row.description || '').slice(0, 500),
+            milestoneCondition:
+              typeof row.milestoneCondition === 'string'
+                ? row.milestoneCondition.slice(0, 500)
+                : row.milestoneCondition,
+            weightPercent: w,
+            financialWeightPercent: w,
+            allocatedAmount: Math.round(amt),
+          });
+        }
+        if (Math.abs(totalWeight - 100) > 0.05) {
+          return { ok: false, reason: 'جمع وزن مراحل پرداخت در قرارداد سرجمع باید دقیقاً ۱۰۰٪ باشد.' };
+        }
+        inc.cbsMapping = cleanMapping;
+      }
+    } else if (cType === 'COST_PLUS') {
+      const cp = inc.costPlusTerms && typeof inc.costPlusTerms === 'object' ? inc.costPlusTerms : {};
+      const validFeeModels = new Set(['FLAT_PERCENT', 'TIERED_BY_CATEGORY', 'FIXED_FEE_PLUS_PERCENT']);
+      const rawFees = [
+        cp.baseManagementFeePercent,
+        cp.materialsFeePercent,
+        cp.laborSubcontractorFeePercent,
+        cp.machineryEquipmentFeePercent,
+      ];
+      for (const f of rawFees) {
+        if (f !== undefined && f !== null && f !== '') {
+          const nf = Number(f);
+          if (!Number.isFinite(nf) || nf < 0 || nf > 100) {
+            return { ok: false, reason: 'درصد حق‌الزحمه مدیریت پیمان باید بین ۰ تا ۱۰۰ باشد.' };
+          }
+        }
+      }
+      const fixedMonthly = cp.fixedMonthlyFeeAmount !== undefined ? Number(cp.fixedMonthlyFeeAmount) : 0;
+      const revFund = cp.revolvingFundAmount !== undefined ? Number(cp.revolvingFundAmount) : 0;
+      const gmp = cp.gmpCeiling !== undefined && cp.gmpCeiling !== null ? Number(cp.gmpCeiling) : 0;
+      if (
+        !Number.isFinite(fixedMonthly) || fixedMonthly < 0 ||
+        !Number.isFinite(revFund) || revFund < 0 ||
+        !Number.isFinite(gmp) || gmp < 0
+      ) {
+        return { ok: false, reason: 'مقادیر مالی مدیریت پیمان (GMP، تنخواه‌گردان یا کارمزد ثابت) نامعتبر یا منفی است.' };
+      }
+      if (gmp > 0 && revFund > gmp) {
+        return { ok: false, reason: 'مبلغ تنخواه‌گردان نمی‌تواند از سقف تضمین‌شده (GMP) بیشتر باشد.' };
+      }
+      if (gmp > 0 && inc.initialBudget > gmp) {
+        return { ok: false, reason: 'مبلغ کل برآوردی مدیریت پیمان نمی‌تواند از سقف تضمین‌شده (GMP) بیشتر باشد.' };
+      }
+      inc.costPlusTerms = {
+        ...cp,
+        feeModel: validFeeModels.has(String(cp.feeModel || '')) ? cp.feeModel : 'FLAT_PERCENT',
+        baseManagementFeePercent: clampNumOnServer(cp.baseManagementFeePercent, 0, 100, 0),
+        materialsFeePercent: clampNumOnServer(cp.materialsFeePercent, 0, 100, 0),
+        laborSubcontractorFeePercent: clampNumOnServer(cp.laborSubcontractorFeePercent, 0, 100, 0),
+        machineryEquipmentFeePercent: clampNumOnServer(cp.machineryEquipmentFeePercent, 0, 100, 0),
+        fixedMonthlyFeeAmount: Math.round(fixedMonthly),
+        revolvingFundAmount: Math.round(revFund),
+        revolvingFundReplenishPercent:
+          cp.revolvingFundReplenishPercent !== undefined && cp.revolvingFundReplenishPercent !== ''
+            ? clampNumOnServer(cp.revolvingFundReplenishPercent, 0, 100, 0)
+            : undefined,
+        gmpCeiling: gmp > 0 ? Math.round(gmp) : undefined,
+        deductionsOnFeeOnly: Boolean(cp.deductionsOnFeeOnly),
+        reimbursableCostsPolicy:
+          typeof cp.reimbursableCostsPolicy === 'string'
+            ? cp.reimbursableCostsPolicy.trim().slice(0, 1500)
+            : cp.reimbursableCostsPolicy,
+        nonReimbursableCostsPolicy:
+          typeof cp.nonReimbursableCostsPolicy === 'string'
+            ? cp.nonReimbursableCostsPolicy.trim().slice(0, 1500)
+            : cp.nonReimbursableCostsPolicy,
+      };
+
+      if (Array.isArray(inc.cbsMapping)) {
+        const cleanMapping = [];
+        for (const row of inc.cbsMapping) {
+          if (!row || typeof row !== 'object') return { ok: false };
+          const direct = Number(row.directCostAmount ?? row.estimatedCeiling ?? row.allocatedAmount ?? 0);
+          const feePct = row.isFeeExempt ? 0 : Number(row.costPlusFeePercent ?? 0);
+          if (!Number.isFinite(direct) || direct < 0 || !Number.isFinite(feePct) || feePct < 0 || feePct > 100) {
+            return { ok: false };
+          }
+          const cleanDirect = Math.round(direct);
+          cleanMapping.push({
+            ...row,
+            cbsCode: String(row.cbsCode || '').trim().slice(0, 64),
+            description: String(row.description || '').slice(0, 500),
+            isFeeExempt: Boolean(row.isFeeExempt),
+            costPlusFeePercent: row.isFeeExempt ? 0 : feePct,
+            directCostAmount: cleanDirect,
+            estimatedCeiling: cleanDirect,
+            allocatedAmount: cleanDirect,
+            allocatedAmountWithFee: Math.round(cleanDirect * (1 + (row.isFeeExempt ? 0 : feePct) / 100)),
+            costPlusBudgetMode: 'DIRECT_COST',
+          });
+        }
+        inc.cbsMapping = cleanMapping;
+      }
+    }
+
+    return { ok: true, sanitized: inc };
+  };
+
   const mergeNonAdminProjects = (
     existingProjects: any[],
     incomingProjects: any[],
@@ -829,6 +1201,7 @@ function startWorkerServer() {
       allowedProjectIds?: Set<string>;
       effectiveVariations?: any[];
       existingCbsNodes?: any[];
+      rejectedDrafts?: Array<{ id: string; reason: string }>;
     }
   ): any[] => {
     const existingList = Array.isArray(existingProjects) ? existingProjects : [];
@@ -871,21 +1244,31 @@ function startWorkerServer() {
 
       if (canReviseOwnPendingDraft) {
         // Authorized Employer contract manager may revise ONLY their own org's unapproved/rejected draft, forced to PENDING_APPROVAL
-        merged.push({
-          ...inc,
-          id: pid,
-          status: 'REGISTERED',
-          approvalStatus: 'PENDING_APPROVAL',
-          employerOrgId: existing.employerOrgId || inc.employerOrgId || actorOrgId || undefined,
-          createdByOrgId: existing.createdByOrgId || actorOrgId || undefined,
-          createdByUsername: existing.createdByUsername || actorUsername,
-          submittedForApprovalAt: Number(inc.submittedForApprovalAt) || Date.now(),
-          submittedForApprovalBy: inc.submittedForApprovalBy || actorUsername,
-          approvedBy: undefined,
-          approvedAt: undefined,
-          approvedShamsiDate: undefined,
-          rejectionReason: undefined,
-        });
+        const validated = sanitizeAndValidateContractDraftOnServer(inc, { existingDraft: existing });
+        if (!validated.ok || !validated.sanitized) {
+          options?.rejectedDrafts?.push({
+            id: pid,
+            reason: validated.reason || 'داده‌های ویرایش پیش‌نویس قرارداد نامعتبر است.',
+          });
+          merged.push(existing);
+        } else {
+          const safeInc = validated.sanitized;
+          merged.push({
+            ...safeInc,
+            id: pid,
+            status: 'REGISTERED',
+            approvalStatus: 'PENDING_APPROVAL',
+            employerOrgId: existing.employerOrgId || actorOrgId || undefined,
+            createdByOrgId: existing.createdByOrgId || actorOrgId || undefined,
+            createdByUsername: existing.createdByUsername || actorUsername,
+            submittedForApprovalAt: Number(safeInc.submittedForApprovalAt) || Date.now(),
+            submittedForApprovalBy: safeInc.submittedForApprovalBy || actorUsername,
+            approvedBy: undefined,
+            approvedAt: undefined,
+            approvedShamsiDate: undefined,
+            rejectionReason: undefined,
+          });
+        }
       } else if (inc && isOperational && (!allowedProjectIds || allowedProjectIds.has(pid))) {
         const safeUpdate: Record<string, any> = { ...existing };
         for (const field of OPERATIONAL_PROGRESS_FIELDS) {
@@ -943,6 +1326,15 @@ function startWorkerServer() {
                 totalDurationDelta += authoritativeDurationDays - prevDurationDays;
 
                 const safeRevType = rawRev.type === 'SCOPE_CHANGE' ? 'SCOPE_CHANGE' : 'AMENDMENT';
+                const frozenVoType = String(frozenVo.variationType || 'QUANTITY_CHANGE').trim().toUpperCase();
+                const isCeilingAmendVo = frozenVoType === 'CEILING_AMENDMENT';
+                const authoritativeGmpDelta = isCeilingAmendVo
+                  ? Math.round(
+                      Number.isFinite(Number(frozenVo.gmpCeilingDelta)) && Number(frozenVo.gmpCeilingDelta) !== 0
+                        ? Number(frozenVo.gmpCeilingDelta)
+                        : authoritativeAmtDiff
+                    )
+                  : undefined;
                 const cleanRev = {
                   id: expectedId,
                   version: typeof rawRev.version === 'string' ? rawRev.version.trim().slice(0, 160) : `ابلاغیه تغییر مقادیر`,
@@ -957,6 +1349,8 @@ function startWorkerServer() {
                   clauseRef: defaultClauseRef,
                   sourceVariationId: voId,
                   sourceOrigin: 'TECHNICAL_OFFICE_VARIATION',
+                  variationType: frozenVoType,
+                  ...(authoritativeGmpDelta !== undefined ? { gmpCeilingDelta: authoritativeGmpDelta } : {}),
                 };
                 nextRevs = nextRevs.filter(
                   (r: any) => String(r?.id || '') !== expectedId && String(r?.sourceVariationId || '') !== voId
@@ -983,16 +1377,25 @@ function startWorkerServer() {
         const pid = String(inc?.id || '').trim();
         if (!pid || handledIds.has(pid)) continue;
         handledIds.add(pid);
+        const validated = sanitizeAndValidateContractDraftOnServer(inc);
+        if (!validated.ok || !validated.sanitized) {
+          options?.rejectedDrafts?.push({
+            id: pid,
+            reason: validated.reason || 'داده‌های پیش‌نویس قرارداد نامعتبر است.',
+          });
+          continue;
+        }
+        const safeInc = validated.sanitized;
         newlyAdded.push({
-          ...inc,
+          ...safeInc,
           id: pid,
           status: 'REGISTERED',
           approvalStatus: 'PENDING_APPROVAL',
-          employerOrgId: inc.employerOrgId || actorOrgId || undefined,
-          createdByOrgId: actorOrgId || inc.createdByOrgId || undefined,
+          employerOrgId: actorOrgId || safeInc.employerOrgId || undefined,
+          createdByOrgId: actorOrgId || safeInc.createdByOrgId || undefined,
           createdByUsername: actorUsername,
-          submittedForApprovalAt: Number(inc.submittedForApprovalAt) || Date.now(),
-          submittedForApprovalBy: inc.submittedForApprovalBy || actorUsername,
+          submittedForApprovalAt: Number(safeInc.submittedForApprovalAt) || Date.now(),
+          submittedForApprovalBy: safeInc.submittedForApprovalBy || actorUsername,
           approvedBy: undefined,
           approvedAt: undefined,
           approvedShamsiDate: undefined,
@@ -1207,15 +1610,42 @@ function startWorkerServer() {
 
       if (isPendingOrRejected) {
         if (isEmployerContractManager && isActorProjectOwnerOnServer(proj, actorOrgId, actorUsername)) {
-          merged.push({
-            ...inc,
-            id: cid,
-            projectId: pid,
-            status: 'REGISTERED',
-            employerOrgId: proj.employerOrgId || inc.employerOrgId || actorOrgId || undefined,
-            createdByOrgId: existing.createdByOrgId || actorOrgId || undefined,
-            createdByUsername: existing.createdByUsername || actorUsername,
-          });
+          const validatedCbsDraft = sanitizeAndValidateContractDraftOnServer(
+            {
+              ...inc,
+              contractType: proj.contractType || inc.type,
+              initialBudget: inc.initialAmount ?? 0,
+              baseBudget: inc.baseBudgetAmount ?? inc.initialAmount ?? 0,
+            },
+            { existingDraft: existing }
+          );
+          if (!validatedCbsDraft.ok || !validatedCbsDraft.sanitized) {
+            merged.push(existing);
+          } else {
+            const safeDraft = validatedCbsDraft.sanitized;
+            merged.push({
+              ...inc,
+              id: cid,
+              projectId: pid,
+              type: proj.contractType || inc.type,
+              status: 'REGISTERED',
+              initialAmount: safeDraft.initialBudget,
+              baseBudgetAmount: safeDraft.baseBudget ?? safeDraft.initialBudget,
+              advancePaymentPercent: safeDraft.advancePaymentPercent ?? inc.advancePaymentPercent,
+              advancePaymentDeductionPercent: safeDraft.advancePaymentDeductionPercent ?? inc.advancePaymentDeductionPercent,
+              goodPerformanceRetentionPercent: safeDraft.goodPerformanceRetentionPercent ?? inc.goodPerformanceRetentionPercent,
+              insurancePercent: safeDraft.insurancePercent ?? inc.insurancePercent,
+              taxPercent: safeDraft.taxPercent ?? inc.taxPercent,
+              vatPercent: safeDraft.vatPercent ?? inc.vatPercent,
+              ...(safeDraft.lumpSumTerms ? { lumpSumTerms: safeDraft.lumpSumTerms } : {}),
+              ...(safeDraft.costPlusTerms ? { costPlusTerms: safeDraft.costPlusTerms } : {}),
+              ...(Array.isArray(safeDraft.revisions) ? { revisions: safeDraft.revisions } : {}),
+              ...(Array.isArray(safeDraft.cbsMapping) ? { cbsMapping: safeDraft.cbsMapping } : {}),
+              employerOrgId: proj.employerOrgId || inc.employerOrgId || actorOrgId || undefined,
+              createdByOrgId: existing.createdByOrgId || actorOrgId || undefined,
+              createdByUsername: existing.createdByUsername || actorUsername,
+            });
+          }
         } else {
           merged.push(existing);
         }
@@ -1275,6 +1705,15 @@ function startWorkerServer() {
               const prevDurationDays = clampDurationDaysOnServer(existingSameRev?.durationDifference);
               totalDurationDelta += authoritativeDurationDays - prevDurationDays;
 
+              const frozenVoType = String(frozenVo.variationType || 'QUANTITY_CHANGE').trim().toUpperCase();
+              const isCeilingAmendVo = frozenVoType === 'CEILING_AMENDMENT';
+              const authoritativeGmpDelta = isCeilingAmendVo
+                ? Math.round(
+                    Number.isFinite(Number(frozenVo.gmpCeilingDelta)) && Number(frozenVo.gmpCeilingDelta) !== 0
+                      ? Number(frozenVo.gmpCeilingDelta)
+                      : amtDiff
+                  )
+                : undefined;
               const cleanRev = {
                 id: expectedId,
                 version: typeof rawRev.version === 'string' ? rawRev.version.trim().slice(0, 160) : `ابلاغیه تغییر مقادیر`,
@@ -1289,6 +1728,8 @@ function startWorkerServer() {
                 clauseRef: defaultClauseRef,
                 sourceVariationId: voId,
                 sourceOrigin: 'TECHNICAL_OFFICE_VARIATION',
+                variationType: frozenVoType,
+                ...(authoritativeGmpDelta !== undefined ? { gmpCeilingDelta: authoritativeGmpDelta } : {}),
               };
               nextRevisions = nextRevisions.filter(
                 (r: any) => String(r?.id || '') !== expectedId && String(r?.sourceVariationId || '') !== voId
@@ -1380,11 +1821,32 @@ function startWorkerServer() {
           isActorProjectOwnerOnServer(proj, actorOrgId, actorUsername);
         if (!isPendingDraft) continue;
         handledIds.add(cid);
+        const validatedCbsDraft = sanitizeAndValidateContractDraftOnServer({
+          ...inc,
+          contractType: proj.contractType || inc.type,
+          initialBudget: inc.initialAmount ?? 0,
+          baseBudget: inc.baseBudgetAmount ?? inc.initialAmount ?? 0,
+        });
+        if (!validatedCbsDraft.ok || !validatedCbsDraft.sanitized) continue;
+        const safeDraft = validatedCbsDraft.sanitized;
         merged.push({
           ...inc,
           id: cid,
           projectId: pid,
+          type: proj.contractType || inc.type,
           status: 'REGISTERED',
+          initialAmount: safeDraft.initialBudget,
+          baseBudgetAmount: safeDraft.baseBudget ?? safeDraft.initialBudget,
+          advancePaymentPercent: safeDraft.advancePaymentPercent ?? inc.advancePaymentPercent,
+          advancePaymentDeductionPercent: safeDraft.advancePaymentDeductionPercent ?? inc.advancePaymentDeductionPercent,
+          goodPerformanceRetentionPercent: safeDraft.goodPerformanceRetentionPercent ?? inc.goodPerformanceRetentionPercent,
+          insurancePercent: safeDraft.insurancePercent ?? inc.insurancePercent,
+          taxPercent: safeDraft.taxPercent ?? inc.taxPercent,
+          vatPercent: safeDraft.vatPercent ?? inc.vatPercent,
+          ...(safeDraft.lumpSumTerms ? { lumpSumTerms: safeDraft.lumpSumTerms } : {}),
+          ...(safeDraft.costPlusTerms ? { costPlusTerms: safeDraft.costPlusTerms } : {}),
+          ...(Array.isArray(safeDraft.revisions) ? { revisions: safeDraft.revisions } : {}),
+          ...(Array.isArray(safeDraft.cbsMapping) ? { cbsMapping: safeDraft.cbsMapping } : {}),
           employerOrgId: proj.employerOrgId || inc.employerOrgId || actorOrgId || undefined,
           createdByOrgId: actorOrgId || inc.createdByOrgId || undefined,
           createdByUsername: actorUsername,
@@ -1456,6 +1918,117 @@ function startWorkerServer() {
     const merged: any[] = [];
     const modifiedProjectIds = new Set<string>();
 
+    const clampNumOnServer = (val: unknown, min: number, max: number, fallback = 0): number => {
+      const n = Number(val);
+      if (!Number.isFinite(n)) return fallback;
+      return Math.min(max, Math.max(min, n));
+    };
+
+    const resolveSafeCostPlusFeeOnServer = (rawNode: any, proj: any): { isFeeExempt: boolean; costPlusFeePercent: number } => {
+      const isExempt = Boolean(rawNode?.isFeeExempt);
+      if (isExempt) return { isFeeExempt: true, costPlusFeePercent: 0 };
+      const terms = proj?.costPlusTerms || {};
+      const baseFee = clampNumOnServer(terms.baseManagementFeePercent ?? terms.managementFeePercent ?? 0, 0, 100, 0);
+      if (
+        rawNode?.costPlusFeePercent !== undefined &&
+        rawNode?.costPlusFeePercent !== null &&
+        Number.isFinite(Number(rawNode.costPlusFeePercent))
+      ) {
+        return { isFeeExempt: false, costPlusFeePercent: clampNumOnServer(rawNode.costPlusFeePercent, 0, 100, baseFee) };
+      }
+      if (terms.feeModel === 'TIERED_BY_CATEGORY') {
+        const cat = String(rawNode?.costCategory || '');
+        if (cat.includes('ماشین') || cat.includes('تجهیز کارگاه')) {
+          return { isFeeExempt: false, costPlusFeePercent: clampNumOnServer(terms.machineryEquipmentFeePercent ?? baseFee, 0, 100, baseFee) };
+        }
+        if (cat.includes('مصالح') || cat.includes('تجهیزات')) {
+          return { isFeeExempt: false, costPlusFeePercent: clampNumOnServer(terms.materialsFeePercent ?? baseFee, 0, 100, baseFee) };
+        }
+        return { isFeeExempt: false, costPlusFeePercent: clampNumOnServer(terms.laborSubcontractorFeePercent ?? baseFee, 0, 100, baseFee) };
+      }
+      return { isFeeExempt: false, costPlusFeePercent: baseFee };
+    };
+
+    const sanitizeCbsNodeOnServer = (raw: any, nid: string, pid: string, proj: any, existing?: any) => {
+      const isCostPlusProj = String(proj?.contractType || '').trim().toUpperCase() === 'COST_PLUS';
+      const safeBudget = Math.round(clampNumOnServer(raw?.budget ?? existing?.budget ?? 0, 0, 1e16, 0));
+      const safeQty = clampNumOnServer(raw?.quantity ?? existing?.quantity ?? 1, 0, 1e12, 1);
+      const safeUnitPrice = clampNumOnServer(
+        raw?.unitPrice ?? existing?.unitPrice ?? (safeQty > 0 ? Math.round(safeBudget / safeQty) : safeBudget),
+        0,
+        1e16,
+        0
+      );
+      const safeWeight = Number(clampNumOnServer(raw?.weightPercent ?? existing?.weightPercent ?? 0, 0, 100, 0).toFixed(2));
+      const allowedStatuses = new Set(['ACTIVE', 'FROZEN', 'DRAFT', 'DEACTIVATED']);
+      const rawStatus = String(raw?.status || existing?.status || 'ACTIVE').trim().toUpperCase();
+      const safeStatus = allowedStatuses.has(rawStatus) ? rawStatus : 'ACTIVE';
+      const cpFee = isCostPlusProj ? resolveSafeCostPlusFeeOnServer(raw, proj) : null;
+      const cleanStr = (v: unknown, maxLen = 500): string | undefined => {
+        if (v === undefined || v === null) return undefined;
+        const s = String(v).trim();
+        return s ? s.slice(0, maxLen) : undefined;
+      };
+      return {
+        id: nid,
+        projectId: pid,
+        code: cleanStr(raw?.code ?? existing?.code, 64) || '01',
+        wbsCode: cleanStr(raw?.wbsCode ?? existing?.wbsCode, 64),
+        targetDate: cleanStr(raw?.targetDate ?? existing?.targetDate, 32),
+        title: cleanStr(raw?.title ?? existing?.title, 300) || `فعالیت ${cleanStr(raw?.code ?? existing?.code, 64) || ''}`.trim(),
+        description: cleanStr(raw?.description ?? existing?.description, 2000) || '',
+        parentId: raw?.parentId === null ? null : cleanStr(raw?.parentId ?? existing?.parentId, 128) || null,
+        level: Math.round(clampNumOnServer(raw?.level ?? existing?.level ?? 0, 0, 12, 0)),
+        sortOrder: Math.round(clampNumOnServer(raw?.sortOrder ?? existing?.sortOrder ?? 0, 0, 1e6, 0)),
+        isActive: raw?.isActive !== undefined ? Boolean(raw.isActive) : (existing?.isActive ?? true),
+        status: safeStatus,
+        unit: cleanStr(raw?.unit ?? existing?.unit, 64) || 'پروژه',
+        quantity: safeQty,
+        unitPrice: safeUnitPrice,
+        budget: safeBudget,
+        weightPercent: safeWeight,
+        milestoneCondition: cleanStr(raw?.milestoneCondition ?? existing?.milestoneCondition, 500),
+        costCategory: cleanStr(raw?.costCategory ?? existing?.costCategory, 120),
+        ...(isCostPlusProj && cpFee
+          ? {
+              isFeeExempt: cpFee.isFeeExempt,
+              costPlusFeePercent: cpFee.costPlusFeePercent,
+              directCostAmount: safeBudget,
+              costPlusBudgetMode: 'DIRECT_COST',
+            }
+          : {
+              isFeeExempt: false,
+              costPlusFeePercent:
+                raw?.costPlusFeePercent !== undefined
+                  ? clampNumOnServer(raw.costPlusFeePercent, 0, 100, 0)
+                  : existing?.costPlusFeePercent,
+            }),
+        actualProgress:
+          raw?.actualProgress !== undefined
+            ? clampNumOnServer(raw.actualProgress, 0, 100, 0)
+            : existing?.actualProgress,
+        progressPercent:
+          raw?.progressPercent !== undefined
+            ? clampNumOnServer(raw.progressPercent, 0, 100, 0)
+            : existing?.progressPercent,
+        plannedProgress:
+          raw?.plannedProgress !== undefined
+            ? clampNumOnServer(raw.plannedProgress, 0, 100, 0)
+            : existing?.plannedProgress,
+        actualCost:
+          raw?.actualCost !== undefined
+            ? Math.round(clampNumOnServer(raw.actualCost, 0, 1e16, 0))
+            : existing?.actualCost,
+        responsibleUser: cleanStr(raw?.responsibleUser ?? existing?.responsibleUser, 120) || 'مدیر پروژه',
+        isContractBaseline:
+          raw?.isContractBaseline !== undefined ? Boolean(raw.isContractBaseline) : existing?.isContractBaseline,
+        notes: Array.isArray(raw?.notes) ? raw.notes.slice(0, 200) : (existing?.notes || []),
+        attachments: Array.isArray(raw?.attachments) ? raw.attachments.slice(0, 100) : (existing?.attachments || []),
+        auditLogs: Array.isArray(raw?.auditLogs) ? raw.auditLogs.slice(0, 200) : (existing?.auditLogs || []),
+        updatedAt: Number(raw?.updatedAt) || Date.now(),
+      };
+    };
+
     // 1. Evaluate all existing CBS nodes
     for (const existing of existingList) {
       const nid = String(existing?.id || '').trim();
@@ -1478,10 +2051,11 @@ function startWorkerServer() {
         proj.approvalStatus === 'PENDING_APPROVAL' || proj.approvalStatus === 'REJECTED';
 
       if (isPendingOrRejected) {
-        // Owner Employer Contract Manager may freely revise/remove nodes on their own pending draft
+        // Owner Employer Contract Manager may revise/remove nodes on their own pending draft (server-sanitized + normalized)
         if (isEmployerContractManager && isActorProjectOwnerOnServer(proj, actorOrgId, actorUsername)) {
+          modifiedProjectIds.add(pid);
           if (inc) {
-            merged.push({ ...inc, id: nid, projectId: pid });
+            merged.push(sanitizeCbsNodeOnServer(inc, nid, pid, proj, existing));
           }
           // If !inc on owner's own pending draft, deletion is allowed
         } else {
@@ -1545,10 +2119,22 @@ function startWorkerServer() {
                 };
           merged.push({
             ...existing,
-            actualProgress: inc.actualProgress !== undefined ? inc.actualProgress : existing.actualProgress,
-            progressPercent: inc.progressPercent !== undefined ? inc.progressPercent : existing.progressPercent,
-            plannedProgress: inc.plannedProgress !== undefined ? inc.plannedProgress : existing.plannedProgress,
-            actualCost: inc.actualCost !== undefined ? inc.actualCost : existing.actualCost,
+            actualProgress:
+              inc.actualProgress !== undefined
+                ? clampNumOnServer(inc.actualProgress, 0, 100, existing.actualProgress || 0)
+                : existing.actualProgress,
+            progressPercent:
+              inc.progressPercent !== undefined
+                ? clampNumOnServer(inc.progressPercent, 0, 100, existing.progressPercent || 0)
+                : existing.progressPercent,
+            plannedProgress:
+              inc.plannedProgress !== undefined
+                ? clampNumOnServer(inc.plannedProgress, 0, 100, existing.plannedProgress || 0)
+                : existing.plannedProgress,
+            actualCost:
+              inc.actualCost !== undefined
+                ? Math.round(clampNumOnServer(inc.actualCost, 0, 1e16, existing.actualCost || 0))
+                : existing.actualCost,
             // Strictly derive mutated financial/structural fields from the server-verified frozen VO leaf item
             title: verifiedLeaf.title,
             description: verifiedLeaf.title,
@@ -1556,12 +2142,15 @@ function startWorkerServer() {
             quantity: verifiedLeaf.quantity,
             unitPrice: verifiedLeaf.unitPrice,
             budget: verifiedLeaf.budget,
+            ...(String(proj?.contractType || '').trim().toUpperCase() === 'COST_PLUS'
+              ? { directCostAmount: verifiedLeaf.budget, costPlusBudgetMode: 'DIRECT_COST' }
+              : {}),
             weightPercent: verifiedLeaf.weightPercent,
             lastVariationId: vid,
             addedViaVariationId: existing.addedViaVariationId,
             preVariationSnapshot: preSnap,
             updatedAt: Number(inc.updatedAt) || Date.now(),
-            // Preserve immutable structural identity
+            // Preserve immutable structural & fee identity
             id: existing.id,
             projectId: existing.projectId,
             code: existing.code,
@@ -1569,6 +2158,12 @@ function startWorkerServer() {
             level: existing.level,
             isActive: existing.isActive,
             status: existing.status,
+            isFeeExempt: existing.isFeeExempt,
+            costPlusFeePercent: existing.isFeeExempt ? 0 : existing.costPlusFeePercent,
+            costCategory: existing.costCategory,
+            wbsCode: existing.wbsCode,
+            targetDate: existing.targetDate,
+            milestoneCondition: existing.milestoneCondition,
           });
         } else if (isRollbackOfDeletedVo) {
           modifiedProjectIds.add(pid);
@@ -1581,6 +2176,9 @@ function startWorkerServer() {
             quantity: snap.quantity ?? existing.quantity,
             unitPrice: snap.unitPrice ?? existing.unitPrice,
             budget: snap.budget ?? existing.budget,
+            ...(String(proj?.contractType || '').trim().toUpperCase() === 'COST_PLUS'
+              ? { directCostAmount: snap.budget ?? existing.budget }
+              : {}),
             weightPercent: snap.weightPercent ?? existing.weightPercent,
             updatedAt: Number(inc.updatedAt) || Date.now(),
           };
@@ -1588,14 +2186,27 @@ function startWorkerServer() {
           delete nextRow.preVariationSnapshot;
           merged.push(nextRow);
         } else {
+          // On approved contracts without a verified frozen VO, preserve all baseline & financial fields immutably
           merged.push({
             ...existing,
-            actualProgress: inc.actualProgress !== undefined ? inc.actualProgress : existing.actualProgress,
-            progressPercent: inc.progressPercent !== undefined ? inc.progressPercent : existing.progressPercent,
-            plannedProgress: inc.plannedProgress !== undefined ? inc.plannedProgress : existing.plannedProgress,
-            actualCost: inc.actualCost !== undefined ? inc.actualCost : existing.actualCost,
+            actualProgress:
+              isEmployerContractManager && inc.actualProgress !== undefined
+                ? clampNumOnServer(inc.actualProgress, 0, 100, existing.actualProgress || 0)
+                : existing.actualProgress,
+            progressPercent:
+              isEmployerContractManager && inc.progressPercent !== undefined
+                ? clampNumOnServer(inc.progressPercent, 0, 100, existing.progressPercent || 0)
+                : existing.progressPercent,
+            plannedProgress:
+              isEmployerContractManager && inc.plannedProgress !== undefined
+                ? clampNumOnServer(inc.plannedProgress, 0, 100, existing.plannedProgress || 0)
+                : existing.plannedProgress,
+            actualCost:
+              isEmployerContractManager && inc.actualCost !== undefined
+                ? Math.round(clampNumOnServer(inc.actualCost, 0, 1e16, existing.actualCost || 0))
+                : existing.actualCost,
             updatedAt: Number(inc.updatedAt) || Date.now(),
-            // Preserve immutable structural baseline
+            // Preserve immutable structural baseline & fee/contract metadata
             id: existing.id,
             projectId: existing.projectId,
             code: existing.code,
@@ -1609,6 +2220,14 @@ function startWorkerServer() {
             weightPercent: existing.weightPercent,
             isActive: existing.isActive,
             status: existing.status,
+            isFeeExempt: existing.isFeeExempt,
+            costPlusFeePercent: existing.isFeeExempt ? 0 : existing.costPlusFeePercent,
+            costCategory: existing.costCategory,
+            directCostAmount: existing.directCostAmount,
+            costPlusBudgetMode: existing.costPlusBudgetMode,
+            wbsCode: existing.wbsCode,
+            targetDate: existing.targetDate,
+            milestoneCondition: existing.milestoneCondition,
           });
         }
       } else {
@@ -1632,7 +2251,8 @@ function startWorkerServer() {
 
       if (isPendingOrRejected) {
         if (isEmployerContractManager && isActorProjectOwnerOnServer(proj, actorOrgId, actorUsername)) {
-          merged.push({ ...inc, id: nid, projectId: pid });
+          modifiedProjectIds.add(pid);
+          merged.push(sanitizeCbsNodeOnServer(inc, nid, pid, proj));
         }
         continue;
       }
@@ -1644,18 +2264,30 @@ function startWorkerServer() {
         const verifiedLeaf = voSummary?.leafByNormCode.get(normNodeCode) || null;
         if (vid && verifiedLeaf && (verifiedLeaf.budget > 0 || verifiedLeaf.quantity > 0)) {
           modifiedProjectIds.add(pid);
+          const sanitizedVoNode = sanitizeCbsNodeOnServer(
+            {
+              ...inc,
+              code: verifiedLeaf.code,
+              title: verifiedLeaf.title,
+              description: verifiedLeaf.title,
+              unit: verifiedLeaf.unit,
+              quantity: verifiedLeaf.quantity,
+              unitPrice: verifiedLeaf.unitPrice,
+              budget: verifiedLeaf.budget,
+              weightPercent: verifiedLeaf.weightPercent,
+              ...(verifiedLeaf.costCategory !== undefined ? { costCategory: verifiedLeaf.costCategory } : {}),
+              ...(verifiedLeaf.isFeeExempt !== undefined ? { isFeeExempt: verifiedLeaf.isFeeExempt } : {}),
+              ...(verifiedLeaf.costPlusFeePercent !== undefined ? { costPlusFeePercent: verifiedLeaf.costPlusFeePercent } : {}),
+              ...(verifiedLeaf.milestoneCondition !== undefined ? { milestoneCondition: verifiedLeaf.milestoneCondition } : {}),
+              ...(verifiedLeaf.targetDate !== undefined ? { targetDate: verifiedLeaf.targetDate } : {}),
+              isContractBaseline: false,
+            },
+            nid,
+            pid,
+            proj
+          );
           merged.push({
-            ...inc,
-            id: nid,
-            projectId: pid,
-            code: verifiedLeaf.code,
-            title: verifiedLeaf.title,
-            description: verifiedLeaf.title,
-            unit: verifiedLeaf.unit,
-            quantity: verifiedLeaf.quantity,
-            unitPrice: verifiedLeaf.unitPrice,
-            budget: verifiedLeaf.budget,
-            weightPercent: verifiedLeaf.weightPercent,
+            ...sanitizedVoNode,
             isContractBaseline: false,
             addedViaVariationId: vid,
             lastVariationId: vid,
@@ -2062,6 +2694,116 @@ function startWorkerServer() {
     return { billedMinuteIds, rejectedStmtMinuteIds };
   };
 
+  const ALLOWED_MINUTE_CATEGORIES_ON_SERVER = new Set([
+    'WORK_VOLUME',
+    'HIDDEN_WORK',
+    'SITE_MATERIAL',
+    'DEMOLITION',
+    'EXTRA_ORDER',
+    'RECTIFICATION',
+    'PROGRESS_CBS',
+    'MILESTONE_DELIVERY',
+    'COST_PLUS_EXPENSE',
+    'PROGRESS',
+    'WORK_DONE',
+    'VARIATION',
+    'EXTRA_WORK',
+    'HANDOVER',
+    'DELIVERY',
+    'SUSPENSION',
+    'MATERIAL_ON_SITE',
+    'COST_REIMBURSEMENT',
+    'GENERAL',
+    'OTHER',
+  ]);
+
+  const sanitizeMinuteFieldsOnServer = (
+    inc: any,
+    existing: any | null,
+    options?: { allowArchived?: boolean }
+  ): any => {
+    const next: any = { ...inc };
+    const clampStr = (field: string, maxLen: number) => {
+      if (typeof next[field] === 'string') {
+        next[field] = next[field].trim().slice(0, maxLen);
+      }
+    };
+    clampStr('number', 80);
+    clampStr('title', 300);
+    clampStr('subject', 300);
+    clampStr('description', 4000);
+    clampStr('notes', 4000);
+    clampStr('location', 300);
+    clampStr('date', 40);
+    clampStr('periodStart', 40);
+    clampStr('periodEnd', 40);
+    clampStr('category', 64);
+    clampStr('discipline', 120);
+    clampStr('createdBy', 120);
+    clampStr('createdById', 120);
+    clampStr('supersededReason', 1000);
+    clampStr('originalMinuteId', 120);
+    clampStr('archivedFromMinuteId', 120);
+
+    if (next.minuteCategory !== undefined && next.minuteCategory !== null && next.minuteCategory !== '') {
+      const normCat = String(next.minuteCategory).trim().toUpperCase();
+      if (ALLOWED_MINUTE_CATEGORIES_ON_SERVER.has(normCat)) {
+        next.minuteCategory = normCat;
+      } else if (existing?.minuteCategory) {
+        next.minuteCategory = existing.minuteCategory;
+      } else {
+        next.minuteCategory = 'WORK_DONE';
+      }
+    }
+
+    if (next.cbsBasisMode !== undefined && next.cbsBasisMode !== null && next.cbsBasisMode !== '') {
+      const normBasis = String(next.cbsBasisMode).trim().toUpperCase();
+      if (normBasis === 'PERCENT' || normBasis === 'QUANTITY') {
+        next.cbsBasisMode = normBasis;
+      } else if (existing?.cbsBasisMode) {
+        next.cbsBasisMode = existing.cbsBasisMode;
+      } else {
+        delete next.cbsBasisMode;
+      }
+    }
+
+    if (next.isRectification !== undefined) {
+      next.isRectification = next.isRectification === true;
+    }
+
+    if (!options?.allowArchived) {
+      if (existing) {
+        next.isArchived = existing.isArchived === true;
+      } else {
+        delete next.isArchived;
+      }
+    }
+    if (existing) {
+      next.isSuperseded = existing.isSuperseded === true;
+      if (!existing.isSuperseded) {
+        delete next.supersededByMinuteId;
+        delete next.supersededByMinuteNumber;
+        delete next.supersededAt;
+        delete next.supersededBy;
+        delete next.supersededReason;
+      }
+    } else {
+      delete next.isSuperseded;
+      delete next.supersededByMinuteId;
+      delete next.supersededByMinuteNumber;
+      delete next.supersededAt;
+      delete next.supersededBy;
+      delete next.supersededReason;
+    }
+
+    return next;
+  };
+
+  const isBreakdownProjectOnServer = (proj: any): boolean => {
+    const ct = String(proj?.contractType || '').trim().toUpperCase();
+    return ct === 'CBS' || ct === 'LUMP_SUM' || ct === 'COST_PLUS';
+  };
+
   const mergeNonAdminMinutes = (
     existingMinutes: any[],
     incomingMinutes: any[],
@@ -2083,9 +2825,15 @@ function startWorkerServer() {
 
     const canAccessProject = (pid: string): boolean => {
       if (!allowedProjectIds) return true;
-      if (!pid) return true;
+      if (!pid) return false;
       return allowedProjectIds.has(pid);
     };
+
+    const existingMinuteById = new Map<string, any>();
+    for (const em of existingList) {
+      const eid = String(em?.id || '').trim();
+      if (eid) existingMinuteById.set(eid, em);
+    }
 
     const lockedProjectIds = new Set<string>();
     for (const p of projectsList) {
@@ -2127,7 +2875,7 @@ function startWorkerServer() {
       const inc = incomingMap.get(id);
 
       // Cross-project isolation: actors cannot modify or delete minutes outside their assigned projects
-      if (pid && !canAccessProject(pid)) {
+      if (!canAccessProject(pid)) {
         merged.push(existing);
         const numNorm = normalizeDigitStrOnServer(existing.number);
         if (numNorm) activeNumberKeySet.add(`${pid}::${numNorm}`);
@@ -2148,11 +2896,15 @@ function startWorkerServer() {
       const isHardFrozen = isMinuteHardFrozenOnServer(existing);
       const isEmployerTier = isMinuteFinalApprovedOnServer(existing);
       const isInRejectedStmtOnly = rejectedStmtMinuteIds.has(id) && !isBilled;
+      let isAuthorizedRejectedReopen = false;
 
       // Billed minutes (included in any non-rejected, non-superseded statement), hard-frozen minutes,
       // or Employer-approved minutes when accessed by non-Employer actors cannot be deleted or tampered with.
-      // Exception: Employer/Consultant may legally mark an UNBILLED final-approved minute as Superseded (with documented reason).
-      if (isBilled || ((isHardFrozen || (isEmployerTier && !isEmployer)) && !isInRejectedStmtOnly)) {
+      // Exceptions:
+      // 1) Employer/Consultant may legally mark an UNBILLED final-approved minute as Superseded (with documented reason).
+      // 2) An unbilled minute attached exclusively to a REJECTED statement may ONLY be explicitly reopened to DRAFT (unfrozen)
+      //    by Employer/Consultant or the minute's owning Contractor org — never silently mutated while remaining approved/frozen.
+      if (isBilled || isHardFrozen || (isEmployerTier && !isEmployer)) {
         if (
           !isBilled &&
           isEmployerTier &&
@@ -2184,15 +2936,33 @@ function startWorkerServer() {
           });
           continue;
         }
-        merged.push(existing);
-        const numNorm = normalizeDigitStrOnServer(existing.number);
-        if (numNorm) activeNumberKeySet.add(`${pid}::${numNorm}`);
-        continue;
+        const isExplicitReopenToDraft =
+          Boolean(inc) &&
+          isInRejectedStmtOnly &&
+          String(inc.status || '').trim().toUpperCase() === 'DRAFT' &&
+          inc.isFinalFrozen !== true &&
+          (isEmployer ||
+            isConsultant ||
+            (isContractor &&
+              (!existing.ownerOrgId ||
+                String(existing.ownerOrgId).trim() === normActorOrgId)));
+        if (isExplicitReopenToDraft) {
+          isAuthorizedRejectedReopen = true;
+        } else {
+          merged.push(existing);
+          const numNorm = normalizeDigitStrOnServer(existing.number);
+          if (numNorm) activeNumberKeySet.add(`${pid}::${numNorm}`);
+          continue;
+        }
       }
 
       // Strict Inter-Org Custody Lock: an actor may not edit or delete a minute held by another organization
       const holderOrgId = String(existing.currentOrgId || existing.ownerOrgId || '').trim();
-      const isInActorCustody = !holderOrgId || !normActorOrgId || holderOrgId === normActorOrgId;
+      const isInActorCustody =
+        isAuthorizedRejectedReopen ||
+        !holderOrgId ||
+        !normActorOrgId ||
+        holderOrgId === normActorOrgId;
 
       // Deletion guard: only Draft/Rejected minutes belonging to the actor's org (and in actor custody) may be deleted
       if (!inc) {
@@ -2217,8 +2987,8 @@ function startWorkerServer() {
       }
 
       // Prevent forging approval status beyond actor's org authority
-      let safeStatus = inc.status ?? existing.status ?? 'DRAFT';
-      let safeFrozen = Boolean(inc.isFinalFrozen);
+      let safeStatus = isAuthorizedRejectedReopen ? 'DRAFT' : (inc.status ?? existing.status ?? 'DRAFT');
+      let safeFrozen = isAuthorizedRejectedReopen ? false : Boolean(inc.isFinalFrozen);
       if (!isEmployer && isMinuteFinalApprovedOnServer(inc)) {
         safeStatus = existing.status || 'DRAFT';
         safeFrozen = Boolean(existing.isFinalFrozen);
@@ -2227,22 +2997,27 @@ function startWorkerServer() {
         safeFrozen = false;
       }
 
+      const sanitizedInc = sanitizeMinuteFieldsOnServer(inc, existing);
+
       // Prevent duplicate minute number on rename within the same project
-      const nextNumNorm = normalizeDigitStrOnServer(inc.number ?? existing.number);
+      const nextNumNorm = normalizeDigitStrOnServer(sanitizedInc.number ?? existing.number);
       const existingNumNorm = normalizeDigitStrOnServer(existing.number);
       const numKey = nextNumNorm ? `${pid}::${nextNumNorm}` : '';
       const resolvedNumber =
         numKey && nextNumNorm !== existingNumNorm && activeNumberKeySet.has(numKey)
           ? existing.number
-          : (inc.number ?? existing.number);
+          : (sanitizedInc.number ?? existing.number);
 
       const finalMinute = {
-        ...inc,
+        ...sanitizedInc,
         id: existing.id,
         projectId: existing.projectId,
         number: resolvedNumber,
-        createdById: existing.createdById ?? inc.createdById,
-        ownerOrgId: existing.ownerOrgId ?? inc.ownerOrgId,
+        createdById: existing.createdById ?? sanitizedInc.createdById,
+        ownerOrgId: existing.ownerOrgId || normActorOrgId || undefined,
+        currentOrgId: isAuthorizedRejectedReopen
+          ? (existing.ownerOrgId || normActorOrgId || undefined)
+          : (sanitizedInc.currentOrgId ?? existing.currentOrgId ?? existing.ownerOrgId ?? normActorOrgId ?? undefined),
         status: safeStatus,
         workflowStatus: safeStatus,
         isFinalFrozen: safeFrozen,
@@ -2256,15 +3031,31 @@ function startWorkerServer() {
     for (const inc of incomingList) {
       const id = String(inc?.id || '').trim();
       const pid = String(inc?.projectId || '').trim();
-      if (!id || handledIds.has(id)) continue;
-      if (pid && !canAccessProject(pid)) continue;
-      if (pid && lockedProjectIds.has(pid)) continue;
+      if (!id || !pid || handledIds.has(id)) continue;
+      if (!canAccessProject(pid)) continue;
+      if (lockedProjectIds.has(pid)) continue;
       handledIds.add(id);
 
-      // Allow archived historical copies created during rejected-statement revision
+      // Allow archived historical copies ONLY when tied to an actual rejected-statement minute in the same project
       if (inc.isArchived === true) {
+        const origId = String(inc.originalMinuteId || inc.archivedFromMinuteId || '').trim();
+        const origMin = origId ? existingMinuteById.get(origId) : null;
+        if (
+          !origId ||
+          !rejectedStmtMinuteIds.has(origId) ||
+          !origMin ||
+          String(origMin.projectId || '').trim() !== pid
+        ) {
+          continue;
+        }
+        const sanitizedArchived = sanitizeMinuteFieldsOnServer(inc, null, { allowArchived: true });
         merged.push({
-          ...inc,
+          ...sanitizedArchived,
+          id,
+          projectId: pid,
+          isArchived: true,
+          ownerOrgId: origMin.ownerOrgId || normActorOrgId || undefined,
+          currentOrgId: origMin.ownerOrgId || normActorOrgId || undefined,
           isFinalFrozen: false,
           status: 'DRAFT',
           workflowStatus: 'DRAFT',
@@ -2272,28 +3063,39 @@ function startWorkerServer() {
         continue;
       }
 
+      const sanitizedNew = sanitizeMinuteFieldsOnServer(inc, null);
+
       // Block duplicate minute numbers within the same project
-      const numNorm = normalizeDigitStrOnServer(inc.number);
+      const numNorm = normalizeDigitStrOnServer(sanitizedNew.number);
       const numKey = numNorm ? `${pid}::${numNorm}` : '';
       if (numKey && activeNumberKeySet.has(numKey)) {
         continue;
       }
 
       // Block forging pre-approved status on creation
-      let safeStatus = inc.status || 'DRAFT';
-      let safeFrozen = Boolean(inc.isFinalFrozen);
-      if (!isEmployer && isMinuteFinalApprovedOnServer(inc)) {
+      let safeStatus = sanitizedNew.status || 'DRAFT';
+      let safeFrozen = Boolean(sanitizedNew.isFinalFrozen);
+      if (!isEmployer && isMinuteFinalApprovedOnServer(sanitizedNew)) {
         safeStatus = 'DRAFT';
         safeFrozen = false;
-      } else if (isContractor && isMinuteConsultantTierOnServer(inc)) {
+      } else if (isContractor && isMinuteConsultantTierOnServer(sanitizedNew)) {
         safeStatus = 'DRAFT';
         safeFrozen = false;
       }
 
+      const normSafeStatus = String(safeStatus).trim().toUpperCase();
+      const safeOwnerOrgId = normActorOrgId || undefined;
+      const safeCurrentOrgId =
+        normSafeStatus === 'DRAFT'
+          ? safeOwnerOrgId
+          : (sanitizedNew.currentOrgId || safeOwnerOrgId);
+
       merged.push({
-        ...inc,
-        ownerOrgId: inc.ownerOrgId || normActorOrgId || undefined,
-        currentOrgId: inc.currentOrgId || inc.ownerOrgId || normActorOrgId || undefined,
+        ...sanitizedNew,
+        id,
+        projectId: pid,
+        ownerOrgId: safeOwnerOrgId,
+        currentOrgId: safeCurrentOrgId,
         status: safeStatus,
         workflowStatus: safeStatus,
         isFinalFrozen: safeFrozen,
@@ -2486,7 +3288,9 @@ function startWorkerServer() {
     existing: any | null,
     inc: any,
     actorOrgType: string,
-    cbsNodes?: any[]
+    cbsNodes?: any[],
+    project?: any | null,
+    parentMinute?: any | null
   ): any => {
     const normOrg = String(actorOrgType || '').trim().toUpperCase();
     const next = sanitizeMetreValuesOnServer(inc, existing);
@@ -2501,11 +3305,27 @@ function startWorkerServer() {
       }
     };
 
-    const isCbsRow = Boolean(existing?.cbsNodeId || existing?.cbsEntryBasis || next.cbsNodeId || next.cbsEntryBasis);
-    const cbsAuth = isCbsRow ? findAuthoritativeCbsNodeOnServer(existing || next, cbsNodes) : null;
+    const isBreakdownProj = isBreakdownProjectOnServer(project);
+    const isCbsRow =
+      isBreakdownProj ||
+      Boolean(existing?.cbsNodeId || existing?.cbsEntryBasis || next.cbsNodeId || next.cbsEntryBasis);
+    const cbsAuth = isCbsRow
+      ? findAuthoritativeCbsNodeOnServer(existing || next, cbsNodes) ||
+        findAuthoritativeCbsNodeOnServer(next, cbsNodes)
+      : null;
     const existingBasis = existing ? resolveMetreRowBasisOnServer(existing) : resolveMetreRowBasisOnServer(next);
     const incomingBasis = resolveMetreRowBasisOnServer(next);
     const isBasisSwitching = Boolean(existing && isCbsRow && existingBasis !== incomingBasis);
+
+    const applyAuthoritativeCbsPricing = (targetBasis: 'PERCENT' | 'QUANTITY') => {
+      if (!cbsAuth) return;
+      const effBasis: 'PERCENT' | 'QUANTITY' =
+        targetBasis === 'QUANTITY' && cbsAuth.qtyUnitPrice > 0 ? 'QUANTITY' : 'PERCENT';
+      next.cbsNodeId = existing?.cbsNodeId || cbsAuth.node.id;
+      next.cbsEntryBasis = effBasis;
+      next.unit = effBasis === 'PERCENT' ? 'درصد' : cbsAuth.rawUnit;
+      next.unitPrice = effBasis === 'PERCENT' ? cbsAuth.pctUnitPrice : cbsAuth.qtyUnitPrice;
+    };
 
     if (normOrg === 'EMPLOYER') {
       if (existing && existing.contractorTotal !== undefined) {
@@ -2516,10 +3336,7 @@ function startWorkerServer() {
       }
       if (existing && isCbsRow) {
         if (isBasisSwitching && cbsAuth && cbsAuth.targetQty > 0) {
-          next.cbsNodeId = existing.cbsNodeId || cbsAuth.node.id;
-          next.cbsEntryBasis = incomingBasis;
-          next.unit = incomingBasis === 'PERCENT' ? 'درصد' : cbsAuth.rawUnit;
-          next.unitPrice = incomingBasis === 'PERCENT' ? cbsAuth.pctUnitPrice : cbsAuth.qtyUnitPrice;
+          applyAuthoritativeCbsPricing(incomingBasis);
           if (existing.contractorTotal !== undefined) {
             next.contractorTotal = convertCbsTotalOnServer(
               Number(existing.contractorTotal),
@@ -2536,9 +3353,13 @@ function startWorkerServer() {
               cbsAuth.targetQty
             );
           }
+        } else if (cbsAuth) {
+          applyAuthoritativeCbsPricing(existingBasis);
         } else {
           preserveFields(['cbsNodeId', 'cbsEntryBasis', 'unit', 'unitPrice']);
         }
+      } else if (!existing && isCbsRow && cbsAuth) {
+        applyAuthoritativeCbsPricing(incomingBasis);
       }
     } else if (normOrg === 'CONSULTANT') {
       preserveFields(EMPLOYER_METRE_AUDIT_FIELDS);
@@ -2550,10 +3371,7 @@ function startWorkerServer() {
         preserveFields(REVIEW_LOCKED_METRE_COMMERCIAL_FIELDS);
       } else if (existing && isCbsRow) {
         if (isBasisSwitching && cbsAuth && cbsAuth.targetQty > 0) {
-          next.cbsNodeId = existing.cbsNodeId || cbsAuth.node.id;
-          next.cbsEntryBasis = incomingBasis;
-          next.unit = incomingBasis === 'PERCENT' ? 'درصد' : cbsAuth.rawUnit;
-          next.unitPrice = incomingBasis === 'PERCENT' ? cbsAuth.pctUnitPrice : cbsAuth.qtyUnitPrice;
+          applyAuthoritativeCbsPricing(incomingBasis);
           if (existing.contractorTotal !== undefined) {
             next.contractorTotal = convertCbsTotalOnServer(
               Number(existing.contractorTotal),
@@ -2562,9 +3380,13 @@ function startWorkerServer() {
               cbsAuth.targetQty
             );
           }
+        } else if (cbsAuth) {
+          applyAuthoritativeCbsPricing(existingBasis);
         } else {
           preserveFields(['cbsNodeId', 'cbsEntryBasis', 'unit', 'unitPrice']);
         }
+      } else if (!existing && isCbsRow && cbsAuth) {
+        applyAuthoritativeCbsPricing(incomingBasis);
       }
     } else {
       // Contractor (or unspecified non-admin role) cannot forge consultant/employer audit fields
@@ -2575,8 +3397,37 @@ function startWorkerServer() {
         preserveFields(REVIEW_LOCKED_METRE_COMMERCIAL_FIELDS);
       } else if (isCbsRow && cbsAuth) {
         // Authoritative unit price from CBS baseline prevents client-side price tampering
-        next.cbsNodeId = next.cbsNodeId || cbsAuth.node.id;
-        next.unitPrice = incomingBasis === 'PERCENT' ? cbsAuth.pctUnitPrice : cbsAuth.qtyUnitPrice;
+        applyAuthoritativeCbsPricing(existing ? existingBasis : incomingBasis);
+      }
+    }
+
+    // Breakdown contracts (CBS / LUMP_SUM / COST_PLUS): forbid negative progress/cost values
+    // unless the parent minute is explicitly marked as a rectification minute.
+    const isRectificationMinute = Boolean(
+      parentMinute?.isRectification === true ||
+      String(parentMinute?.minuteCategory || '').trim().toUpperCase() === 'RECTIFICATION'
+    );
+    if (isBreakdownProj && !isRectificationMinute) {
+      const nonNegFields = [
+        'count',
+        'partialTotal',
+        'contractorCount',
+        'contractorTotal',
+        'consultantCount',
+        'consultantTotal',
+        'employerCount',
+        'employerTotal',
+      ];
+      for (const f of nonNegFields) {
+        if (next[f] !== undefined && next[f] !== null && Number(next[f]) < 0) {
+          next[f] = 0;
+        }
+      }
+      if (next.isDeduction === true) {
+        next.isDeduction = false;
+      }
+      if (next.multiplier !== undefined && Number(next.multiplier) < 0) {
+        next.multiplier = Math.abs(Number(next.multiplier)) || 1;
       }
     }
 
@@ -2590,9 +3441,13 @@ function startWorkerServer() {
             ? Number(next.contractorTotal)
             : undefined;
     if (authoritativeTotal !== undefined && Number.isFinite(authoritativeTotal)) {
-      next.partialTotal = authoritativeTotal;
+      const safeAuthTotal =
+        isBreakdownProj && !isRectificationMinute
+          ? Math.max(0, authoritativeTotal)
+          : authoritativeTotal;
+      next.partialTotal = safeAuthTotal;
       if (next.isManualPartialTotal || isCbsRow) {
-        next.count = authoritativeTotal;
+        next.count = safeAuthTotal;
       }
     }
 
@@ -2623,17 +3478,25 @@ function startWorkerServer() {
 
     const canAccessProject = (pid: string): boolean => {
       if (!allowedProjectIds) return true;
-      if (!pid) return true;
+      if (!pid) return false;
       return allowedProjectIds.has(pid);
     };
+
+    const projectById = new Map<string, any>();
+    for (const p of projectsList) {
+      const pid = String(p?.id || '').trim();
+      if (pid) projectById.set(pid, p);
+    }
 
     // Build set of non-leaf CBS parent node IDs and codes per project so summary headers cannot be billed in hamyar_metres
     const cbsParentIdsByProj = new Map<string, Set<string>>();
     const cbsParentCodesByProj = new Map<string, Set<string>>();
+    const projectsWithActiveCbsNodes = new Set<string>();
     const allCbsNodesArr = Array.isArray(existingCbsNodes) ? existingCbsNodes : [];
     for (const n of allCbsNodesArr) {
       if (!n || n.isArchived) continue;
       const npid = String(n.projectId || '').trim();
+      if (npid) projectsWithActiveCbsNodes.add(npid);
       const parentId = String(n.parentId || '').trim();
       if (npid && parentId) {
         if (!cbsParentIdsByProj.has(npid)) cbsParentIdsByProj.set(npid, new Set<string>());
@@ -2747,6 +3610,89 @@ function startWorkerServer() {
       return creatorOrgId === normActorOrgId;
     };
 
+    const getBreakdownCapRatioOnServer = (proj: any): number | null => {
+      const ct = String(proj?.contractType || '').trim().toUpperCase();
+      if (ct === 'LUMP_SUM') {
+        const maxVar = Math.min(
+          100,
+          Math.max(
+            0,
+            Number(
+              proj?.lumpSumTerms?.maxVariationCeilingPercent ??
+                proj?.lumpSumTerms?.variationPlusMinusPercent ??
+                25
+            )
+          )
+        );
+        return 1 + maxVar / 100;
+      }
+      if (ct === 'CBS') {
+        const maxVar = Math.min(
+          100,
+          Math.max(0, Number(proj?.cbsTerms?.maxVariationCeilingPercent ?? 20))
+        );
+        return 1 + maxVar / 100;
+      }
+      return null;
+    };
+
+    const isMetreActiveForCumulativeCap = (row: any): boolean => {
+      if (!row || row.isArchived === true) return false;
+      const mid = String(row.minuteId || '').trim();
+      if (mid) {
+        const parent = minuteMap.get(mid) || preMinuteMap.get(mid);
+        if (parent) {
+          if (parent.isArchived === true || parent.isSuperseded === true) return false;
+          const st = String(parent.status || '').trim().toUpperCase();
+          if (st === 'REJECTED') return false;
+        }
+      }
+      return true;
+    };
+
+    const computeBreakdownRowRatioOnServer = (
+      row: any
+    ): { key: string; ratio: number } | null => {
+      const pid = String(row?.projectId || '').trim();
+      if (!pid) return null;
+      const proj = projectById.get(pid);
+      if (getBreakdownCapRatioOnServer(proj) === null) return null;
+      const cbsAuth = findAuthoritativeCbsNodeOnServer(row, allCbsNodesArr);
+      if (!cbsAuth) return null;
+      const effQty =
+        row.employerTotal !== undefined && row.employerTotal !== null
+          ? Number(row.employerTotal)
+          : row.consultantTotal !== undefined && row.consultantTotal !== null
+            ? Number(row.consultantTotal)
+            : row.contractorTotal !== undefined && row.contractorTotal !== null
+              ? Number(row.contractorTotal)
+              : Number(row.partialTotal ?? 0);
+      if (!Number.isFinite(effQty)) return null;
+      const basis = resolveMetreRowBasisOnServer(row);
+      let ratio = 0;
+      if (basis === 'PERCENT') {
+        ratio = effQty / 100;
+      } else if (cbsAuth.targetQty > 0) {
+        ratio = effQty / cbsAuth.targetQty;
+      } else if (cbsAuth.budget > 0 && Number(row.unitPrice) > 0) {
+        ratio = (effQty * Number(row.unitPrice)) / cbsAuth.budget;
+      }
+      return { key: `${pid}::${String(cbsAuth.node.id)}`, ratio };
+    };
+
+    // Track cumulative progress ratios per (projectId, cbsNodeId) across active rows to block cap bypasses on LUMP_SUM/CBS
+    const cumulativeRatioByNodeKey = new Map<string, number>();
+    for (const ex of existingList) {
+      if (!isMetreActiveForCumulativeCap(ex)) continue;
+      const info = computeBreakdownRowRatioOnServer(ex);
+      if (info) {
+        cumulativeRatioByNodeKey.set(
+          info.key,
+          (cumulativeRatioByNodeKey.get(info.key) || 0) + info.ratio
+        );
+      }
+    }
+
     const incomingMap = new Map<string, any>();
     for (const inc of incomingList) {
       const id = String(inc?.id || '').trim();
@@ -2768,7 +3714,7 @@ function startWorkerServer() {
       const inc = incomingMap.get(id);
 
       // Cross-project isolation
-      if (pid && !canAccessProject(pid)) {
+      if (!canAccessProject(pid)) {
         merged.push(existing);
         continue;
       }
@@ -2785,6 +3731,10 @@ function startWorkerServer() {
       }
 
       const atomicFreeze = isAtomicEmployerFreezeTransition(existing.minuteId);
+      const proj = projectById.get(pid) || null;
+      const parentMin = existing.minuteId
+        ? (minuteMap.get(String(existing.minuteId).trim()) || preMinuteMap.get(String(existing.minuteId).trim()) || null)
+        : null;
 
       if (!inc) {
         // Block deletions during atomic freeze transition
@@ -2793,21 +3743,34 @@ function startWorkerServer() {
           continue;
         }
         // Allow deletion if parent minute no longer exists or is editable by actor's org
-        const parentMin = existing.minuteId ? (preMinuteMap.get(String(existing.minuteId).trim()) || minuteMap.get(String(existing.minuteId).trim())) : null;
-        if (parentMin) {
-          const pStatus = String(parentMin.status || 'DRAFT').trim().toUpperCase();
+        const delParentMin = existing.minuteId
+          ? (preMinuteMap.get(String(existing.minuteId).trim()) || minuteMap.get(String(existing.minuteId).trim()))
+          : null;
+        if (delParentMin) {
+          const pStatus = String(delParentMin.status || 'DRAFT').trim().toUpperCase();
           const isCurrentOrgHolder =
-            !parentMin.currentOrgId ||
-            String(parentMin.currentOrgId).trim() === normActorOrgId;
+            !delParentMin.currentOrgId ||
+            String(delParentMin.currentOrgId).trim() === normActorOrgId;
           const isOwnerOrg =
-            !parentMin.ownerOrgId ||
-            String(parentMin.ownerOrgId).trim() === normActorOrgId;
+            !delParentMin.ownerOrgId ||
+            String(delParentMin.ownerOrgId).trim() === normActorOrgId;
           const canDeleteFromParent =
             (pStatus === 'DRAFT' || pStatus === 'REJECTED')
               ? isOwnerOrg || isCurrentOrgHolder
               : isCurrentOrgHolder;
           if (!canDeleteFromParent) {
             merged.push(existing);
+            continue;
+          }
+        }
+        // Row legitimately deleted: subtract its ratio from the running cumulative tracker
+        if (isMetreActiveForCumulativeCap(existing)) {
+          const exRatioInfo = computeBreakdownRowRatioOnServer(existing);
+          if (exRatioInfo) {
+            cumulativeRatioByNodeKey.set(
+              exRatioInfo.key,
+              (cumulativeRatioByNodeKey.get(exRatioInfo.key) || 0) - exRatioInfo.ratio
+            );
           }
         }
         continue;
@@ -2827,12 +3790,26 @@ function startWorkerServer() {
         // On Employer's atomic FINAL_APPROVE transition, permit stamping ONLY employer audit fields + consistent effective total
         const stamped: any = { ...existing };
         const sanitizedInc = sanitizeMetreValuesOnServer(inc, existing);
+        const isBreakdownProj = isBreakdownProjectOnServer(proj);
+        const isRectMin = Boolean(
+          parentMin?.isRectification === true ||
+          String(parentMin?.minuteCategory || '').trim().toUpperCase() === 'RECTIFICATION'
+        );
         for (const f of EMPLOYER_METRE_AUDIT_FIELDS) {
           if (sanitizedInc[f] !== undefined) {
-            stamped[f] = sanitizedInc[f];
+            let val = sanitizedInc[f];
+            if (
+              isBreakdownProj &&
+              !isRectMin &&
+              (f === 'employerTotal' || f === 'employerCount') &&
+              Number(val) < 0
+            ) {
+              val = 0;
+            }
+            stamped[f] = val;
           }
         }
-        const effTotal =
+        const effTotalRaw =
           stamped.employerTotal !== undefined && stamped.employerTotal !== null
             ? Number(stamped.employerTotal)
             : stamped.consultantTotal !== undefined && stamped.consultantTotal !== null
@@ -2840,9 +3817,10 @@ function startWorkerServer() {
               : stamped.contractorTotal !== undefined && stamped.contractorTotal !== null
                 ? Number(stamped.contractorTotal)
                 : Number(stamped.partialTotal ?? 0);
-        if (Number.isFinite(effTotal)) {
+        if (Number.isFinite(effTotalRaw)) {
+          const effTotal = isBreakdownProj && !isRectMin ? Math.max(0, effTotalRaw) : effTotalRaw;
           stamped.partialTotal = effTotal;
-          if (stamped.isManualPartialTotal || stamped.cbsNodeId || stamped.cbsEntryBasis) {
+          if (stamped.isManualPartialTotal || stamped.cbsNodeId || stamped.cbsEntryBasis || isBreakdownProj) {
             stamped.count = effTotal;
           }
         }
@@ -2850,25 +3828,82 @@ function startWorkerServer() {
         continue;
       }
 
-      const safeRow = enforceTriPartyMetreFieldsOnServer(existing, inc, actorOrgType, existingCbsNodes);
-      merged.push({
+      const targetParentMin = inc.minuteId
+        ? (minuteMap.get(String(inc.minuteId).trim()) || preMinuteMap.get(String(inc.minuteId).trim()) || parentMin)
+        : parentMin;
+      const safeRow = enforceTriPartyMetreFieldsOnServer(
+        existing,
+        inc,
+        actorOrgType,
+        allCbsNodesArr,
+        proj,
+        targetParentMin
+      );
+      const candidateRow = {
         ...safeRow,
         id: existing.id,
         projectId: existing.projectId,
-      });
+      };
+
+      // Server-side cumulative cap guard for LUMP_SUM / CBS contracts (non-Employer actors cannot exceed contractual variation ceiling)
+      const capRatio = getBreakdownCapRatioOnServer(proj);
+      if (capRatio !== null && !isEmployer && isMetreActiveForCumulativeCap(candidateRow)) {
+        const exRatioInfo = isMetreActiveForCumulativeCap(existing)
+          ? computeBreakdownRowRatioOnServer(existing)
+          : null;
+        const nextRatioInfo = computeBreakdownRowRatioOnServer(candidateRow);
+        if (nextRatioInfo) {
+          const prevForSameKey =
+            exRatioInfo && exRatioInfo.key === nextRatioInfo.key ? exRatioInfo.ratio : 0;
+          const currentCum = cumulativeRatioByNodeKey.get(nextRatioInfo.key) || 0;
+          const projectedCum = currentCum - prevForSameKey + nextRatioInfo.ratio;
+          if (nextRatioInfo.ratio > prevForSameKey + 0.0001 && projectedCum > capRatio + 0.0001) {
+            merged.push(existing);
+            continue;
+          }
+          if (exRatioInfo && exRatioInfo.key !== nextRatioInfo.key) {
+            cumulativeRatioByNodeKey.set(
+              exRatioInfo.key,
+              (cumulativeRatioByNodeKey.get(exRatioInfo.key) || 0) - exRatioInfo.ratio
+            );
+          }
+          cumulativeRatioByNodeKey.set(nextRatioInfo.key, projectedCum);
+        }
+      }
+
+      merged.push(candidateRow);
     }
 
     // 2. Append valid new metres
     for (const inc of incomingList) {
       const id = String(inc?.id || '').trim();
       const pid = String(inc?.projectId || '').trim();
-      if (!id || handledIds.has(id)) continue;
-      if (pid && !canAccessProject(pid)) continue;
-      if (pid && lockedProjectIds.has(pid)) continue;
+      if (!id || !pid || handledIds.has(id)) continue;
+      if (!canAccessProject(pid)) continue;
+      if (lockedProjectIds.has(pid)) continue;
       handledIds.add(id);
 
+      const proj = projectById.get(pid) || null;
+      const parentMin = inc.minuteId
+        ? (minuteMap.get(String(inc.minuteId).trim()) || preMinuteMap.get(String(inc.minuteId).trim()) || null)
+        : null;
+
+      // Archived historical metre copies are ONLY allowed when belonging to an archived/rejected-statement minute in the same project
       if (inc.isArchived === true) {
-        merged.push(sanitizeMetreValuesOnServer(inc, null));
+        const mid = String(inc.minuteId || '').trim();
+        const validArchivedParent =
+          parentMin &&
+          String(parentMin.projectId || '').trim() === pid &&
+          (parentMin.isArchived === true || rejectedStmtMinuteIds.has(mid));
+        if (!validArchivedParent) {
+          continue;
+        }
+        merged.push({
+          ...sanitizeMetreValuesOnServer(inc, null),
+          id,
+          projectId: pid,
+          isArchived: true,
+        });
         continue;
       }
 
@@ -2885,7 +3920,42 @@ function startWorkerServer() {
         continue;
       }
 
-      merged.push(enforceTriPartyMetreFieldsOnServer(null, inc, actorOrgType, existingCbsNodes));
+      // Breakdown projects with an active baseline CBS/Milestone/Cost-Section tree require every metre row to resolve to an authoritative leaf node
+      const isBreakdownProj = isBreakdownProjectOnServer(proj);
+      if (isBreakdownProj && projectsWithActiveCbsNodes.has(pid)) {
+        const cbsAuth = findAuthoritativeCbsNodeOnServer({ ...inc, projectId: pid }, allCbsNodesArr);
+        if (!cbsAuth) {
+          continue;
+        }
+      }
+
+      const safeNewRow = {
+        ...enforceTriPartyMetreFieldsOnServer(
+          null,
+          { ...inc, projectId: pid },
+          actorOrgType,
+          allCbsNodesArr,
+          proj,
+          parentMin
+        ),
+        id,
+        projectId: pid,
+      };
+
+      const capRatio = getBreakdownCapRatioOnServer(proj);
+      if (capRatio !== null && !isEmployer && isMetreActiveForCumulativeCap(safeNewRow)) {
+        const nextRatioInfo = computeBreakdownRowRatioOnServer(safeNewRow);
+        if (nextRatioInfo) {
+          const currentCum = cumulativeRatioByNodeKey.get(nextRatioInfo.key) || 0;
+          const projectedCum = currentCum + nextRatioInfo.ratio;
+          if (nextRatioInfo.ratio > 0.0001 && projectedCum > capRatio + 0.0001) {
+            continue;
+          }
+          cumulativeRatioByNodeKey.set(nextRatioInfo.key, projectedCum);
+        }
+      }
+
+      merged.push(safeNewRow);
     }
 
     return merged;
@@ -3523,6 +4593,14 @@ function startWorkerServer() {
             const ic = Number(raw.independentCoefficient);
             if (Number.isFinite(ic) && ic > 0 && ic <= 100) nextItem.independentCoefficient = ic;
           }
+          if (typeof raw.costCategory === 'string') nextItem.costCategory = raw.costCategory.trim().slice(0, 120);
+          if (raw.isFeeExempt !== undefined) nextItem.isFeeExempt = Boolean(raw.isFeeExempt);
+          if (raw.costPlusFeePercent !== undefined && raw.costPlusFeePercent !== null && raw.costPlusFeePercent !== '') {
+            const fp = Number(raw.costPlusFeePercent);
+            if (Number.isFinite(fp) && fp >= 0 && fp <= 100) nextItem.costPlusFeePercent = fp;
+          }
+          if (typeof raw.milestoneCondition === 'string') nextItem.milestoneCondition = raw.milestoneCondition.trim().slice(0, 500);
+          if (typeof raw.targetDate === 'string') nextItem.targetDate = raw.targetDate.trim().slice(0, 32);
         }
 
         // Strict tri-party column isolation: each organization may ONLY modify its own review column
@@ -3555,8 +4633,9 @@ function startWorkerServer() {
         if (isLockedMidWorkflow) continue;
 
         const normCode = normalizeCbsCodeOnServer(code);
-        const baselineCbsNode = !isExistingVo && isBreakdown ? cbsByNormCode.get(normCode) : undefined;
-        const baselineEstRow = !isExistingVo && !isBreakdown ? estByNormCode.get(normCode) : undefined;
+        // Always bind against authoritative baseline CBS/Estimate even when editing an existing DRAFT VO
+        const baselineCbsNode = isBreakdown ? cbsByNormCode.get(normCode) : undefined;
+        const baselineEstRow = !isBreakdown ? estByNormCode.get(normCode) : undefined;
         const isAuthBaseline = Boolean(baselineCbsNode || baselineEstRow);
 
         const nextItem: any = {
@@ -3604,6 +4683,13 @@ function startWorkerServer() {
             Number(baselineCbsNode.unitPrice || 0) <= 0;
           nextItem.originalWeightFactor = cleanWeight(baselineCbsNode.weightPercent, 0) ?? 0;
           nextItem.cbsNodeId = baselineCbsNode.id;
+          if (baselineCbsNode.costCategory) nextItem.costCategory = String(baselineCbsNode.costCategory).slice(0, 120);
+          if (baselineCbsNode.isFeeExempt !== undefined) nextItem.isFeeExempt = Boolean(baselineCbsNode.isFeeExempt);
+          if (baselineCbsNode.costPlusFeePercent !== undefined && Number.isFinite(Number(baselineCbsNode.costPlusFeePercent))) {
+            nextItem.costPlusFeePercent = Math.min(100, Math.max(0, Number(baselineCbsNode.costPlusFeePercent)));
+          }
+          if (baselineCbsNode.milestoneCondition) nextItem.milestoneCondition = String(baselineCbsNode.milestoneCondition).slice(0, 500);
+          if (baselineCbsNode.targetDate) nextItem.targetDate = String(baselineCbsNode.targetDate).slice(0, 32);
         } else if (baselineEstRow) {
           nextItem.originalAmount = Math.round(
             Number(nextItem.originalQty || 0) * Number(nextItem.unitPrice || 0)
@@ -3611,6 +4697,29 @@ function startWorkerServer() {
         } else {
           nextItem.originalAmount = 0;
           if (raw.isLumpSumRow !== undefined) nextItem.isLumpSumRow = Boolean(raw.isLumpSumRow);
+          if (typeof raw.costCategory === 'string' && raw.costCategory.trim()) {
+            nextItem.costCategory = raw.costCategory.trim().slice(0, 120);
+          } else {
+            delete nextItem.costCategory;
+          }
+          if (raw.isFeeExempt !== undefined) {
+            nextItem.isFeeExempt = Boolean(raw.isFeeExempt);
+          }
+          if (raw.costPlusFeePercent !== undefined && raw.costPlusFeePercent !== null && raw.costPlusFeePercent !== '') {
+            const fp = Number(raw.costPlusFeePercent);
+            if (Number.isFinite(fp) && fp >= 0 && fp <= 100) nextItem.costPlusFeePercent = fp;
+            else delete nextItem.costPlusFeePercent;
+          }
+          if (typeof raw.milestoneCondition === 'string' && raw.milestoneCondition.trim()) {
+            nextItem.milestoneCondition = raw.milestoneCondition.trim().slice(0, 500);
+          } else {
+            delete nextItem.milestoneCondition;
+          }
+          if (typeof raw.targetDate === 'string' && raw.targetDate.trim()) {
+            nextItem.targetDate = raw.targetDate.trim().slice(0, 32);
+          } else {
+            delete nextItem.targetDate;
+          }
         }
 
         if (typeof raw.priceListId === 'string') nextItem.priceListId = raw.priceListId.trim().slice(0, 80);
@@ -3905,7 +5014,9 @@ function startWorkerServer() {
       : [];
     const nowIso = new Date().toISOString();
     const safeMode =
-      rawSnap.adjustmentMode === 'CBS_FORMULA_EPC' || rawSnap.adjustmentMode === 'CBS_INDEX'
+      rawSnap.adjustmentMode === 'CBS_FORMULA_EPC' ||
+      rawSnap.adjustmentMode === 'CBS_INDEX' ||
+      rawSnap.adjustmentMode === 'DISABLED'
         ? rawSnap.adjustmentMode
         : 'UNIT_PRICE_INDEX';
     return {
@@ -3957,6 +5068,7 @@ function startWorkerServer() {
     recordedStatementNetAmount?: number;
     deductedProvisionalAmount?: number;
     linkedProvisionalAdjustmentId?: string;
+    enforcedCbsFormulaParams?: Record<string, any>;
   } => {
     const {
       project,
@@ -3998,7 +5110,7 @@ function startWorkerServer() {
     );
 
     if (cbsStmt && Array.isArray(cbsStmt.values)) {
-      const cbsCfg = resolveCbsAdjustmentConfig(project, adjustment);
+      const cbsCfg = resolveCbsAdjustmentConfig(project, adjustment, { enforceContractTerms: true });
       const cbsBd = computeCbsStatementPeriodBreakdown({
         projectId: pid,
         statement: cbsStmt,
@@ -4016,8 +5128,8 @@ function startWorkerServer() {
       const totalDays = Math.max(1, Number(adjustment?.totalDays || 1));
       const coeff =
         adjustment?.coefficient !== undefined && Number.isFinite(Number(adjustment.coefficient))
-          ? Number(adjustment.coefficient)
-          : cbsCfg.suggestedDefaultCoeff;
+          ? Math.min(1, Number(adjustment.coefficient))
+          : Math.min(1, cbsCfg.suggestedDefaultCoeff);
       const selectedCodes = Array.isArray(adjustment?.selectedRootCodes)
         ? adjustment.selectedRootCodes.map((c: any) => normalizeCbsCodeClean(String(c || '')))
         : [];
@@ -4082,6 +5194,13 @@ function startWorkerServer() {
             amountMap: cbsBd.foreignMap,
             selectedCodes: selectedCodes.length > 0 ? selectedCodes : undefined,
           });
+          const voPortion = resolveCbsRootEffectiveAmountFromBreakdown({
+            rootCode: normChCode,
+            cbsNodes: projNodes,
+            projectId: pid,
+            amountMap: cbsBd.voChapterMap,
+            selectedCodes: selectedCodes.length > 0 ? selectedCodes : undefined,
+          });
 
           const baseIdx = Number(idx?.baseIndex || 0);
           const perfIdx = Number(idx?.performanceIndex || 0);
@@ -4089,6 +5208,21 @@ function startWorkerServer() {
             idx?.capIndex !== undefined && Number.isFinite(Number(idx.capIndex))
               ? Number(idx.capIndex)
               : undefined;
+          const idxStarredBase =
+            idx?.starredBaseIndex !== undefined &&
+            Number.isFinite(Number(idx.starredBaseIndex)) &&
+            Number(idx.starredBaseIndex) > 0
+              ? Number(idx.starredBaseIndex)
+              : undefined;
+          const effectiveVoBase =
+            idxStarredBase ??
+            cbsBd.voWeightedBaseIndexMap.get(normChCode) ??
+            (adjustment?.starredBaseIndexOverride !== undefined &&
+            Number.isFinite(Number(adjustment.starredBaseIndexOverride)) &&
+            Number(adjustment.starredBaseIndexOverride) > 0
+              ? Number(adjustment.starredBaseIndexOverride)
+              : undefined);
+
           const computed = computeAdjustmentChapterValue({
             amount,
             baseIdx,
@@ -4097,6 +5231,8 @@ function startWorkerServer() {
             coeff,
             delayType,
             capIdx,
+            starredPortionAmount: voPortion,
+            starredBaseIndexOverride: effectiveVoBase,
             adjustableFactor: cbsCfg.adjustableFactor,
           });
 
@@ -4108,18 +5244,34 @@ function startWorkerServer() {
             weightedRawGrowthSum += periodShareWork * (computed.effectivePerfIdx / baseIdx - 1);
           }
 
+          const prevCumAmt = resolveCbsRootEffectiveAmountFromBreakdown({
+            rootCode: normChCode,
+            cbsNodes: projNodes,
+            projectId: pid,
+            amountMap: cbsBd.prevCumulativeMap,
+            selectedCodes: selectedCodes.length > 0 ? selectedCodes : undefined,
+          });
+          const currCumAmt = resolveCbsRootEffectiveAmountFromBreakdown({
+            rootCode: normChCode,
+            cbsNodes: projNodes,
+            projectId: pid,
+            amountMap: cbsBd.currCumulativeMap,
+            selectedCodes: selectedCodes.length > 0 ? selectedCodes : undefined,
+          });
+
           chapterLines.push({
             periodId: String(period?.id || '').slice(0, 80),
             chapterCode: String(idx?.chapterCode || normChCode).slice(0, 80),
             disciplineKey: String(idx?.discipline || 'CBS').slice(0, 40),
-            prevCumulativeWork: 0,
-            currCumulativeWork: Math.round(amount),
+            prevCumulativeWork: Math.round(prevCumAmt),
+            currCumulativeWork: Math.round(currCumAmt),
             periodWorkAmount: Math.round(amount),
             excludedForeignAmount: Math.round(excludedForeignLine),
-            starredPortionAmount: 0,
+            starredPortionAmount: Math.round(voPortion),
             baseIndex: baseIdx,
             performanceIndex: perfIdx,
             ...(capIdx !== undefined ? { capIndex: capIdx } : {}),
+            ...(effectiveVoBase !== undefined ? { starredBaseIndex: effectiveVoBase } : {}),
             effectivePerfIndex: computed.effectivePerfIdx,
             adjustableFactor: cbsCfg.adjustableFactor,
             adjustmentAmount: Math.round(computed.val),
@@ -4142,7 +5294,7 @@ function startWorkerServer() {
           totalBaseWorkAmount: Math.round(totalWeightedWork),
           excludedInvoiceAmount: 0,
           excludedForeignTotalAmount: Math.round(totalExcludedForeign),
-          starredTotalAmount: 0,
+          starredTotalAmount: Math.round(cbsBd.totalVoEligibleRialWork),
           weightedAverageK,
           weightedIndexGrowthPercent,
           adjustmentMode: cbsCfg.mode,
@@ -4161,6 +5313,17 @@ function startWorkerServer() {
         recordedStatementNetAmount: Math.round(cbsBd.totalEligibleRialWork),
         deductedProvisionalAmount: deductedProvisional,
         ...(linkedProvId ? { linkedProvisionalAdjustmentId: linkedProvId } : {}),
+        enforcedCbsFormulaParams: {
+          ...(adjustment?.cbsFormulaParams && typeof adjustment.cbsFormulaParams === 'object'
+            ? adjustment.cbsFormulaParams
+            : {}),
+          fixedCoeff: cbsCfg.fixedCoeff,
+          engWeight: cbsCfg.engWeight,
+          procWeight: cbsCfg.procWeight,
+          constWeight: cbsCfg.constWeight,
+          excludeForeignPortion: cbsCfg.excludeForeignPortion,
+          foreignCurrencyPortionPercent: cbsCfg.foreignCurrencyPortionPercent,
+        },
       };
     }
 
@@ -4198,23 +5361,68 @@ function startWorkerServer() {
     candidate: any,
     pid: string,
     selfId: string,
-    activePool: any[]
+    activePool: any[],
+    context?: {
+      project?: any;
+      linkedStatement?: any;
+      variations?: any[];
+      delayClaims?: any[];
+    }
   ): boolean => {
     if (!candidate || typeof candidate !== 'object') return false;
     const stmtId = String(candidate.statementId || '').trim();
     if (!stmtId) return false;
 
+    // C9 & H8: Verify linked statement exists, belongs to project, is not archived, not superseded, and not REJECTED
+    if (context) {
+      const linkedStmt = context.linkedStatement;
+      if (!linkedStmt) return false;
+      if (pid && String(linkedStmt.projectId || '').trim() !== pid) return false;
+      if (linkedStmt.isArchived === true) return false;
+      if (linkedStmt.isSuperseded === true) return false;
+      if (String(linkedStmt.status || '').trim().toUpperCase() === 'REJECTED') return false;
+    }
+
     const totalDays = Number(candidate.totalDays);
     if (!Number.isFinite(totalDays) || totalDays <= 0 || totalDays > 3660) return false;
 
-    const coeff = Number(candidate.coefficient ?? 0.95);
-    if (!Number.isFinite(coeff) || coeff <= 0 || coeff > 2) return false;
+    // C8: Strict legal coefficient ceiling (never > 1.0)
+    const cbsCfg = context?.project
+      ? resolveCbsAdjustmentConfig(context.project, candidate, { enforceContractTerms: true })
+      : null;
+    const coeff = Number(candidate.coefficient ?? (cbsCfg ? cbsCfg.suggestedDefaultCoeff : 0.95));
+    if (!Number.isFinite(coeff) || coeff <= 0 || coeff > 1) return false;
 
     const periods = Array.isArray(candidate.periods) ? candidate.periods : [];
     if (periods.length === 0 || periods.length > 24) return false;
 
     let sumDays = 0;
     const delayType = String(candidate.delayType || 'ON_TIME').trim().toUpperCase();
+
+    // C8 & C6: Server-side authoritative delay status verification (including approved VOs & EOT claims)
+    if (context?.project && context?.linkedStatement) {
+      const serverDelayEval = evaluateStatementDelayStatus(
+        context.project,
+        context.linkedStatement,
+        {
+          variations: context.variations,
+          delayClaims: context.delayClaims,
+        }
+      );
+      if (serverDelayEval.status === 'UNAUTHORIZED_DELAY' && delayType !== 'UNAUTHORIZED_DELAY') {
+        return false;
+      }
+    }
+
+    // C8: Index-mode UNAUTHORIZED_DELAY coefficient cannot exceed 0.95
+    if (
+      delayType === 'UNAUTHORIZED_DELAY' &&
+      (!cbsCfg || cbsCfg.mode !== 'CBS_FORMULA_EPC') &&
+      coeff > 0.95
+    ) {
+      return false;
+    }
+
     for (const p of periods) {
       if (!p || typeof p !== 'object') return false;
       const pDays = Number(p.days);
@@ -4262,6 +5470,20 @@ function startWorkerServer() {
       );
       if (dupFinal) return false;
     }
+    // H8: Block creating/modifying a PROVISIONAL adjustment once a FINAL adjustment for the same statement is Employer-approved/frozen
+    if (adjType === 'PROVISIONAL' && pid) {
+      const hasApprovedFinal = activePool.some(
+        (other) =>
+          other &&
+          String(other.id || '').trim() !== selfId &&
+          String(other.projectId || '').trim() === pid &&
+          other.isArchived !== true &&
+          String(other.statementId || '').trim() === stmtId &&
+          String(other.adjustmentType || 'FINAL').trim().toUpperCase() === 'FINAL' &&
+          isAdjustmentRecordApproved(other)
+      );
+      if (hasApprovedFinal) return false;
+    }
 
     return true;
   };
@@ -4272,15 +5494,40 @@ function startWorkerServer() {
     existingProjects: any[],
     actorOrgId: string,
     actorOrgType: string,
-    docKind: 'MRS' | 'MIV' | 'MRV' | 'STOCKTAKING'
+    docKind: 'MRS' | 'MIV' | 'MRV' | 'STOCKTAKING',
+    options?: {
+      allowedProjectIds?: Set<string>;
+      effectiveCatalog?: any[];
+      effectiveMrs?: any[];
+      effectiveMiv?: any[];
+      effectiveMrv?: any[];
+      effectiveStocktaking?: any[];
+      effectiveCbsStatements?: any[];
+    }
   ): any[] => {
     const existingList = Array.isArray(existingDocs) ? existingDocs : [];
     const incomingList = Array.isArray(incomingDocs) ? incomingDocs : [];
     const projectsList = Array.isArray(existingProjects) ? existingProjects : [];
+    const allowedProjectIds = options?.allowedProjectIds;
     const normOrgType = String(actorOrgType || '').trim().toUpperCase();
+    const actorOrgIdStr = String(actorOrgId || '').trim();
     const isEmployer = normOrgType === 'EMPLOYER';
     const isConsultant = normOrgType === 'CONSULTANT';
     const isContractor = normOrgType === 'CONTRACTOR' || (!isEmployer && !isConsultant);
+
+    const isProjectAllowedForActor = (pid: string): boolean => {
+      if (!allowedProjectIds) return true;
+      if (!pid) return false;
+      return allowedProjectIds.has(pid);
+    };
+
+    const safeNonNegNum = (val: any, fallback = 0): number => {
+      const n = Number(val);
+      return Number.isFinite(n) && n >= 0 ? n : fallback;
+    };
+
+    const VALID_SUPPLY_SOURCES = new Set(['CONTRACTOR', 'EMPLOYER_FREE_ISSUE', 'COST_PLUS_REVOLVING']);
+    const VALID_QC_STATUSES = new Set(['APPROVED', 'CONDITIONAL', 'REJECTED', 'PENDING_LAB']);
 
     const lockedProjectIds = new Set<string>();
     const projectMap = new Map<string, any>();
@@ -4309,27 +5556,331 @@ function startWorkerServer() {
       st === 'IN_EMPLOYER_REVIEW' ||
       isEmployerTierStatus(st);
 
-    const sanitizeMrsItemsForActor = (incItems: any[], existingItems: any[]): any[] => {
-      if (docKind !== 'MRS' || !isContractor) {
-        return Array.isArray(incItems) ? incItems : [];
+    const hasCbsSnapshot = Array.isArray(options?.effectiveCbsStatements);
+    const cbsStmtById = new Map<string, any>();
+    if (hasCbsSnapshot) {
+      for (const s of options!.effectiveCbsStatements!) {
+        const sid = String(s?.id || '').trim();
+        if (sid) cbsStmtById.set(sid, s);
       }
+    }
+
+    const extractStatementInvoiceTokenSet = (stmt: any): Set<string> => {
+      const tokens = new Set<string>();
+      if (!stmt || !Array.isArray(stmt.values)) return tokens;
+      for (const v of stmt.values) {
+        if (Math.abs(Number(v?.currentProgressPercent || 0)) <= 0.0001) continue;
+        const rawRef = String(v?.invoiceReference || '').trim();
+        if (!rawRef) continue;
+        rawRef
+          .split(/[,،;|\n]+/)
+          .map((t) => normalizeInvoiceRef(t))
+          .filter(Boolean)
+          .forEach((tok) => tokens.add(tok));
+      }
+      return tokens;
+    };
+
+    const getMrsMatchTokens = (mrsDoc: any): string[] => {
+      const out: string[] = [];
+      const invNorm = normalizeInvoiceRef(mrsDoc?.invoiceNumber);
+      if (invNorm) out.push(invNorm);
+      else {
+        const serNorm = normalizeInvoiceRef(mrsDoc?.serialNumber);
+        if (serNorm) out.push(serNorm);
+      }
+      return out;
+    };
+
+    const isStatementActivelyLinkingMrs = (stmtId: string, pid: string, mrsDoc: any): boolean => {
+      if (!hasCbsSnapshot) return false;
+      const cleanStmtId = String(stmtId || '').trim();
+      if (!cleanStmtId) return false;
+      const stmt = cbsStmtById.get(cleanStmtId);
+      if (!stmt || stmt.isArchived) return false;
+      if (String(stmt.projectId || '').trim() !== pid) return false;
+      const proj = projectMap.get(pid);
+      if (!proj || String(proj.contractType || '').trim().toUpperCase() !== 'COST_PLUS') return false;
+      const stmtStatus = String(stmt.workflowStatus || stmt.status || '').trim().toUpperCase();
+      if (stmtStatus === 'REJECTED') return false;
+      const mrsTokens = getMrsMatchTokens(mrsDoc);
+      if (mrsTokens.length === 0) return false;
+      const stmtTokens = extractStatementInvoiceTokenSet(stmt);
+      return mrsTokens.some((tok) => stmtTokens.has(tok));
+    };
+
+    const resolveSafeLinkedStatementId = (
+      mrsRef: any,
+      existingLinkedIdRaw: any,
+      incomingLinkedIdRaw: any,
+      pid: string,
+      safeSupplySource: string
+    ): string | undefined => {
+      if (safeSupplySource === 'EMPLOYER_FREE_ISSUE') return undefined;
+      const existingId = String(existingLinkedIdRaw || '').trim();
+      const incomingId =
+        typeof incomingLinkedIdRaw === 'string' ? incomingLinkedIdRaw.trim() : '';
+
+      if (existingId) {
+        if (!hasCbsSnapshot) return existingId;
+        if (isStatementActivelyLinkingMrs(existingId, pid, mrsRef)) {
+          return existingId;
+        }
+        if (incomingId && isStatementActivelyLinkingMrs(incomingId, pid, mrsRef)) {
+          return incomingId;
+        }
+        return undefined;
+      }
+
+      if (incomingId && isStatementActivelyLinkingMrs(incomingId, pid, mrsRef)) {
+        return incomingId;
+      }
+      return undefined;
+    };
+
+    const sanitizeDocNumbersAndItems = (
+      inc: any,
+      existing: any | null,
+      proj: any | undefined
+    ): { docPatch: Record<string, any>; items: any[] } => {
+      const rawIncItems = Array.isArray(inc?.items) ? inc.items : [];
+      const existingItems = Array.isArray(existing?.items) ? existing.items : [];
       const existingItemById = new Map<string, any>(
-        (Array.isArray(existingItems) ? existingItems : []).map((it: any) => [String(it?.id || ''), it])
+        existingItems.map((it: any) => [String(it?.id || ''), it])
       );
-      return (Array.isArray(incItems) ? incItems : []).map((it: any) => {
-        const prior = existingItemById.get(String(it?.id || ''));
+
+      if (docKind === 'MRS') {
+        const gov = resolveMaterialsOnSiteGovernance(proj);
+        const existingOwnerOrg = String(existing?.ownerOrgId || '').trim();
+        const isQcOnlyExternalReview = Boolean(
+          existing &&
+            (isConsultant || isEmployer) &&
+            existingOwnerOrg &&
+            actorOrgIdStr &&
+            existingOwnerOrg !== actorOrgIdStr
+        );
+
+        if (isQcOnlyExternalReview) {
+          // Consultant/Employer reviewing Contractor-owned MRS may only update QC status & testSheetNo on existing items
+          const incById = new Map<string, any>(
+            rawIncItems.map((it: any) => [String(it?.id || ''), it])
+          );
+          const lockedItems = existingItems.map((orig: any) => {
+            const upd = incById.get(String(orig?.id || ''));
+            if (!upd) return orig;
+            const nextQc = VALID_QC_STATUSES.has(String(upd.qcStatus || ''))
+              ? upd.qcStatus
+              : orig.qcStatus || 'PENDING_LAB';
+            return {
+              ...orig,
+              qcStatus: nextQc,
+              testSheetNo:
+                upd.testSheetNo !== undefined ? String(upd.testSheetNo || '') : orig.testSheetNo || '',
+            };
+          });
+          return {
+            docPatch: {
+              supplySource: existing.supplySource,
+              invoiceNumber: existing.invoiceNumber,
+              invoiceAmount: safeNonNegNum(existing.invoiceAmount, 0),
+              hasInvoiceVoucher: Boolean(existing.hasInvoiceVoucher),
+              supplierName: existing.supplierName,
+              storageLocation: existing.storageLocation,
+              targetWbsCode: existing.targetWbsCode,
+              isOnSitePayable:
+                gov.isAllowed && existing.supplySource !== 'EMPLOYER_FREE_ISSUE'
+                  ? Boolean(existing.isOnSitePayable)
+                  : false,
+              linkedStatementId: resolveSafeLinkedStatementId(
+                existing,
+                existing.linkedStatementId,
+                inc?.linkedStatementId,
+                String(existing.projectId || proj?.id || '').trim(),
+                String(existing.supplySource || '')
+              ),
+            },
+            items: lockedItems,
+          };
+        }
+
+        const rawSource = String(inc?.supplySource || existing?.supplySource || '').trim();
+        const isCostPlusProj = String(proj?.contractType || '').toUpperCase() === 'COST_PLUS';
+        let safeSupplySource = VALID_SUPPLY_SOURCES.has(rawSource)
+          ? rawSource
+          : isCostPlusProj
+            ? 'COST_PLUS_REVOLVING'
+            : 'CONTRACTOR';
+        if (!isCostPlusProj && safeSupplySource === 'COST_PLUS_REVOLVING') {
+          safeSupplySource = 'CONTRACTOR';
+        }
+        const allowOnSite = gov.isAllowed && safeSupplySource !== 'EMPLOYER_FREE_ISSUE';
+        const cleanItems = rawIncItems.map((it: any) => {
+          const prior = existingItemById.get(String(it?.id || ''));
+          const qty = roundQty(safeNonNegNum(it?.quantity, 0));
+          const unitPrice = safeNonNegNum(it?.unitPrice, 0);
+          const totalPrice = safeNonNegNum(it?.totalPrice, Math.round(qty * unitPrice));
+          const safeQc = isContractor
+            ? prior?.qcStatus || 'PENDING_LAB'
+            : VALID_QC_STATUSES.has(String(it?.qcStatus || ''))
+              ? it.qcStatus
+              : prior?.qcStatus || 'PENDING_LAB';
+          return {
+            ...it,
+            quantity: qty,
+            unitPrice,
+            totalPrice,
+            minStockLevel: it?.minStockLevel !== undefined ? safeNonNegNum(it.minStockLevel, 0) : undefined,
+            wastagePercent:
+              it?.wastagePercent !== undefined
+                ? Math.min(100, safeNonNegNum(it.wastagePercent, 0))
+                : undefined,
+            onSiteEligible: allowOnSite ? Boolean(it?.onSiteEligible) : false,
+            qcStatus: safeQc,
+            testSheetNo: isContractor ? prior?.testSheetNo || '' : String(it?.testSheetNo || ''),
+          };
+        });
+        return {
+          docPatch: {
+            supplySource: safeSupplySource,
+            invoiceAmount: safeNonNegNum(inc?.invoiceAmount, 0),
+            isOnSitePayable: allowOnSite ? Boolean(inc?.isOnSitePayable) : false,
+            linkedStatementId: resolveSafeLinkedStatementId(
+              {
+                invoiceNumber: inc?.invoiceNumber ?? existing?.invoiceNumber,
+                serialNumber: inc?.serialNumber ?? existing?.serialNumber,
+              },
+              existing?.linkedStatementId,
+              inc?.linkedStatementId,
+              String(existing?.projectId || inc?.projectId || proj?.id || '').trim(),
+              safeSupplySource
+            ),
+          },
+          items: cleanItems,
+        };
+      }
+
+      if (docKind === 'MIV') {
+        const cleanItems = rawIncItems.map((it: any) => ({
+          ...it,
+          quantity: roundQty(safeNonNegNum(it?.quantity, 0)),
+          wastageQty: roundQty(safeNonNegNum(it?.wastageQty, 0)),
+          unitPrice: it?.unitPrice !== undefined ? safeNonNegNum(it.unitPrice, 0) : undefined,
+        }));
+        return { docPatch: {}, items: cleanItems };
+      }
+
+      if (docKind === 'MRV') {
+        const cleanItems = rawIncItems.map((it: any) => ({
+          ...it,
+          quantity: roundQty(safeNonNegNum(it?.quantity, 0)),
+          unitPrice: it?.unitPrice !== undefined ? safeNonNegNum(it.unitPrice, 0) : undefined,
+        }));
+        return { docPatch: {}, items: cleanItems };
+      }
+
+      // STOCKTAKING
+      const cleanItems = rawIncItems.map((it: any) => {
+        const bookQty = roundQty(safeNonNegNum(it?.bookQty, 0));
+        const countedQty = roundQty(safeNonNegNum(it?.countedQty, 0));
         return {
           ...it,
-          qcStatus: prior?.qcStatus || 'PENDING_LAB',
-          testSheetNo: prior?.testSheetNo || '',
+          bookQty,
+          countedQty,
+          diffQty: roundQty(countedQty - bookQty),
         };
       });
+      return { docPatch: {}, items: cleanItems };
+    };
+
+    const itemsSignature = (items: any[]): string =>
+      JSON.stringify(
+        (Array.isArray(items) ? items : []).map((it: any) => ({
+          n: String(it?.materialName || '').trim(),
+          u: String(it?.unit || '').trim(),
+          q: roundQty(safeNonNegNum(it?.quantity, 0)),
+          w: roundQty(safeNonNegNum(it?.wastageQty, 0)),
+        }))
+      );
+
+    // Server-side inventory cache per project for MIV/MRV stock & return-cap checks
+    const inventoryByProjectCache = new Map<string, ReturnType<typeof computeMaterialsInventory>>();
+    const getProjectInventoryForValidation = (pid: string) => {
+      if (inventoryByProjectCache.has(pid)) return inventoryByProjectCache.get(pid)!;
+      const proj = projectMap.get(pid);
+      const pMrs = (options?.effectiveMrs || []).filter((x: any) => String(x?.projectId || '').trim() === pid);
+      const pMiv = (docKind === 'MIV' ? existingList : options?.effectiveMiv || []).filter(
+        (x: any) => String(x?.projectId || '').trim() === pid
+      );
+      const pMrv = (docKind === 'MRV' ? existingList : options?.effectiveMrv || []).filter(
+        (x: any) => String(x?.projectId || '').trim() === pid
+      );
+      const pStk = (options?.effectiveStocktaking || []).filter(
+        (x: any) => String(x?.projectId || '').trim() === pid
+      );
+      const pCat = (options?.effectiveCatalog || []).filter(
+        (x: any) => String(x?.projectId || '').trim() === pid
+      );
+      const inv = computeMaterialsInventory({
+        project: proj || null,
+        mrsList: pMrs,
+        mivList: pMiv,
+        mrvList: pMrv,
+        stocktakingList: pStk,
+        catalogList: pCat,
+      });
+      inventoryByProjectCache.set(pid, inv);
+      return inv;
+    };
+
+    const validateMivOrMrvServerSide = (
+      pid: string,
+      cleanItems: any[],
+      editingId: string | null,
+      safeStatusUpper: string
+    ): boolean => {
+      if (safeStatusUpper === 'REJECTED') return true;
+      if (docKind !== 'MIV' && docKind !== 'MRV') return true;
+      if (!options?.effectiveMrs) return true;
+      const inv = getProjectInventoryForValidation(pid);
+      if (docKind === 'MIV') {
+        const projMiv = existingList.filter((x: any) => String(x?.projectId || '').trim() === pid);
+        return validateMivBeforeSave(cleanItems, inv.balanceRows, projMiv, editingId).ok;
+      }
+      const projMrv = existingList.filter((x: any) => String(x?.projectId || '').trim() === pid);
+      return validateMrvBeforeSave(cleanItems, inv.balanceRows, projMrv, editingId).ok;
     };
 
     const incomingMap = new Map<string, any>();
     for (const inc of incomingList) {
       const id = String(inc?.id || '').trim();
       if (id) incomingMap.set(id, inc);
+    }
+
+    // Project-scoped active MRS invoice uniqueness index (excludes archived & rejected docs)
+    const activeMrsInvoiceOwners = new Map<string, Map<string, string>>();
+    const registerMrsInvoice = (pid: string, docId: string, invoiceNum?: string | null) => {
+      if (docKind !== 'MRS') return;
+      const normInv = normalizeInvoiceRef(invoiceNum);
+      if (!pid || !normInv) return;
+      if (!activeMrsInvoiceOwners.has(pid)) activeMrsInvoiceOwners.set(pid, new Map());
+      activeMrsInvoiceOwners.get(pid)!.set(normInv, docId);
+    };
+    const hasDuplicateMrsInvoice = (pid: string, docId: string, invoiceNum?: string | null): boolean => {
+      if (docKind !== 'MRS') return false;
+      const normInv = normalizeInvoiceRef(invoiceNum);
+      if (!pid || !normInv) return false;
+      const owner = activeMrsInvoiceOwners.get(pid)?.get(normInv);
+      return Boolean(owner && owner !== docId);
+    };
+    if (docKind === 'MRS') {
+      for (const ex of existingList) {
+        const exId = String(ex?.id || '').trim();
+        const exPid = String(ex?.projectId || '').trim();
+        const exSt = getDocStatusUpper(ex);
+        if (exId && exPid && !ex?.isArchived && exSt !== 'REJECTED') {
+          registerMrsInvoice(exPid, exId, ex?.invoiceNumber);
+        }
+      }
     }
 
     const handledIds = new Set<string>();
@@ -4343,10 +5894,41 @@ function startWorkerServer() {
         continue;
       }
       handledIds.add(id);
+
+      // Project-scope isolation: non-assigned projects are strictly preserved untouched
+      if (!isProjectAllowedForActor(pid)) {
+        merged.push(existing);
+        continue;
+      }
+
       const inc = incomingMap.get(id);
 
       // Final frozen docs or locked projects are strictly immutable for non-SYSTEM_ADMIN
+      // Exception: allow server-verified stamping or release of linkedStatementId on non-free-issue MRS
       if (existing.isFinalFrozen === true || (pid && lockedProjectIds.has(pid))) {
+        if (
+          docKind === 'MRS' &&
+          !(pid && lockedProjectIds.has(pid)) &&
+          existing.supplySource !== 'EMPLOYER_FREE_ISSUE' &&
+          inc
+        ) {
+          const prevLink = String(existing.linkedStatementId || '').trim() || undefined;
+          const nextLink = resolveSafeLinkedStatementId(
+            existing,
+            existing.linkedStatementId,
+            inc.linkedStatementId,
+            pid,
+            String(existing.supplySource || '')
+          );
+          if (nextLink !== prevLink) {
+            merged.push({
+              ...existing,
+              linkedStatementId: nextLink,
+              updatedAt: Math.max(Number(existing.updatedAt || 0), Date.now()),
+            });
+            continue;
+          }
+        }
         merged.push(existing);
         continue;
       }
@@ -4357,7 +5939,7 @@ function startWorkerServer() {
         const isDeletable = existingSt === 'DRAFT' || existingSt === 'REJECTED';
         const isOwnerOrg =
           !existing.ownerOrgId ||
-          String(existing.ownerOrgId).trim() === String(actorOrgId || '').trim();
+          String(existing.ownerOrgId).trim() === actorOrgIdStr;
         if (!isDeletable || !isOwnerOrg) {
           merged.push(existing);
         }
@@ -4378,11 +5960,48 @@ function startWorkerServer() {
         st === 'APPROVED';
 
       // Custody immutability: once handed off beyond actor's organization, actor cannot overwrite or recall
+      // Exception: allow server-verified stamping or release of linkedStatementId on non-free-issue MRS
       if (isContractor && !isContractorCustody(existingSt)) {
+        if (docKind === 'MRS' && existing.supplySource !== 'EMPLOYER_FREE_ISSUE') {
+          const prevLink = String(existing.linkedStatementId || '').trim() || undefined;
+          const nextLink = resolveSafeLinkedStatementId(
+            existing,
+            existing.linkedStatementId,
+            inc.linkedStatementId,
+            pid,
+            String(existing.supplySource || '')
+          );
+          if (nextLink !== prevLink) {
+            merged.push({
+              ...existing,
+              linkedStatementId: nextLink,
+              updatedAt: Math.max(Number(existing.updatedAt || 0), Date.now()),
+            });
+            continue;
+          }
+        }
         merged.push(existing);
         continue;
       }
       if (isConsultant && isEmployerCustody(existingSt)) {
+        if (docKind === 'MRS' && existing.supplySource !== 'EMPLOYER_FREE_ISSUE') {
+          const prevLink = String(existing.linkedStatementId || '').trim() || undefined;
+          const nextLink = resolveSafeLinkedStatementId(
+            existing,
+            existing.linkedStatementId,
+            inc.linkedStatementId,
+            pid,
+            String(existing.supplySource || '')
+          );
+          if (nextLink !== prevLink) {
+            merged.push({
+              ...existing,
+              linkedStatementId: nextLink,
+              updatedAt: Math.max(Number(existing.updatedAt || 0), Date.now()),
+            });
+            continue;
+          }
+        }
         merged.push(existing);
         continue;
       }
@@ -4402,18 +6021,65 @@ function startWorkerServer() {
         safeFrozen = false;
       }
 
+      const proj = projectMap.get(pid);
+      const { docPatch, items: cleanItems } = sanitizeDocNumbersAndItems(inc, existing, proj);
+      const nextStatusUpper = String(safeWorkflowStatus || safeStatus || 'DRAFT').trim().toUpperCase();
+
+      // Enforce MIV/MRV stock/QC-quarantine/return-cap server-side when items changed
+      if (
+        (docKind === 'MIV' || docKind === 'MRV') &&
+        itemsSignature(cleanItems) !== itemsSignature(existing.items) &&
+        !validateMivOrMrvServerSide(pid, cleanItems, existing.id, nextStatusUpper)
+      ) {
+        merged.push(existing);
+        continue;
+      }
+
+      // Enforce MRS invoice uniqueness and Cost-Plus revolving voucher gate server-side
+      if (docKind === 'MRS') {
+        const candidateInv = docPatch.invoiceNumber !== undefined ? docPatch.invoiceNumber : inc.invoiceNumber;
+        if (
+          nextStatusUpper !== 'REJECTED' &&
+          !inc.isArchived &&
+          hasDuplicateMrsInvoice(pid, existing.id, candidateInv)
+        ) {
+          merged.push(existing);
+          continue;
+        }
+        const effectiveSrc = docPatch.supplySource || existing.supplySource;
+        if (
+          effectiveSrc === 'COST_PLUS_REVOLVING' &&
+          nextStatusUpper !== 'DRAFT' &&
+          nextStatusUpper !== 'REJECTED'
+        ) {
+          const itemsVal = cleanItems.reduce(
+            (s: number, it: any) => s + (safeNonNegNum(it?.totalPrice, 0) || safeNonNegNum(it?.quantity, 0) * safeNonNegNum(it?.unitPrice, 0)),
+            0
+          );
+          const effInvAmt = safeNonNegNum(docPatch.invoiceAmount, 0) || itemsVal;
+          if (!String(candidateInv || '').trim() || effInvAmt <= 0) {
+            merged.push(existing);
+            continue;
+          }
+        }
+      }
+
       const finalDoc: any = {
         ...inc,
+        ...docPatch,
         id: existing.id,
         projectId: existing.projectId,
         createdById: existing.createdById ?? inc.createdById,
         ownerOrgId: existing.ownerOrgId ?? inc.ownerOrgId,
         status: safeStatus,
         isFinalFrozen: safeFrozen,
-        items: sanitizeMrsItemsForActor(inc.items, existing.items),
+        items: cleanItems,
       };
       if (safeWorkflowStatus !== undefined) {
         finalDoc.workflowStatus = safeWorkflowStatus;
+      }
+      if (docKind === 'MRS' && !finalDoc.isArchived && nextStatusUpper !== 'REJECTED') {
+        registerMrsInvoice(pid, existing.id, finalDoc.invoiceNumber);
       }
       merged.push(finalDoc);
     }
@@ -4422,6 +6088,7 @@ function startWorkerServer() {
       const id = String(inc?.id || '').trim();
       const pid = String(inc?.projectId || '').trim();
       if (!id || handledIds.has(id)) continue;
+      if (!isProjectAllowedForActor(pid)) continue;
       if (pid && lockedProjectIds.has(pid)) continue;
       const proj = projectMap.get(pid);
       if (
@@ -4449,13 +6116,53 @@ function startWorkerServer() {
         safeFrozen = false;
       }
 
+      const { docPatch, items: cleanItems } = sanitizeDocNumbersAndItems(inc, null, proj);
+      const nextStatusUpper = String(safeWorkflowStatus || safeStatus || 'DRAFT').trim().toUpperCase();
+
+      if (
+        (docKind === 'MIV' || docKind === 'MRV') &&
+        !validateMivOrMrvServerSide(pid, cleanItems, null, nextStatusUpper)
+      ) {
+        continue;
+      }
+
+      if (docKind === 'MRS') {
+        const candidateInv = docPatch.invoiceNumber !== undefined ? docPatch.invoiceNumber : inc.invoiceNumber;
+        if (
+          nextStatusUpper !== 'REJECTED' &&
+          !inc.isArchived &&
+          hasDuplicateMrsInvoice(pid, id, candidateInv)
+        ) {
+          continue;
+        }
+        const effectiveSrc = docPatch.supplySource;
+        if (
+          effectiveSrc === 'COST_PLUS_REVOLVING' &&
+          nextStatusUpper !== 'DRAFT' &&
+          nextStatusUpper !== 'REJECTED'
+        ) {
+          const itemsVal = cleanItems.reduce(
+            (s: number, it: any) => s + (safeNonNegNum(it?.totalPrice, 0) || safeNonNegNum(it?.quantity, 0) * safeNonNegNum(it?.unitPrice, 0)),
+            0
+          );
+          const effInvAmt = safeNonNegNum(docPatch.invoiceAmount, 0) || itemsVal;
+          if (!String(candidateInv || '').trim() || effInvAmt <= 0) {
+            continue;
+          }
+        }
+        if (!inc.isArchived && nextStatusUpper !== 'REJECTED') {
+          registerMrsInvoice(pid, id, candidateInv);
+        }
+      }
+
       merged.push({
         ...inc,
+        ...docPatch,
         ownerOrgId: inc.ownerOrgId || actorOrgId,
         status: safeStatus,
         ...(safeWorkflowStatus !== undefined ? { workflowStatus: safeWorkflowStatus } : {}),
         isFinalFrozen: safeFrozen,
-        items: sanitizeMrsItemsForActor(inc.items, []),
+        items: cleanItems,
       });
     }
 
@@ -4466,13 +6173,19 @@ function startWorkerServer() {
     existingCatalog: any[],
     incomingCatalog: any[],
     existingProjects: any[],
-    actorOrgType: string
+    actorOrgType: string,
+    allowedProjectIds?: Set<string>
   ): any[] => {
     const existingList = Array.isArray(existingCatalog) ? existingCatalog : [];
     const incomingList = Array.isArray(incomingCatalog) ? incomingCatalog : [];
     const projectsList = Array.isArray(existingProjects) ? existingProjects : [];
     const normOrgType = String(actorOrgType || '').trim().toUpperCase();
     const isContractor = normOrgType === 'CONTRACTOR';
+
+    const safeNonNegNum = (val: any, fallback = 0): number => {
+      const n = Number(val);
+      return Number.isFinite(n) && n >= 0 ? n : fallback;
+    };
 
     const projectMap = new Map<string, any>();
     for (const p of projectsList) {
@@ -4481,6 +6194,9 @@ function startWorkerServer() {
     }
 
     const canEditCatalogForProject = (pid: string): boolean => {
+      if (allowedProjectIds && (!pid || !allowedProjectIds.has(pid))) {
+        return false;
+      }
       const p = projectMap.get(pid);
       if (
         p &&
@@ -4509,7 +6225,18 @@ function startWorkerServer() {
       if (protectedProjectIds.has(pid) || !canEditCatalogForProject(pid)) {
         continue;
       }
-      result.push(inc);
+      const proj = projectMap.get(pid);
+      const gov = resolveMaterialsOnSiteGovernance(proj);
+      const rawBom = Number(inc?.bomCoefficient);
+      result.push({
+        ...inc,
+        minStockLevel: safeNonNegNum(inc?.minStockLevel, 0),
+        estimatedBoqQty: safeNonNegNum(inc?.estimatedBoqQty, 0),
+        standardUnitPrice: safeNonNegNum(inc?.standardUnitPrice, 0),
+        wastageLimitPercent: Math.min(100, safeNonNegNum(inc?.wastageLimitPercent, 5)),
+        bomCoefficient: Number.isFinite(rawBom) && rawBom > 0 ? rawBom : 1,
+        onSiteEligible: gov.isAllowed ? Boolean(inc?.onSiteEligible) : false,
+      });
     }
 
     return result;
@@ -4530,6 +6257,7 @@ function startWorkerServer() {
       actorUserRecord?: any;
       isContractManager?: boolean;
       existingHsePermits?: any[];
+      existingMinutes?: any[];
     }
   ): any[] => {
     const existingList = Array.isArray(existingPermits) ? existingPermits : [];
@@ -4576,6 +6304,122 @@ function startWorkerServer() {
       actorRoleText.includes('hse') ||
       actorRoleText.includes('ایمنی') ||
       actorRoleText.includes('بهداشت');
+
+    // Exact specialty keyword map mirroring WorkPermitsTab PERMIT_DISCIPLINES
+    const DISCIPLINE_KEYWORDS: Record<string, string[]> = {
+      Dcc: ['dcc', 'مدارک', 'مستندات', 'اسناد', 'آرشیو', 'دفتر فنی', 'کنترل پروژه'],
+      Surveyor: ['نقشه بردار', 'نقشه‌بردار', 'نقشه برداری', 'نقشه‌برداری', 'survey', 'مساح', 'توپوگرافی', 'ژئودزی'],
+      Civil: ['عمران', 'سیویل', 'civil', 'سازه', 'ابنیه', 'ساختمان', 'بتن'],
+      Mechanical: ['مکانیک', 'mechanical', 'تاسیسات', 'پایپینگ', 'لوله', 'تهویه'],
+      Electrical: ['برق', 'الکتریک', 'electrical', 'ابزار دقیق', 'الکترونیک', 'کابل'],
+      Hse: ['hse', 'ایمنی', 'بهداشت', 'محیط زیست', 'safety'],
+    };
+
+    const detectActorDisciplinesOnServer = (): Set<string> => {
+      const matched = new Set<string>();
+      for (const [discKey, keywords] of Object.entries(DISCIPLINE_KEYWORDS)) {
+        if (keywords.some((kw) => actorRoleText.includes(kw))) {
+          matched.add(discKey);
+        }
+      }
+      return matched;
+    };
+
+    const actorDisciplines = detectActorDisciplinesOnServer();
+
+    const extractDisciplineSuffix = (fieldKey: string): string => {
+      if (fieldKey.startsWith('contractor')) return fieldKey.slice('contractor'.length);
+      if (fieldKey.startsWith('consultant')) return fieldKey.slice('consultant'.length);
+      return fieldKey;
+    };
+
+    const canActorSignDisciplineOnServer = (fieldKey: string): boolean => {
+      if (actorIsManager) return true;
+      const suffix = extractDisciplineSuffix(fieldKey);
+      return actorDisciplines.has(suffix);
+    };
+
+    const parseDateNumOnServer = (dateStr?: string): number => {
+      const clean = String(dateStr || '')
+        .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+        .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+        .replace(/-/g, '/')
+        .replace(/[^\d/]/g, '')
+        .trim();
+      const parts = clean.split('/').map((p) => parseInt(p, 10) || 0);
+      if (parts.length !== 3 || parts[0] < 1300) return 0;
+      return parts[0] * 10000 + parts[1] * 100 + parts[2];
+    };
+
+    const normalizePermitNumKey = (val: unknown): string =>
+      String(val ?? '')
+        .trim()
+        .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+        .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+        .toUpperCase();
+
+    const isPermitNumberTakenInProject = (
+      selfId: string,
+      pid: string,
+      rawNumber: unknown,
+      currentResult: any[]
+    ): boolean => {
+      const key = normalizePermitNumKey(rawNumber);
+      if (!key) return false;
+      const checkIn = (list: any[]) =>
+        list.some((x: any) => {
+          const xid = String(x?.id || '').trim();
+          if (!xid || xid === selfId) return false;
+          if (String(x?.projectId || '').trim() !== pid) return false;
+          return normalizePermitNumKey(x?.number) === key;
+        });
+      return checkIn(currentResult);
+    };
+
+    const wouldCreatePrereqCycle = (
+      selfId: string,
+      preId: string,
+      preNum: string,
+      pid: string,
+      currentResult: any[]
+    ): boolean => {
+      const cleanSelf = String(selfId || '').trim();
+      let curId = String(preId || '').trim();
+      let curNum = normalizePermitNumKey(preNum);
+      if (!curId && !curNum) return false;
+      const poolById = new Map<string, any>();
+      const poolByNum = new Map<string, any>();
+      const register = (item: any) => {
+        if (!item) return;
+        const iid = String(item.id || '').trim();
+        if (!iid) return;
+        poolById.set(iid, item);
+        if (String(item.projectId || '').trim() === pid) {
+          const nk = normalizePermitNumKey(item.number);
+          if (nk) poolByNum.set(nk, item);
+        }
+      };
+      for (const x of existingList) register(x);
+      for (const x of currentResult) register(x);
+      const selfNum = normalizePermitNumKey(poolById.get(cleanSelf)?.number);
+      const visited = new Set<string>([cleanSelf]);
+      for (let depth = 0; depth < 50; depth++) {
+        if (curId && curId === cleanSelf) return true;
+        if (!curId && curNum && selfNum && curNum === selfNum) return true;
+        const nextDoc =
+          (curId && poolById.get(curId)) ||
+          (curNum && poolByNum.get(curNum)) ||
+          null;
+        if (!nextDoc) return false;
+        const nextId = String(nextDoc.id || '').trim();
+        if (nextId === cleanSelf || visited.has(nextId)) return true;
+        visited.add(nextId);
+        curId = String(nextDoc.prerequisitePermitId || '').trim();
+        curNum = normalizePermitNumKey(nextDoc.prerequisitePermitNumber);
+        if (!curId && !curNum) return false;
+      }
+      return true;
+    };
 
     const projectMap = new Map<string, any>();
     for (const p of projectsList) {
@@ -4662,25 +6506,118 @@ function startWorkerServer() {
       return isIssuedOrFrozen(prereq) && allChecklistApproved(prereq);
     };
 
+    const APPROVED_HSE_STATUSES = new Set([
+      'APPROVED',
+      'APPROVED_FINAL',
+      'APPROVED_BY_CONSULTANT',
+      'APPROVED_BY_EMPLOYER',
+      'ISSUED',
+      'ACTIVE',
+    ]);
+
     const isHseGateClearedOnServer = (doc: any): boolean => {
+      const pid = String(doc?.projectId || '').trim();
       const hseId = String(doc?.linkedHsePermitId || '').trim();
       const hseNum = String(doc?.linkedHsePermitNumber || '').trim();
       const matched =
         hseId || hseNum
           ? hsePermitsList.find(
               (h: any) =>
-                (hseId && String(h?.id || '').trim() === hseId) ||
-                (hseNum && String(h?.permitNumber || '').trim() === hseNum)
+                (!pid || String(h?.projectId || '').trim() === pid) &&
+                ((hseId && String(h?.id || '').trim() === hseId) ||
+                  (hseNum && String(h?.permitNumber || '').trim() === hseNum))
             )
           : undefined;
       if (doc?.requiresHsePermit && !matched) return false;
       if (!matched) return true;
       const val = String(matched.validityStatus || 'ACTIVE').trim().toUpperCase();
       const wfSt = String(matched.workflowStatus || matched.status || '').trim().toUpperCase();
-      if (val === 'SUSPENDED' || val === 'SUSPENDED_SWO' || val === 'EXPIRED' || val === 'CLOSED' || wfSt === 'REJECTED') {
+      const rawStatus = String(matched.status || '').trim().toUpperCase();
+      if (
+        val === 'SUSPENDED' ||
+        val === 'SUSPENDED_SWO' ||
+        val === 'EXPIRED' ||
+        val === 'CLOSED' ||
+        wfSt === 'REJECTED'
+      ) {
         return false;
       }
-      return true;
+      const isApprovedHse =
+        Boolean(matched.isFinalFrozen) ||
+        APPROVED_HSE_STATUSES.has(wfSt) ||
+        rawStatus === 'ACTIVE';
+      return isApprovedHse;
+    };
+
+    const hasMinutesSnapshot = Array.isArray(options?.existingMinutes);
+    const minuteById = new Map<string, any>();
+    if (hasMinutesSnapshot) {
+      for (const m of options!.existingMinutes!) {
+        const mid = String(m?.id || '').trim();
+        if (mid) minuteById.set(mid, m);
+      }
+    }
+
+    const isMinuteActivelyLinkedToPermit = (
+      minuteId: string,
+      permitId: string,
+      pid: string
+    ): { ok: boolean; minute?: any } => {
+      if (!hasMinutesSnapshot) return { ok: false };
+      const cleanMinId = String(minuteId || '').trim();
+      if (!cleanMinId) return { ok: false };
+      const min = minuteById.get(cleanMinId);
+      if (!min || min.isArchived) return { ok: false };
+      if (pid && String(min.projectId || '').trim() !== pid) return { ok: false };
+      const minStatus = String(min.workflowStatus || min.status || '').trim().toUpperCase();
+      if (minStatus === 'REJECTED') return { ok: false };
+      const linkedP = String(min.linkedPermitId || '').trim();
+      if (linkedP && linkedP !== permitId) return { ok: false };
+      return { ok: true, minute: min };
+    };
+
+    const resolveSafeLinkedMinuteLink = (
+      exDoc: any,
+      incDoc: any,
+      pid: string
+    ): { id?: string; number?: string } => {
+      const permitId = String(exDoc?.id || '').trim();
+      const exMinId = String(exDoc?.linkedMinuteId || '').trim();
+      const exMinNum = exDoc?.linkedMinuteNumber ? String(exDoc.linkedMinuteNumber).trim() : undefined;
+      const incMinId = typeof incDoc?.linkedMinuteId === 'string' ? incDoc.linkedMinuteId.trim() : '';
+      const incMinNum = incDoc?.linkedMinuteNumber ? String(incDoc.linkedMinuteNumber).trim() : undefined;
+
+      if (exMinId) {
+        if (!hasMinutesSnapshot) return { id: exMinId, number: exMinNum };
+        const exCheck = isMinuteActivelyLinkedToPermit(exMinId, permitId, pid);
+        if (exCheck.ok) {
+          return {
+            id: exMinId,
+            number: exMinNum || (exCheck.minute?.number ? String(exCheck.minute.number) : undefined),
+          };
+        }
+        if (incMinId) {
+          const incCheck = isMinuteActivelyLinkedToPermit(incMinId, permitId, pid);
+          if (incCheck.ok) {
+            return {
+              id: incMinId,
+              number: incCheck.minute?.number ? String(incCheck.minute.number) : incMinNum,
+            };
+          }
+        }
+        return { id: undefined, number: undefined };
+      }
+
+      if (incMinId) {
+        const incCheck = isMinuteActivelyLinkedToPermit(incMinId, permitId, pid);
+        if (incCheck.ok) {
+          return {
+            id: incMinId,
+            number: incCheck.minute?.number ? String(incCheck.minute.number) : incMinNum,
+          };
+        }
+      }
+      return { id: undefined, number: undefined };
     };
 
     const mergeWorkflowHistory = (exHist: any, incHist: any): any[] => {
@@ -4704,10 +6641,16 @@ function startWorkerServer() {
       exDet: any,
       incDet: any,
       allowReopen: boolean,
-      allowReset: boolean
+      allowReset: boolean,
+      canSignThisDisc: boolean
     ): any => {
       if (allowReset) {
-        return incDet !== undefined ? incDet : exDet;
+        if (incDet === undefined) return exDet;
+        // During rework after rejection, non-specialists may not stamp approval on another discipline
+        if (!canSignThisDisc && Boolean(incDet?.isApproved) && !Boolean(exDet?.isApproved)) {
+          return exDet;
+        }
+        return canSignThisDisc || !Boolean(incDet?.isApproved) ? incDet : exDet;
       }
       const exDecided =
         Boolean(exDet?.isApproved) ||
@@ -4722,7 +6665,17 @@ function startWorkerServer() {
         }
         return exDet;
       }
-      return incDet !== undefined ? incDet : exDet;
+      if (incDet === undefined) return exDet;
+      // Non-managers must hold matching explicit specialty to approve or reject a discipline
+      if (!canSignThisDisc) {
+        const incTriesDecision =
+          Boolean(incDet?.isApproved) ||
+          String(incDet?.approvalStatus || '').trim().toUpperCase() === 'REJECTED';
+        if (incTriesDecision) {
+          return exDet;
+        }
+      }
+      return incDet;
     };
 
     const incomingMap = new Map<string, any>();
@@ -4790,23 +6743,31 @@ function startWorkerServer() {
           merged.updatedAt = inc.updatedAt;
         }
 
-        // Allow one-time linking to an execution minute (both Contractor & Consultant)
-        if (!ex.linkedMinuteId && inc.linkedMinuteId) {
-          merged.linkedMinuteId = String(inc.linkedMinuteId);
-          if (inc.linkedMinuteNumber) merged.linkedMinuteNumber = String(inc.linkedMinuteNumber);
+        // Server-verified linking/release for execution minutes (prevents spoofing & stale permanent locks)
+        const resolvedMinLink = resolveSafeLinkedMinuteLink(ex, inc, exPid);
+        if (resolvedMinLink.id) {
+          merged.linkedMinuteId = resolvedMinLink.id;
+          if (resolvedMinLink.number) merged.linkedMinuteNumber = resolvedMinLink.number;
+        } else {
+          delete merged.linkedMinuteId;
+          delete merged.linkedMinuteNumber;
         }
 
         const exIsClosed = Boolean(ex.closeOut?.isClosed || String(ex.validityStatus || '').toUpperCase() === 'CLOSED');
         if (!exIsClosed) {
           const incValidity = String(inc.validityStatus || '').trim().toUpperCase();
+          const startDateNum = parseDateNumOnServer(ex.date);
           if (isContractor) {
-            // Contractor may request extension (PENDING_CONSULTANT)
+            // Contractor may request extension (PENDING_CONSULTANT) if requestedEndDate >= startDate
             if (
               inc.extensionRequest &&
               String(inc.extensionRequest.status || '').toUpperCase() === 'PENDING_CONSULTANT' &&
               String(ex.extensionRequest?.status || '').toUpperCase() !== 'PENDING_CONSULTANT'
             ) {
-              merged.extensionRequest = inc.extensionRequest;
+              const reqEndNum = parseDateNumOnServer(inc.extensionRequest.requestedEndDate);
+              if (startDateNum === 0 || reqEndNum === 0 || reqEndNum >= startDateNum) {
+                merged.extensionRequest = inc.extensionRequest;
+              }
             } else if (
               ex.extensionRequest &&
               inc.extensionRequest?.contractorNotifiedOfModification === true
@@ -4837,31 +6798,46 @@ function startWorkerServer() {
               }
             }
           } else if (isConsultant) {
-            // Consultant may review/approve/modify/reject extension requests
-            if (inc.extensionRequest !== undefined) {
-              merged.extensionRequest = inc.extensionRequest;
+            // Consultant managers only may review/approve/modify/reject extension requests
+            if (actorIsManager) {
+              const incExtStatus = String(inc.extensionRequest?.status || '').trim().toUpperCase();
+              const approvesExt = ['APPROVED', 'MODIFIED_AND_APPROVED'].includes(incExtStatus);
+              if (approvesExt) {
+                const candidateEndStr = inc.endDate || inc.extensionRequest?.approvedEndDate || inc.extensionRequest?.requestedEndDate;
+                const candidateEndNum = parseDateNumOnServer(candidateEndStr);
+                const isValidDateRange = startDateNum === 0 || (candidateEndNum > 0 && candidateEndNum >= startDateNum);
+                if (isValidDateRange) {
+                  merged.extensionRequest = inc.extensionRequest;
+                  if (Array.isArray(inc.extensionHistory)) {
+                    merged.extensionHistory = inc.extensionHistory;
+                  }
+                  if (inc.endDate) merged.endDate = inc.endDate;
+                  if (inc.endTime) merged.endTime = inc.endTime;
+                  if (inc.originalEndDate || ex.originalEndDate || ex.endDate) {
+                    merged.originalEndDate = ex.originalEndDate || inc.originalEndDate || ex.endDate || ex.date;
+                  }
+                  if (typeof inc.extensionCount === 'number' && Number.isFinite(inc.extensionCount)) {
+                    merged.extensionCount = Math.max(Number(ex.extensionCount || 0), inc.extensionCount);
+                  }
+                  if (incValidity === 'EXTENDED' || incValidity === 'VALID') {
+                    merged.validityStatus = incValidity;
+                  }
+                }
+              } else if (inc.extensionRequest !== undefined) {
+                const reqEndNum = parseDateNumOnServer(inc.extensionRequest?.requestedEndDate);
+                if (!inc.extensionRequest || reqEndNum === 0 || startDateNum === 0 || reqEndNum >= startDateNum) {
+                  merged.extensionRequest = inc.extensionRequest;
+                }
+                if (Array.isArray(inc.extensionHistory)) {
+                  merged.extensionHistory = inc.extensionHistory;
+                }
+              }
             }
-            if (Array.isArray(inc.extensionHistory)) {
-              merged.extensionHistory = inc.extensionHistory;
-            }
+            // Consultant Manager or HSE officer may issue or lift Hold (SWO)
             if (
-              inc.extensionRequest &&
-              ['APPROVED', 'MODIFIED_AND_APPROVED'].includes(String(inc.extensionRequest.status || '').toUpperCase())
+              (actorIsManager || actorIsHse) &&
+              (incValidity === 'SUSPENDED' || incValidity === 'VALID' || incValidity === 'EXTENDED')
             ) {
-              if (inc.endDate) merged.endDate = inc.endDate;
-              if (inc.endTime) merged.endTime = inc.endTime;
-              if (inc.originalEndDate || ex.originalEndDate || ex.endDate) {
-                merged.originalEndDate = ex.originalEndDate || inc.originalEndDate || ex.endDate || ex.date;
-              }
-              if (typeof inc.extensionCount === 'number' && Number.isFinite(inc.extensionCount)) {
-                merged.extensionCount = Math.max(Number(ex.extensionCount || 0), inc.extensionCount);
-              }
-              if (incValidity === 'EXTENDED' || incValidity === 'VALID') {
-                merged.validityStatus = incValidity;
-              }
-            }
-            // Consultant may issue or lift Hold
-            if (incValidity === 'SUSPENDED' || incValidity === 'VALID' || incValidity === 'EXTENDED') {
               merged.validityStatus = incValidity;
               if (incValidity === 'SUSPENDED') {
                 merged.suspensionReason = inc.suspensionReason ?? ex.suspensionReason;
@@ -4878,9 +6854,9 @@ function startWorkerServer() {
                 merged.resumedAt = inc.resumedAt ?? ex.resumedAt;
               }
             }
-            // Consultant may Close Out permit (blocked while actively SUSPENDED; must lift Hold first)
+            // Consultant Manager only may Close Out permit (blocked while actively SUSPENDED; must lift Hold first)
             const exIsSuspended = String(ex.validityStatus || '').trim().toUpperCase() === 'SUSPENDED';
-            if ((incValidity === 'CLOSED' || inc.closeOut?.isClosed) && !exIsSuspended) {
+            if (actorIsManager && (incValidity === 'CLOSED' || inc.closeOut?.isClosed) && !exIsSuspended) {
               merged.validityStatus = 'CLOSED';
               merged.suspensionReason = '';
               merged.closeOut = inc.closeOut;
@@ -4922,19 +6898,27 @@ function startWorkerServer() {
         };
 
         for (const k of CONSULTANT_DISC_KEYS) {
-          merged[k] = mergeDisciplineField(ex[k], inc[k], actorIsManager, false);
+          merged[k] = mergeDisciplineField(ex[k], inc[k], actorIsManager, false, canActorSignDisciplineOnServer(k));
         }
 
         if (incWantsReturn) {
-          merged.status = 'REJECTED';
-          merged.workflowStatus = 'REJECTED';
-          merged.isFinalFrozen = false;
-          merged.disciplineRoutingStage = inc.disciplineRoutingStage || 'RETURNED_TO_CONTRACTOR';
-          merged.currentOrgId = inc.currentOrgId || ex.ownerOrgId || ex.currentOrgId;
-          merged.custodyOrgId = inc.custodyOrgId || ex.ownerOrgId || ex.custodyOrgId;
-          // Allow Consultant return to reset contractor disciplines if included
-          for (const k of CONTRACTOR_DISC_KEYS) {
-            if (inc[k] !== undefined) merged[k] = inc[k];
+          if (actorIsManager) {
+            merged.status = 'REJECTED';
+            merged.workflowStatus = 'REJECTED';
+            merged.isFinalFrozen = false;
+            merged.disciplineRoutingStage = inc.disciplineRoutingStage || 'RETURNED_TO_CONTRACTOR';
+            merged.currentOrgId = inc.currentOrgId || ex.ownerOrgId || ex.currentOrgId;
+            merged.custodyOrgId = inc.custodyOrgId || ex.ownerOrgId || ex.custodyOrgId;
+            // Allow Consultant manager return to reset contractor disciplines if included
+            for (const k of CONTRACTOR_DISC_KEYS) {
+              if (inc[k] !== undefined) merged[k] = inc[k];
+            }
+          } else {
+            // Non-manager Consultant engineers may reject their own discipline only, not return the whole permit
+            merged.status = ex.status;
+            merged.workflowStatus = ex.workflowStatus;
+            merged.disciplineRoutingStage = ex.disciplineRoutingStage;
+            merged.rejectionReason = ex.rejectionReason;
           }
         } else if (incWantsIssue) {
           const contractor6Ok = allDisciplinesApproved(ex, CONTRACTOR_DISC_KEYS);
@@ -5010,15 +6994,46 @@ function startWorkerServer() {
         workflowHistory: mergeWorkflowHistory(ex.workflowHistory, inc.workflowHistory),
       };
 
+      // Enforce project-scoped permit number uniqueness
+      const targetPid = String(merged.projectId || '').trim();
+      if (
+        normalizePermitNumKey(merged.number) !== normalizePermitNumKey(ex.number) &&
+        isPermitNumberTakenInProject(id, targetPid, merged.number, [...result, ...existingList.filter((x: any) => !processedIds.has(String(x?.id || '').trim()))])
+      ) {
+        merged.number = ex.number;
+      }
+
+      // Enforce valid date order (endDate >= date)
+      const mergedStartNum = parseDateNumOnServer(merged.date);
+      const mergedEndNum = parseDateNumOnServer(merged.endDate);
+      if (mergedStartNum > 0 && mergedEndNum > 0 && mergedEndNum < mergedStartNum) {
+        merged.date = ex.date;
+        merged.endDate = ex.endDate;
+      }
+
+      // Prevent prerequisite self-links and dependency cycles (A -> B -> A)
+      if (
+        wouldCreatePrereqCycle(
+          id,
+          String(merged.prerequisitePermitId || ''),
+          String(merged.prerequisitePermitNumber || ''),
+          targetPid,
+          result
+        )
+      ) {
+        merged.prerequisitePermitId = ex.prerequisitePermitId;
+        merged.prerequisitePermitNumber = ex.prerequisitePermitNumber;
+      }
+
       // Strictly preserve Consultant discipline approvals (Contractor can never tamper with them)
       for (const k of CONSULTANT_DISC_KEYS) {
         merged[k] = ex[k];
       }
 
-      // Merge Contractor 6 disciplines (allow full reset only when reworking a REJECTED permit)
+      // Merge Contractor 6 disciplines (allow full reset only when reworking a REJECTED permit; enforce per-discipline specialty)
       const allowContReset = exStatus === 'REJECTED';
       for (const k of CONTRACTOR_DISC_KEYS) {
-        merged[k] = mergeDisciplineField(ex[k], inc[k], actorIsManager, allowContReset);
+        merged[k] = mergeDisciplineField(ex[k], inc[k], actorIsManager, allowContReset, canActorSignDisciplineOnServer(k));
       }
 
       // Block Contractor from jumping directly to Issued / Approved by Consultant
@@ -5066,6 +7081,11 @@ function startWorkerServer() {
       if (!isProjectAllowed(incPid) || isProjectLocked(incPid)) continue;
       if (!isContractor && !incProject?.allowConsultantEmployerCreation) continue;
 
+      // Enforce project-scoped permit number uniqueness on create
+      if (inc.number && isPermitNumberTakenInProject(id, incPid, inc.number, result)) {
+        continue;
+      }
+
       const incStatus = normStatus(inc);
       const safeCreateStatus =
         incStatus === 'DRAFT' || incStatus === 'IN_REVIEW' ? incStatus : 'DRAFT';
@@ -5080,12 +7100,44 @@ function startWorkerServer() {
         currentOrgId: actorOrgIdStr || inc.currentOrgId,
         custodyOrgId: actorOrgIdStr || inc.custodyOrgId,
       };
+      // Enforce endDate >= date on create
+      const newStartNum = parseDateNumOnServer(sanitizedNew.date);
+      const newEndNum = parseDateNumOnServer(sanitizedNew.endDate);
+      if (newStartNum > 0 && newEndNum > 0 && newEndNum < newStartNum) {
+        sanitizedNew.endDate = sanitizedNew.date;
+      }
+      // Prevent self-link or cycle on create
+      if (
+        wouldCreatePrereqCycle(
+          id,
+          String(sanitizedNew.prerequisitePermitId || ''),
+          String(sanitizedNew.prerequisitePermitNumber || ''),
+          incPid,
+          result
+        )
+      ) {
+        delete sanitizedNew.prerequisitePermitId;
+        delete sanitizedNew.prerequisitePermitNumber;
+      }
       if (
         String(sanitizedNew.disciplineRoutingStage || '').toUpperCase() === 'ISSUED' ||
         String(sanitizedNew.disciplineRoutingStage || '').toUpperCase() === 'CONSULTANT_DISCIPLINES'
       ) {
         sanitizedNew.disciplineRoutingStage = 'CONTRACTOR_DISCIPLINES';
       }
+      // Always neutralize pre-baked contractor discipline approvals on newly created permits
+      for (const k of CONTRACTOR_DISC_KEYS) {
+        if (sanitizedNew[k] && typeof sanitizedNew[k] === 'object') {
+          sanitizedNew[k] = {
+            ...sanitizedNew[k],
+            isApproved: false,
+            approvalStatus: 'PENDING',
+          };
+        }
+      }
+      delete sanitizedNew.extensionRequest;
+      delete sanitizedNew.closeOut;
+      delete sanitizedNew.suspensionReason;
       if (isContractor) {
         sanitizedNew.supervisorConditions = '';
         sanitizedNew.supervisorManagerApproved = false;
@@ -5107,11 +7159,17 @@ function startWorkerServer() {
   };
 
   // Non-SYSTEM_ADMIN Permit Consultant Checklists guard:
-  // Only CONSULTANT (and SYSTEM_ADMIN) may modify hamyar_permit_consultant_checklists.
+  // Only CONSULTANT managers (and SYSTEM_ADMIN) may modify hamyar_permit_consultant_checklists;
+  // prevents bulk wiping across projects and preserves out-of-scope templates.
   const mergeNonAdminPermitChecklists = (
     existingChecklists: any[],
     incomingChecklists: any[],
-    actorOrgType: string
+    actorOrgType: string,
+    options?: {
+      actorUserRecord?: any;
+      isContractManager?: boolean;
+      allowedProjectIds?: Set<string>;
+    }
   ): any[] => {
     const existingList = Array.isArray(existingChecklists) ? existingChecklists : [];
     const incomingList = Array.isArray(incomingChecklists) ? incomingChecklists : [];
@@ -5119,7 +7177,77 @@ function startWorkerServer() {
     if (orgTypeUpper !== 'CONSULTANT') {
       return existingList;
     }
-    return incomingList;
+
+    const actorRec = options?.actorUserRecord || null;
+    const actorRoleUpper = String(actorRec?.role || '').trim().toUpperCase();
+    const actorRoleText = `${actorRec?.jobTitle || ''} ${actorRec?.jobLevel || ''} ${actorRec?.department || ''}`
+      .replace(/ي/g, 'ی')
+      .replace(/ك/g, 'ک')
+      .toLowerCase();
+    const actorIsManager =
+      Boolean(options?.isContractManager) ||
+      actorRoleUpper === 'ORG_ADMIN' ||
+      actorRoleUpper === 'ORG_MANAGER' ||
+      actorRoleText.includes('سرپرست نظارت') ||
+      actorRoleText.includes('سرپرست عالی نظارت') ||
+      actorRoleText.includes('سرپرست دستگاه نظارت') ||
+      actorRoleText.includes('رئیس دستگاه نظارت') ||
+      actorRoleText.includes('مدیر نظارت') ||
+      actorRoleText.includes('ناظر مقیم') ||
+      actorRoleText.includes('مدیر پروژه') ||
+      actorRoleText.includes('مدیر طرح') ||
+      actorRoleText.includes('مدیرعامل');
+
+    if (!actorIsManager) {
+      return existingList;
+    }
+
+    // Never allow wiping the entire template catalog in a single non-admin sync
+    if (existingList.length > 0 && incomingList.length === 0) {
+      return existingList;
+    }
+
+    const allowedProjectIds = options?.allowedProjectIds;
+    const isScopedAllowed = (tpl: any): boolean => {
+      if (!allowedProjectIds) return true;
+      const pid = String(tpl?.projectId || '').trim();
+      // Global templates (no projectId) may not be deleted/overwritten by project-scoped users
+      if (!pid) return false;
+      return allowedProjectIds.has(pid);
+    };
+
+    const existingById = new Map<string, any>();
+    for (const ex of existingList) {
+      const id = String(ex?.id || '').trim();
+      if (id) existingById.set(id, ex);
+    }
+
+    const merged: any[] = [];
+    const seenIds = new Set<string>();
+    for (const ex of existingList) {
+      const id = String(ex?.id || '').trim();
+      if (!id) {
+        merged.push(ex);
+        continue;
+      }
+      seenIds.add(id);
+      if (!isScopedAllowed(ex)) {
+        // Strictly preserve global and out-of-scope templates
+        merged.push(ex);
+        continue;
+      }
+      const inc = incomingList.find((x: any) => String(x?.id || '').trim() === id);
+      if (inc) merged.push(inc);
+    }
+    for (const inc of incomingList) {
+      const id = String(inc?.id || '').trim();
+      if (!id || seenIds.has(id)) continue;
+      if (existingById.has(id)) continue;
+      if (!isScopedAllowed(inc)) continue;
+      seenIds.add(id);
+      merged.push(inc);
+    }
+    return merged;
   };
 
   // Server-side authoritative tri-party column isolation, leaf validation & approved-minutes ceiling cap for CBS Statement values[]
@@ -5130,7 +7258,8 @@ function startWorkerServer() {
     prevCumulativePctByNodeId: Map<string, number>,
     isEmployerFinalizing: boolean,
     validLeafIds?: Set<string> | null,
-    minuteCumCeilingByNodeId?: Map<string, number> | null
+    minuteCumCeilingByNodeId?: Map<string, number> | null,
+    maxCumPctPerNode: number = 125
   ): any[] => {
     const normActor = String(actorOrgType || '').trim().toUpperCase();
     const isEmployer = normActor === 'EMPLOYER';
@@ -5138,6 +7267,7 @@ function startWorkerServer() {
     const isContractor = normActor === 'CONTRACTOR' || (!isEmployer && !isConsultant);
 
     const enforceLeaves = Boolean(validLeafIds && validLeafIds.size > 0);
+    const enforceMinuteCeiling = minuteCumCeilingByNodeId instanceof Map;
     const existingArr = Array.isArray(existingValues) ? existingValues : [];
     const incomingArr = Array.isArray(incomingValues) ? incomingValues.slice(0, 5000) : [];
     const existingByCbsId = new Map<string, any>();
@@ -5146,18 +7276,19 @@ function startWorkerServer() {
       if (cid) existingByCbsId.set(cid, ex);
     }
 
-    const cleanPct = (val: any, maxAllowed: number): number | undefined => {
+    const cleanPct = (val: any, minAllowed: number, maxAllowed: number): number | undefined => {
       if (val === undefined || val === null || val === '') return undefined;
       const n = Number(val);
       if (!Number.isFinite(n)) return undefined;
-      return Math.min(maxAllowed, Math.max(0, Number(n.toFixed(6))));
+      const clamped = Math.min(maxAllowed, Math.max(minAllowed, n));
+      return Number(clamped.toFixed(6));
     };
 
     const cleanQty = (val: any): number | undefined => {
       if (val === undefined || val === null || val === '') return undefined;
       const n = Number(val);
       if (!Number.isFinite(n)) return undefined;
-      return Math.max(0, Number(n.toFixed(4)));
+      return Math.max(-1e15, Math.min(1e15, Number(n.toFixed(4))));
     };
 
     const handled = new Set<string>();
@@ -5171,18 +7302,20 @@ function startWorkerServer() {
       handled.add(cbsId);
 
       const ex = existingByCbsId.get(cbsId) || null;
-      const prevPct = Math.min(100, Math.max(0, Number(prevCumulativePctByNodeId.get(cbsId) || 0)));
-      const minuteCeiling =
-        minuteCumCeilingByNodeId && minuteCumCeilingByNodeId.has(cbsId)
-          ? Math.min(100, Math.max(0, Number(minuteCumCeilingByNodeId.get(cbsId) || 0)))
-          : 100;
-      const maxAllowed = Math.max(0, Number((minuteCeiling - prevPct).toFixed(4)));
+      const prevPct = Math.min(maxCumPctPerNode, Math.max(0, Number(prevCumulativePctByNodeId.get(cbsId) || 0)));
+      const minuteCeiling = enforceMinuteCeiling
+        ? Math.min(maxCumPctPerNode, Math.max(0, Number(minuteCumCeilingByNodeId!.get(cbsId) || 0)))
+        : maxCumPctPerNode;
+      // Allow negative period rectification as long as cumulative progress never drops below 0
+      const minAllowed = Number((-prevPct).toFixed(4));
+      const maxAllowed = Number((minuteCeiling - prevPct).toFixed(4));
+      const effMin = Math.min(minAllowed, maxAllowed);
 
-      const exContPct = cleanPct(ex?.contractorProgressPercent ?? ex?.currentProgressPercent, maxAllowed) ?? 0;
+      const exContPct = cleanPct(ex?.contractorProgressPercent ?? ex?.currentProgressPercent, effMin, maxAllowed) ?? 0;
       const exContQty = cleanQty(ex?.contractorQuantity ?? ex?.currentQuantity) ?? 0;
-      const exConsPct = cleanPct(ex?.consultantProgressPercent, maxAllowed);
+      const exConsPct = cleanPct(ex?.consultantProgressPercent, effMin, maxAllowed);
       const exConsQty = cleanQty(ex?.consultantQuantity);
-      const exEmpPct = cleanPct(ex?.employerProgressPercent, maxAllowed);
+      const exEmpPct = cleanPct(ex?.employerProgressPercent, effMin, maxAllowed);
       const exEmpQty = cleanQty(ex?.employerQuantity);
 
       let contractorProgressPercent = exContPct;
@@ -5193,7 +7326,7 @@ function startWorkerServer() {
       let employerQuantity = exEmpQty;
 
       if (isContractor) {
-        const incContPct = cleanPct(raw.contractorProgressPercent ?? raw.currentProgressPercent, maxAllowed);
+        const incContPct = cleanPct(raw.contractorProgressPercent ?? raw.currentProgressPercent, effMin, maxAllowed);
         const incContQty = cleanQty(raw.contractorQuantity ?? raw.currentQuantity);
         contractorProgressPercent = incContPct !== undefined ? incContPct : exContPct;
         contractorQuantity = incContQty !== undefined ? incContQty : exContQty;
@@ -5205,14 +7338,14 @@ function startWorkerServer() {
           employerQuantity = undefined;
         }
       } else if (isConsultant) {
-        const incConsPct = cleanPct(raw.consultantProgressPercent, maxAllowed);
+        const incConsPct = cleanPct(raw.consultantProgressPercent, effMin, maxAllowed);
         const incConsQty = cleanQty(raw.consultantQuantity);
         if (incConsPct !== undefined) {
           consultantProgressPercent = incConsPct;
           consultantQuantity = incConsQty !== undefined ? incConsQty : (exConsQty ?? exContQty);
         }
       } else if (isEmployer) {
-        const incEmpPct = cleanPct(raw.employerProgressPercent, maxAllowed);
+        const incEmpPct = cleanPct(raw.employerProgressPercent, effMin, maxAllowed);
         const incEmpQty = cleanQty(raw.employerQuantity);
         if (incEmpPct !== undefined) {
           employerProgressPercent = incEmpPct;
@@ -5304,10 +7437,59 @@ function startWorkerServer() {
     const leafMetaById = new Map<string, any>();
     const isCostPlus = String(project?.contractType || '').trim().toUpperCase() === 'COST_PLUS';
     const isCbsContract = String(project?.contractType || '').trim().toUpperCase() === 'CBS';
+    const cpTerms = project?.costPlusTerms || {};
     const defaultFeePct = Number(
-      project?.costPlusTerms?.baseManagementFeePercent ??
-        project?.costPlusTerms?.managementFeePercent ??
-        12
+      cpTerms.baseManagementFeePercent ?? cpTerms.managementFeePercent ?? 0
+    );
+
+    const resolveServerLeafFeePct = (leaf: any): number => {
+      if (!isCostPlus) return 0;
+      if (leaf?.isFeeExempt === true) return 0;
+      if (leaf?.costPlusFeePercent !== undefined && Number.isFinite(Number(leaf.costPlusFeePercent))) {
+        return Math.max(0, Number(leaf.costPlusFeePercent));
+      }
+      if (cpTerms.feeModel === 'TIERED_BY_CATEGORY') {
+        const enumCat = String(leaf?.costPlusCategory || '').trim().toUpperCase();
+        if (enumCat === 'MATERIALS') {
+          return Math.max(0, Number(cpTerms.materialsFeePercent ?? defaultFeePct));
+        }
+        if (enumCat === 'MACHINERY_EQUIPMENT') {
+          return Math.max(0, Number(cpTerms.machineryEquipmentFeePercent ?? defaultFeePct));
+        }
+        if (enumCat === 'LABOR_SUBCONTRACTOR') {
+          return Math.max(0, Number(cpTerms.laborSubcontractorFeePercent ?? defaultFeePct));
+        }
+        if (enumCat === 'OVERHEAD_GENERAL') {
+          return Math.max(0, Number(cpTerms.baseManagementFeePercent ?? defaultFeePct));
+        }
+        const cat = String(leaf?.costCategory || leaf?.title || '');
+        if (cat.includes('مصالح') || cat.includes('متریال') || cat.includes('تجهیزات')) {
+          return Math.max(0, Number(cpTerms.materialsFeePercent ?? defaultFeePct));
+        }
+        if (cat.includes('ماشین') || cat.includes('تجهیز کارگاه')) {
+          return Math.max(0, Number(cpTerms.machineryEquipmentFeePercent ?? defaultFeePct));
+        }
+        if (cat.includes('دستمزد') || cat.includes('پیمانکار')) {
+          return Math.max(0, Number(cpTerms.laborSubcontractorFeePercent ?? defaultFeePct));
+        }
+        return Math.max(0, defaultFeePct);
+      }
+      return Math.max(0, defaultFeePct);
+    };
+
+    const rawLeafSum = leafNodes.reduce((s: number, leaf: any) => {
+      const qty = Number(leaf.quantity || 0);
+      const up = Number(leaf.unitPrice || 0);
+      return s + (Number(leaf.budget ?? leaf.totalPrice ?? 0) || qty * up);
+    }, 0);
+    const isLegacyFeeInclusiveNodes = Boolean(
+      isCostPlus &&
+        leafNodes.length > 0 &&
+        leafNodes.every((leaf: any) => !leaf.costPlusBudgetMode && leaf.directCostAmount === undefined) &&
+        Number(project?.baseBudget || 0) > 0 &&
+        Number(project?.initialBudget || 0) > Number(project?.baseBudget || 0) &&
+        Math.abs(rawLeafSum - Number(project?.initialBudget || 0)) <=
+          Math.max(1000, Number(project?.initialBudget || 0) * 0.005)
     );
 
     let totalLeafBudget = 0;
@@ -5315,31 +7497,38 @@ function startWorkerServer() {
       const lid = String(leaf.id || '').trim();
       const qty = Number(leaf.quantity || 0);
       const up = Number(leaf.unitPrice || 0);
-      const bgt = Number(leaf.budget ?? leaf.totalPrice ?? 0) || (qty * up);
+      const rawBgt = Number(leaf.budget ?? leaf.totalPrice ?? 0) || qty * up;
+      const leafFeePct = resolveServerLeafFeePct(leaf);
+      const bgt =
+        isCostPlus && leaf.directCostAmount !== undefined && Number.isFinite(Number(leaf.directCostAmount))
+          ? Math.max(0, Number(leaf.directCostAmount))
+          : isCostPlus &&
+              (leaf.costPlusBudgetMode === 'FEE_INCLUSIVE' || isLegacyFeeInclusiveNodes) &&
+              leafFeePct > 0
+            ? Math.round(rawBgt / (1 + leafFeePct / 100))
+            : rawBgt;
       leafBudgetById.set(lid, bgt);
       leafQtyById.set(lid, qty);
-      leafUpById.set(lid, up);
+      leafUpById.set(lid, isCostPlus ? (qty > 0 ? Math.round(bgt / qty) : bgt) : up);
       leafMetaById.set(lid, leaf);
-      leafFeePctById.set(
-        lid,
-        leaf.costPlusFeePercent !== undefined ? Number(leaf.costPlusFeePercent) : defaultFeePct
-      );
+      leafFeePctById.set(lid, leafFeePct);
       totalLeafBudget += bgt;
     }
 
     const computeAuthoritativeLeafValue = (v: any, cid: string, bgt: number): number => {
-      const pct = Math.max(0, Math.min(100, Number(v?.currentProgressPercent || 0)));
+      const rawPct = Number(v?.currentProgressPercent || 0);
+      const pct = Number.isFinite(rawPct) ? Math.max(-500, Math.min(500, rawPct)) : 0;
       const q = Number(v?.currentQuantity);
       const leafQty = leafQtyById.get(cid) || 0;
       const leafUp = leafUpById.get(cid) || 0;
       if (
         Number.isFinite(q) &&
-        q > 0 &&
+        q !== 0 &&
         leafQty > 0 &&
         leafUp > 0 &&
         Math.abs((q / leafQty) * 100 - pct) < 0.005
       ) {
-        return Math.min(bgt, Math.max(0, q * leafUp));
+        return q * leafUp;
       }
       return (pct / 100) * bgt;
     };
@@ -5398,7 +7587,7 @@ function startWorkerServer() {
       return flatInsurancePct;
     };
 
-    const contractBaseBudget = totalLeafBudget > 0 ? totalLeafBudget : Number(project?.initialBudget || 0);
+    const contractBaseBudget = totalLeafBudget > 0 ? totalLeafBudget : Number(project?.baseBudget || project?.initialBudget || 0);
     const selfId = String(statement?.id || '').trim();
     const priorActive = (Array.isArray(allStatements) ? allStatements : [])
       .filter((other) => {
@@ -5411,17 +7600,35 @@ function startWorkerServer() {
       })
       .sort(compareStatementsSequence);
 
+    const computeFixedMonthlyFeeForStmtOnServer = (st: any, hasActivity: boolean): number => {
+      if (!isCostPlus || cpTerms.feeModel !== 'FIXED_FEE_PLUS_PERCENT') return 0;
+      const monthlyFee = Math.max(0, Number(cpTerms.fixedMonthlyFeeAmount || 0));
+      if (monthlyFee <= 0) return 0;
+      const sStart = String(st?.startDate || st?.periodStartDate || st?.periodStart || '').trim();
+      const sEnd = String(st?.endDate || st?.periodEndDate || st?.periodEnd || '').trim();
+      if (sStart && sEnd) {
+        const days = calculateShamsiDayDiff(sStart, sEnd);
+        if (Number.isFinite(days) && days > 0) {
+          return Math.round(monthlyFee * Math.min(60, days / 30));
+        }
+      }
+      return hasActivity ? Math.round(monthlyFee) : 0;
+    };
+
     let previousAmount = 0;
     let prevFeeSum = 0;
     for (const ps of priorActive) {
+      let psHadVal = false;
       for (const v of Array.isArray(ps.values) ? ps.values : []) {
         const cid = String(v?.cbsId || v?.cbsNodeId || '').trim();
         const bgt = leafBudgetById.get(cid) || 0;
         if (bgt <= 0) continue;
         const val = computeAuthoritativeLeafValue(v, cid, bgt);
+        if (val > 0) psHadVal = true;
         previousAmount += val;
         if (isCostPlus) prevFeeSum += (val * (leafFeePctById.get(cid) ?? defaultFeePct)) / 100;
       }
+      prevFeeSum += computeFixedMonthlyFeeForStmtOnServer(ps, psHadVal);
     }
 
     let grossAmount = 0;
@@ -5438,13 +7645,70 @@ function startWorkerServer() {
       periodDisciplineInsuranceSum += ((val + feeVal) * resolveLeafInsurancePct(cid)) / 100;
     }
 
+    const periodFixedFeeAmount = computeFixedMonthlyFeeForStmtOnServer(statement, grossAmount > 0);
+    periodFeeSum += periodFixedFeeAmount;
+
     previousAmount = Math.round(previousAmount);
     grossAmount = Math.round(grossAmount);
     const managementFeeAmount = isCostPlus ? Math.round(periodFeeSum) : 0;
     const prevManagementFeeAmount = isCostPlus ? Math.round(prevFeeSum) : 0;
+    const cumulativeManagementFeeAmount = isCostPlus
+      ? prevManagementFeeAmount + managementFeeAmount
+      : 0;
     const effectivePrevGross = previousAmount + prevManagementFeeAmount;
     const effectivePeriodGross = grossAmount + managementFeeAmount;
     const cumulativeGross = effectivePrevGross + effectivePeriodGross;
+
+    // Authoritative GMP ceiling metrics for COST_PLUS contracts (only CEILING_AMENDMENT / manual amendments alter GMP)
+    const effectiveGmpCeiling = isCostPlus ? resolveEffectiveGmpCeilingOnServer(project) : 0;
+    const isOverGmp = isCostPlus && effectiveGmpCeiling > 0 && cumulativeGross > effectiveGmpCeiling;
+    const gmpExceededAmount = isOverGmp ? Math.round(cumulativeGross - effectiveGmpCeiling) : 0;
+    const gmpUtilizationPct =
+      effectiveGmpCeiling > 0 ? Number(((cumulativeGross / effectiveGmpCeiling) * 100).toFixed(2)) : 0;
+
+    // Server-side anti-double-reimbursement check across Cost-Plus statements in the same project
+    let hasDuplicateCostPlusInvoice = false;
+    const duplicateInvoiceRefSet = new Set<string>();
+    if (isCostPlus) {
+      const otherClaimedInvoices = new Set<string>();
+      const stmtIdStr = String(statement?.id || '').trim();
+      for (const other of Array.isArray(allStatements) ? allStatements : []) {
+        if (!other || other.isArchived) continue;
+        if (String(other.projectId || '').trim() !== pid) continue;
+        if (stmtIdStr && String(other.id || '').trim() === stmtIdStr) continue;
+        const oSt = String(other.status || '').trim().toUpperCase();
+        if (oSt === 'REJECTED') continue;
+        for (const ov of Array.isArray(other.values) ? other.values : []) {
+          if (Math.abs(Number(ov?.currentProgressPercent || 0)) <= 0.0001) continue;
+          const rawRef = String(ov?.invoiceReference || '').trim();
+          if (!rawRef) continue;
+          rawRef
+            .split(/[,،;|\n]+/)
+            .map((t) => normalizeInvoiceRef(t))
+            .filter(Boolean)
+            .forEach((tok) => otherClaimedInvoices.add(tok));
+        }
+      }
+      const seenHere = new Set<string>();
+      for (const v of Array.isArray(statement?.values) ? statement.values : []) {
+        if (Math.abs(Number(v?.currentProgressPercent || 0)) <= 0.0001) continue;
+        const rawRef = String(v?.invoiceReference || '').trim();
+        if (!rawRef) continue;
+        const toks = rawRef
+          .split(/[,،;|\n]+/)
+          .map((t) => normalizeInvoiceRef(t))
+          .filter(Boolean);
+        for (const tok of toks) {
+          if (otherClaimedInvoices.has(tok) || seenHere.has(tok)) {
+            hasDuplicateCostPlusInvoice = true;
+            duplicateInvoiceRefSet.add(tok);
+          } else {
+            seenHere.add(tok);
+          }
+        }
+      }
+    }
+    const duplicateInvoiceRefs = Array.from(duplicateInvoiceRefSet);
 
     const applyDed = statement?.applyStatutoryDeductions !== false;
     const contractAllowsVat = !(project && project.includeVat === false);
@@ -5469,29 +7733,34 @@ function startWorkerServer() {
         ? Number(project.vatPercent)
         : 10;
 
+    const deductionsOnFeeOnly = isCostPlus && Boolean(cpTerms.deductionsOnFeeOnly);
+    const dedBasisPeriod = deductionsOnFeeOnly ? managementFeeAmount : effectivePeriodGross;
+    const dedBasisPrev = deductionsOnFeeOnly ? prevManagementFeeAmount : effectivePrevGross;
+    const dedBasisCum = dedBasisPrev + dedBasisPeriod;
+
     const totalAdvanceGranted = Number(
       project?.advancePaymentAmount ??
         Math.round(((Number(project?.initialBudget || 0)) * Number(project?.advancePaymentPercent || 0)) / 100)
     );
-    const rawPrevAdv = applyDed ? Math.round((effectivePrevGross * advanceDedPct) / 100) : 0;
-    const rawCumAdv = applyDed ? Math.round((cumulativeGross * advanceDedPct) / 100) : 0;
+    const rawPrevAdv = applyDed ? Math.round((dedBasisPrev * advanceDedPct) / 100) : 0;
+    const rawCumAdv = applyDed ? Math.round((dedBasisCum * advanceDedPct) / 100) : 0;
     const cappedPrevAdv = totalAdvanceGranted > 0 ? Math.min(totalAdvanceGranted, rawPrevAdv) : rawPrevAdv;
     const cappedCumAdv = totalAdvanceGranted > 0 ? Math.min(totalAdvanceGranted, rawCumAdv) : rawCumAdv;
     const advanceDedAmount = applyDed ? Math.max(0, cappedCumAdv - cappedPrevAdv) : 0;
 
-    const retentionAmount = applyDed ? Math.round((effectivePeriodGross * retentionPct) / 100) : 0;
+    const retentionAmount = applyDed ? Math.round((dedBasisPeriod * retentionPct) / 100) : 0;
     const insuranceAmount = applyDed
       ? hasDisciplineInsuranceRates
         ? Math.round(periodDisciplineInsuranceSum)
-        : Math.round((effectivePeriodGross * flatInsurancePct) / 100)
+        : Math.round((dedBasisPeriod * flatInsurancePct) / 100)
       : 0;
     const insurancePct =
       hasDisciplineInsuranceRates && effectivePeriodGross > 0
         ? Number(((periodDisciplineInsuranceSum / effectivePeriodGross) * 100).toFixed(2))
         : flatInsurancePct;
-    const taxAmount = applyDed ? Math.round((effectivePeriodGross * taxPct) / 100) : 0;
+    const taxAmount = applyDed ? Math.round((dedBasisPeriod * taxPct) / 100) : 0;
     const totalDeductions = retentionAmount + insuranceAmount + taxAmount + advanceDedAmount;
-    const vatAmount = applyVat ? Math.round((effectivePeriodGross * vatPct) / 100) : 0;
+    const vatAmount = applyVat ? Math.round((dedBasisPeriod * vatPct) / 100) : 0;
     const netAmount = Math.round(effectivePeriodGross - totalDeductions + vatAmount);
 
     const cumulativeAmount = previousAmount + grossAmount;
@@ -5507,6 +7776,23 @@ function startWorkerServer() {
       periodGrossAmount: grossAmount,
       cumulativeGrossAmount: cumulativeAmount,
       managementFeeAmount,
+      ...(isCostPlus
+        ? {
+            prevManagementFeeAmount,
+            cumulativeManagementFeeAmount,
+          }
+        : {}),
+      effectivePeriodGrossAmount: effectivePeriodGross,
+      cumulativeEffectiveGrossAmount: cumulativeGross,
+      ...(isCostPlus && periodFixedFeeAmount > 0 ? { fixedMonthlyFeeAmount: periodFixedFeeAmount } : {}),
+      ...(isCostPlus && effectiveGmpCeiling > 0
+        ? {
+            gmpCeiling: effectiveGmpCeiling,
+            gmpUtilizationPct,
+            gmpExceededAmount,
+            isOverGmp,
+          }
+        : {}),
       periodRetention: retentionAmount,
       periodInsurance: insuranceAmount,
       periodTax: taxAmount,
@@ -5522,6 +7808,7 @@ function startWorkerServer() {
         performanceBondPercent: retentionPct,
         insurancePercent: insurancePct,
         ...(hasDisciplineInsuranceRates ? { disciplineInsuranceApplied: true } : {}),
+        ...(deductionsOnFeeOnly ? { deductionsOnFeeOnly: true } : {}),
         withholdingTaxPercent: taxPct,
         advancePercent: advanceDedPct,
         vatPercent: vatPct,
@@ -5535,11 +7822,21 @@ function startWorkerServer() {
       previousAmount,
       grossAmount,
       cumulativeAmount,
+      managementFeeAmount,
+      prevManagementFeeAmount,
+      cumulativeManagementFeeAmount,
+      effectivePeriodGrossAmount: effectivePeriodGross,
+      cumulativeEffectiveGrossAmount: cumulativeGross,
       totalDeductions,
       vatAmount,
       netAmount,
       periodProgressPercent,
       cumulativeProgressPercent,
+      isOverGmp,
+      hasDuplicateCostPlusInvoice,
+      duplicateInvoiceRefs,
+      effectiveGmpCeiling,
+      gmpExceededAmount,
       snapshot,
     };
   };
@@ -5558,10 +7855,12 @@ function startWorkerServer() {
       allowEmployerPaymentTracking?: boolean;
       existingAdjustments?: any[];
       existingCbsStatements?: any[];
+      otherStoreStatements?: any[];
       existingMinutes?: any[];
       existingMetres?: any[];
       existingEstimates?: any[];
       existingVariations?: any[];
+      existingDelayClaims?: any[];
       existingCbsNodes?: any[];
       existingJournals?: any[];
       allowedProjectIds?: Set<string>;
@@ -5601,9 +7900,111 @@ function startWorkerServer() {
     const existingMetresList = Array.isArray(options?.existingMetres) ? options!.existingMetres! : [];
     const existingEstimatesList = Array.isArray(options?.existingEstimates) ? options!.existingEstimates! : [];
     const existingVariationsList = Array.isArray(options?.existingVariations) ? options!.existingVariations! : [];
+    const existingDelayClaimsList = Array.isArray(options?.existingDelayClaims) ? options!.existingDelayClaims! : [];
     const existingCbsNodesList = Array.isArray(options?.existingCbsNodes) ? options!.existingCbsNodes! : [];
     const existingCbsStatementsList = Array.isArray(options?.existingCbsStatements) ? options!.existingCbsStatements! : [];
+    const otherStoreStatementsList = Array.isArray(options?.otherStoreStatements) ? options!.otherStoreStatements! : [];
+
+    const findLinkedStatementForAdjustment = (targetPid: string, targetStmtId: string): any | null => {
+      if (!targetStmtId) return null;
+      const pools = [existingCbsStatementsList, otherStoreStatementsList];
+      for (const pool of pools) {
+        const found = pool.find(
+          (s) =>
+            s &&
+            String(s.id || '').trim() === targetStmtId &&
+            (!targetPid || String(s.projectId || '').trim() === targetPid)
+        );
+        if (found) return found;
+      }
+      return null;
+    };
+
+    // Compute already-certified billed direct cost per CBS leaf code and total certified Cost-Plus gross across approved statements
+    const computeCertifiedBreakdownExecutionOnServer = (
+      targetPid: string,
+      projNodes: any[],
+    ): { certifiedDirectByNormCode: Map<string, number>; totalCertifiedGross: number } => {
+      const certifiedDirectByNormCode = new Map<string, number>();
+      let totalCertifiedGross = 0;
+      if (!targetPid) return { certifiedDirectByNormCode, totalCertifiedGross };
+      const nodeById = new Map<string, any>();
+      const normCodeById = new Map<string, string>();
+      for (const n of projNodes) {
+        const nid = String(n?.id || '').trim();
+        const nc = normalizeCbsCodeOnServer(n?.code);
+        if (nid) {
+          nodeById.set(nid, n);
+          if (nc) normCodeById.set(nid, nc);
+        }
+      }
+      const seenStmtIds = new Set<string>();
+      const allStmts = [...existingCbsStatementsList, ...otherStoreStatementsList];
+      let sumPeriodGross = 0;
+      for (const st of allStmts) {
+        if (!st || String(st.projectId || '').trim() !== targetPid) continue;
+        const sid = String(st.id || '').trim();
+        if (sid && seenStmtIds.has(sid)) continue;
+        if (sid) seenStmtIds.add(sid);
+        if (!isActiveStatementOnServer(st)) continue;
+        const stNorm = String(st.status || '').trim().toUpperCase();
+        const isCertifiedStmt =
+          st.isFinalFrozen === true ||
+          stNorm === 'FINAL_APPROVED' ||
+          stNorm === 'APPROVED_BY_EMPLOYER' ||
+          stNorm === 'APPROVED' ||
+          stNorm === 'PAID';
+        if (!isCertifiedStmt) continue;
+        const snapCum = Number(st?.financialSnapshot?.cumulativeGross ?? st?.cumulativeAmount ?? 0);
+        if (Number.isFinite(snapCum) && snapCum > totalCertifiedGross) {
+          totalCertifiedGross = Math.round(snapCum);
+        }
+        const periodGross = Number(st?.grossAmount ?? st?.periodAmount ?? 0) + Number(st?.managementFeeAmount ?? 0);
+        if (Number.isFinite(periodGross) && periodGross > 0) {
+          sumPeriodGross += Math.round(periodGross);
+        }
+        if (Array.isArray(st.values)) {
+          for (const v of st.values) {
+            const cid = String(v?.cbsId || v?.cbsNodeId || '').trim();
+            const nc = normCodeById.get(cid) || normalizeCbsCodeOnServer(v?.code);
+            if (!nc) continue;
+            const node = nodeById.get(cid);
+            const nodeBudget = Math.max(0, Number(node?.budget || 0));
+            let val = 0;
+            if (v?.employerCost !== undefined && v?.employerCost !== null && Number.isFinite(Number(v.employerCost))) {
+              val = Math.max(0, Number(v.employerCost));
+            } else if (v?.amount !== undefined && v?.amount !== null && Number.isFinite(Number(v.amount))) {
+              val = Math.max(0, Number(v.amount));
+            } else if (v?.consultantCost !== undefined && v?.consultantCost !== null && Number.isFinite(Number(v.consultantCost))) {
+              val = Math.max(0, Number(v.consultantCost));
+            } else if (nodeBudget > 0) {
+              const pct = Number(v?.employerPct ?? v?.periodProgress ?? v?.currentProgress ?? 0);
+              if (Number.isFinite(pct) && pct > 0) {
+                val = (pct / 100) * nodeBudget;
+              }
+            }
+            if (val > 0) {
+              certifiedDirectByNormCode.set(nc, (certifiedDirectByNormCode.get(nc) || 0) + val);
+            }
+          }
+        }
+      }
+      if (sumPeriodGross > totalCertifiedGross) {
+        totalCertifiedGross = sumPeriodGross;
+      }
+      return { certifiedDirectByNormCode, totalCertifiedGross };
+    };
     const existingJournalsList = Array.isArray(options?.existingJournals) ? options!.existingJournals! : [];
+
+    const isStatementReadyForEmployerFreeze = (statusRaw: unknown): boolean => {
+      const st = String(statusRaw || '').trim().toUpperCase();
+      return (
+        st === 'SENT_TO_EMPLOYER' ||
+        st === 'IN_EMPLOYER_REVIEW' ||
+        st === 'APPROVED_BY_CONSULTANT' ||
+        st === 'APPROVED_BY_EMPLOYER'
+      );
+    };
 
     const lockedProjectIds = new Set<string>();
     const projectsById = new Map<string, any>();
@@ -5639,20 +8040,36 @@ function startWorkerServer() {
       rawIds: any,
       pid: string,
       selfId: string,
-      activePool: any[]
+      activePool: any[],
+      selfNumber?: any
     ): string[] => {
       if (!Array.isArray(rawIds)) return [];
+      const selfNormNum = normalizeStatementNumberOnServer(selfNumber);
       const billedElsewhere = new Set<string>();
-      for (const other of activePool) {
-        if (!other || String(other.id || '').trim() === selfId) continue;
-        if (String(other.projectId || '').trim() !== pid) continue;
-        if (!isActiveStatementOnServer(other)) continue;
-        if (Array.isArray(other.selectedMinuteIds)) {
-          for (const oid of other.selectedMinuteIds) {
-            const s = String(oid || '').trim();
-            if (s) billedElsewhere.add(s);
+      const collectFromPool = (pool: any[], isOtherStore: boolean) => {
+        for (const other of pool) {
+          if (!other || String(other.id || '').trim() === selfId) continue;
+          if (String(other.projectId || '').trim() !== pid) continue;
+          if (!isActiveStatementOnServer(other)) continue;
+          // Ignore mirrored twin of the same statement number in the other store
+          if (
+            isOtherStore &&
+            selfNormNum &&
+            normalizeStatementNumberOnServer(other.number) === selfNormNum
+          ) {
+            continue;
+          }
+          if (Array.isArray(other.selectedMinuteIds)) {
+            for (const oid of other.selectedMinuteIds) {
+              const s = String(oid || '').trim();
+              if (s) billedElsewhere.add(s);
+            }
           }
         }
+      };
+      collectFromPool(activePool, false);
+      if (otherStoreStatementsList.length > 0) {
+        collectFromPool(otherStoreStatementsList, true);
       }
       const unique: string[] = [];
       const seen = new Set<string>();
@@ -5721,6 +8138,20 @@ function startWorkerServer() {
       return true;
     };
 
+    const projectHasActiveMinutesOnServer = (pid: string): boolean => {
+      for (const m of existingMinutesList) {
+        if (
+          m &&
+          String(m.projectId || '').trim() === pid &&
+          m.isArchived !== true &&
+          m.isSuperseded !== true
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
     const canAdvanceCbsStatementOnServer = (
       candidate: any,
       pid: string,
@@ -5742,10 +8173,33 @@ function startWorkerServer() {
         return false;
       }
 
-      if (Array.isArray(candidate.selectedMinuteIds) && candidate.selectedMinuteIds.length > 0 && minutesById.size > 0) {
+      const cumMinuteIds = new Set<string>();
+      for (const ps of priorActive) {
+        if (Array.isArray(ps.selectedMinuteIds)) {
+          for (const mid of ps.selectedMinuteIds) {
+            const s = String(mid || '').trim();
+            if (s) cumMinuteIds.add(s);
+          }
+        }
+      }
+      if (Array.isArray(candidate.selectedMinuteIds)) {
         for (const rawMid of candidate.selectedMinuteIds) {
           const mid = String(rawMid || '').trim();
-          if (!mid) continue;
+          if (mid) cumMinuteIds.add(mid);
+        }
+      }
+
+      const proj = projectsById.get(pid);
+      const cType = String(proj?.contractType || '').trim().toUpperCase();
+      const requiresApprovedMinutes =
+        projectHasActiveMinutesOnServer(pid) || cType === 'LUMP_SUM' || cType === 'COST_PLUS';
+
+      if (requiresApprovedMinutes && cumMinuteIds.size === 0) {
+        return false;
+      }
+
+      if (cumMinuteIds.size > 0 && minutesById.size > 0) {
+        for (const mid of cumMinuteIds) {
           const m = minutesById.get(mid);
           if (!isMinuteFinalApprovedOnServer(m)) {
             return false;
@@ -5755,7 +8209,13 @@ function startWorkerServer() {
       return true;
     };
 
-    const buildPriorCbsCumPctMap = (pid: string, selfId: string, candidate: any, pool: any[]): Map<string, number> => {
+    const buildPriorCbsCumPctMap = (
+      pid: string,
+      selfId: string,
+      candidate: any,
+      pool: any[],
+      maxCumPctPerNode: number = 125
+    ): Map<string, number> => {
       const map = new Map<string, number>();
       for (const other of pool) {
         if (!other || String(other.id || '').trim() === selfId) continue;
@@ -5767,7 +8227,9 @@ function startWorkerServer() {
         for (const v of Array.isArray(other.values) ? other.values : []) {
           const cid = String(v?.cbsId || v?.cbsNodeId || '').trim();
           if (!cid) continue;
-          map.set(cid, Math.min(100, (map.get(cid) || 0) + Math.max(0, Number(v?.currentProgressPercent || 0))));
+          const delta = Number(v?.currentProgressPercent || 0);
+          if (!Number.isFinite(delta)) continue;
+          map.set(cid, Math.min(maxCumPctPerNode, Math.max(0, (map.get(cid) || 0) + delta)));
         }
       }
       return map;
@@ -5777,8 +8239,12 @@ function startWorkerServer() {
       pid: string,
       selfId: string,
       candidate: any,
-      pool: any[]
+      pool: any[],
+      maxCumPctPerNode: number = 125
     ): { validLeafIds: Set<string>; minuteCumCeilingByNodeId: Map<string, number> | null } => {
+      const proj = projectsById.get(pid);
+      const cType = String(proj?.contractType || '').trim().toUpperCase();
+      const isCostPlusProj = cType === 'COST_PLUS';
       const projNodes = existingCbsNodesList.filter(
         (n) => n && String(n.projectId || '').trim() === pid && n.isArchived !== true
       );
@@ -5803,11 +8269,17 @@ function startWorkerServer() {
         if (code) nodeByCode.set(code, leaf);
       }
 
-      // Build approved CBS-minutes cumulative ceiling only when this statement explicitly links CBS minutes
+      const projectHasMins = projectHasActiveMinutesOnServer(pid);
+      const enforceMinuteGate =
+        projectHasMins || isCostPlusProj || cType === 'LUMP_SUM';
+
       const candidateMinuteIds = Array.isArray(candidate?.selectedMinuteIds)
         ? candidate.selectedMinuteIds.map((x: any) => String(x || '').trim()).filter(Boolean)
         : [];
-      if (candidateMinuteIds.length === 0 || existingMetresList.length === 0 || validLeafIds.size === 0) {
+      if (validLeafIds.size === 0) {
+        return { validLeafIds, minuteCumCeilingByNodeId: null };
+      }
+      if (!enforceMinuteGate && candidateMinuteIds.length === 0) {
         return { validLeafIds, minuteCumCeilingByNodeId: null };
       }
 
@@ -5830,10 +8302,14 @@ function startWorkerServer() {
         if (isMinuteFinalApprovedOnServer(minutesById.get(mid))) cumMinuteIds.add(mid);
       }
       if (cumMinuteIds.size === 0) {
-        return { validLeafIds, minuteCumCeilingByNodeId: null };
+        // When the project enforces approved minutes, return an empty Map (0% ceiling) so omitting selectedMinuteIds never bypasses minutes
+        return {
+          validLeafIds,
+          minuteCumCeilingByNodeId: enforceMinuteGate ? new Map<string, number>() : null,
+        };
       }
 
-      const ceilingMap = new Map<string, number>();
+      const rawCeilingMap = new Map<string, number>();
       for (const row of existingMetresList) {
         if (!row || row.isArchived === true) continue;
         if (String(row.projectId || '').trim() !== pid) continue;
@@ -5851,16 +8327,49 @@ function startWorkerServer() {
         if (!Number.isFinite(finalQty) || finalQty === 0) continue;
 
         const unitStr = String(row.unit || '').trim();
+        const unitUp = unitStr.toUpperCase();
         const isPctBasis =
           row.cbsEntryBasis === 'PERCENT' || unitStr === 'درصد' || unitStr === '%' || unitStr === '٪';
+        const isRialUnit =
+          unitStr === 'ریال' || unitStr === 'ريال' || unitUp === 'IRR' || unitUp === 'RIAL';
         const nodeTotalQty = Number(leaf.quantity || 0);
-        const rowPct = isPctBasis ? finalQty : nodeTotalQty > 0 ? (finalQty / nodeTotalQty) * 100 : 0;
-        ceilingMap.set(lid, Math.min(100, Math.max(0, Number(((ceilingMap.get(lid) || 0) + rowPct).toFixed(4)))));
+        const leafDirectBudget =
+          isCostPlusProj &&
+          leaf.directCostAmount !== undefined &&
+          Number.isFinite(Number(leaf.directCostAmount))
+            ? Math.max(0, Number(leaf.directCostAmount))
+            : Number(leaf.budget ?? leaf.totalPrice ?? 0) ||
+              nodeTotalQty * Number(leaf.unitPrice || 0);
+        const rowUnitPrice = Number(row.unitPrice || 0);
+
+        let rowPct = 0;
+        if (isPctBasis) {
+          rowPct = finalQty;
+        } else if (
+          leafDirectBudget > 0 &&
+          (isRialUnit || (nodeTotalQty <= 1 && rowUnitPrice > 0 && leafDirectBudget > 1))
+        ) {
+          const effUp = rowUnitPrice > 0 ? rowUnitPrice : 1;
+          rowPct = ((finalQty * effUp) / leafDirectBudget) * 100;
+        } else if (nodeTotalQty > 0) {
+          rowPct = (finalQty / nodeTotalQty) * 100;
+        } else if (leafDirectBudget > 0 && rowUnitPrice > 0) {
+          rowPct = ((finalQty * rowUnitPrice) / leafDirectBudget) * 100;
+        }
+        rawCeilingMap.set(lid, (rawCeilingMap.get(lid) || 0) + rowPct);
+      }
+
+      const ceilingMap = new Map<string, number>();
+      for (const [lid, totalPct] of rawCeilingMap.entries()) {
+        ceilingMap.set(
+          lid,
+          Math.min(maxCumPctPerNode, Math.max(0, Number(totalPct.toFixed(4))))
+        );
       }
 
       return {
         validLeafIds,
-        minuteCumCeilingByNodeId: ceilingMap.size > 0 ? ceilingMap : null,
+        minuteCumCeilingByNodeId: ceilingMap,
       };
     };
 
@@ -5868,6 +8377,7 @@ function startWorkerServer() {
     if ((isUnitPriceStatements || isCbsStatements) && Array.isArray(options?.existingAdjustments)) {
       for (const adj of options.existingAdjustments) {
         if (!adj || adj.isArchived === true) continue;
+        if (String(adj.status || '').trim().toUpperCase() === 'REJECTED') continue;
         const sid = String(adj.statementId || '').trim();
         if (sid) linkedAdjustmentStatementIds.add(sid);
       }
@@ -6021,13 +8531,21 @@ function startWorkerServer() {
           const existingPaid =
             (Array.isArray(existing.paymentRecords) && existing.paymentRecords.length > 0) ||
             Number(existing.paidAmount || 0) > 0;
-          const isReferencedAsProvisional = existingList.some(
-            (other) =>
-              other &&
-              String(other.id || '').trim() !== id &&
-              other.isArchived !== true &&
-              String(other.linkedProvisionalAdjustmentId || '').trim() === id
-          );
+          const existingStmtIdTrim = String(existing.statementId || '').trim();
+          const existingAdjTypeUp = String(existing.adjustmentType || 'FINAL').trim().toUpperCase();
+          const isReferencedAsProvisional = existingList.some((other) => {
+            if (!other || String(other.id || '').trim() === id || other.isArchived === true) return false;
+            if (String(other.linkedProvisionalAdjustmentId || '').trim() === id) return true;
+            if (
+              existingAdjTypeUp === 'PROVISIONAL' &&
+              existingStmtIdTrim &&
+              String(other.statementId || '').trim() === existingStmtIdTrim
+            ) {
+              const otherType = String(other.adjustmentType || 'FINAL').trim().toUpperCase();
+              if (otherType === 'FINAL' || otherType === 'DIFFERENTIAL') return true;
+            }
+            return false;
+          });
           if (existingPaid || isReferencedAsProvisional) {
             hasDependentStatementOrAdjustment = true;
           }
@@ -6057,6 +8575,17 @@ function startWorkerServer() {
         safeStatus = existing.status || 'DRAFT';
         safeFrozen = Boolean(existing.isFinalFrozen);
       } else if (isContractor && isFinancialDocConsultantTierOnServer(inc)) {
+        safeStatus = existing.status || 'DRAFT';
+        safeFrozen = false;
+      }
+
+      // Block Employer one-step self-freeze from DRAFT/REJECTED/Contractor/Consultant stages (prevents bypassing Consultant)
+      if (
+        (isUnitPriceStatements || isCbsStatements) &&
+        isEmployer &&
+        isDocLockedFinal({ status: safeStatus, isFinalFrozen: safeFrozen }) &&
+        !isStatementReadyForEmployerFreeze(existing.status)
+      ) {
         safeStatus = existing.status || 'DRAFT';
         safeFrozen = false;
       }
@@ -6106,12 +8635,13 @@ function startWorkerServer() {
             updatedDoc.customLineItems = existing.customLineItems;
           }
         } else if (pid) {
-          // Sanitize minute bindings and block double-billing across active statements
+          // Sanitize minute bindings and block double-billing across active statements (both stores)
           updatedDoc.selectedMinuteIds = sanitizeUnitPriceSelectedMinutes(
             updatedDoc.selectedMinuteIds,
             pid,
             id,
-            existingList
+            existingList,
+            updatedDoc.number
           );
         }
 
@@ -6177,13 +8707,54 @@ function startWorkerServer() {
             updatedDoc.cumulativeAmount = recomputed.cumulativeAmount;
             updatedDoc.periodAmount = recomputed.periodAmount;
             updatedDoc.netPayableAmount = recomputed.netPayableAmount;
-          } else if (inc.financialSnapshot && typeof inc.financialSnapshot === 'object') {
-            updatedDoc.financialSnapshot = {
-              ...sanitizeFinancialSnapshotOnServer(inc.financialSnapshot),
+          } else if (
+            proj &&
+            !isUnitPriceProjectOnServer(proj) &&
+            existingCbsNodesList.length > 0 &&
+            Array.isArray(updatedDoc.values) &&
+            updatedDoc.values.length > 0
+          ) {
+            // Server-authoritative recomputation for breakdown (LUMP_SUM/COST_PLUS/CBS) statements stored in hamyar_statements
+            const recomputed = recomputeCbsStatementOnServer({
+              project: proj,
+              statement: updatedDoc,
+              allStatements: [
+                ...existingList.filter((s) => String(s?.id || '').trim() !== id),
+                updatedDoc,
+              ],
+              cbsNodes: existingCbsNodesList,
+              frozenBy: actorDisplayName || undefined,
               frozenAt: nowIso,
-              ...(actorDisplayName ? { frozenBy: actorDisplayName } : {}),
-            };
+            });
+            if (recomputed.isOverGmp || recomputed.hasDuplicateCostPlusInvoice) {
+              updatedDoc.status = existing.status || 'IN_EMPLOYER_REVIEW';
+              updatedDoc.isFinalFrozen = false;
+              delete updatedDoc.frozenBy;
+              delete updatedDoc.frozenAt;
+              delete updatedDoc.financialSnapshot;
+              if (recomputed.isOverGmp) {
+                updatedDoc.gmpCeilingBlocked = true;
+                updatedDoc.gmpExceededAmount = recomputed.gmpExceededAmount;
+              }
+              if (recomputed.hasDuplicateCostPlusInvoice) {
+                updatedDoc.duplicateInvoiceBlocked = true;
+                updatedDoc.duplicateInvoiceRefs = recomputed.duplicateInvoiceRefs;
+              }
+            } else {
+              delete updatedDoc.gmpCeilingBlocked;
+              delete updatedDoc.duplicateInvoiceBlocked;
+              delete updatedDoc.duplicateInvoiceRefs;
+              updatedDoc.financialSnapshot = recomputed.snapshot;
+              updatedDoc.cumulativeAmount = recomputed.cumulativeEffectiveGrossAmount;
+              updatedDoc.periodAmount = recomputed.effectivePeriodGrossAmount;
+              updatedDoc.managementFeeAmount = recomputed.managementFeeAmount;
+              updatedDoc.cumulativeManagementFeeAmount = recomputed.cumulativeManagementFeeAmount;
+              updatedDoc.effectivePeriodGrossAmount = recomputed.effectivePeriodGrossAmount;
+              updatedDoc.cumulativeEffectiveGrossAmount = recomputed.cumulativeEffectiveGrossAmount;
+              updatedDoc.netPayableAmount = recomputed.netAmount;
+            }
           } else {
+            // Never accept unverified client-supplied financialSnapshot on breakdown contracts
             delete updatedDoc.financialSnapshot;
           }
         } else {
@@ -6205,6 +8776,8 @@ function startWorkerServer() {
       if (isCbsStatements) {
         const proj = pid ? projectsById.get(pid) : null;
         const contractAllowsVat = !(proj && proj.includeVat === false);
+        const cbsMaxCumPct =
+          String(proj?.contractType || '').trim().toUpperCase() === 'COST_PLUS' ? 500 : 125;
         const existingStatusNorm = String(existing.status || 'DRAFT').trim().toUpperCase();
         const nextStatusNorm = String(safeStatus || 'DRAFT').trim().toUpperCase();
         const isExistingDraftOrRejected =
@@ -6225,8 +8798,24 @@ function startWorkerServer() {
             updatedDoc.selectedMinuteIds,
             pid,
             id,
-            existingList
+            existingList,
+            updatedDoc.number
           );
+        }
+
+        // H7: Block rejecting or archiving a CBS/Lump-Sum statement while an active adjustment is linked to it
+        if (
+          linkedAdjustmentStatementIds.has(id) &&
+          (updatedDoc.isArchived === true ||
+            (nextStatusNorm === 'REJECTED' && existingStatusNorm !== 'REJECTED'))
+        ) {
+          updatedDoc.isArchived = false;
+          updatedDoc.status = existing.status || 'DRAFT';
+          updatedDoc.isFinalFrozen = Boolean(existing.isFinalFrozen);
+          updatedDoc.currentOrgId = existing.currentOrgId;
+          updatedDoc.workflowHistory = existing.workflowHistory;
+          safeStatus = updatedDoc.status;
+          safeFrozen = Boolean(updatedDoc.isFinalFrozen);
         }
 
         const isAdvancingBeyondDraft =
@@ -6261,10 +8850,12 @@ function startWorkerServer() {
         }
 
         const isEmployerFinalizing =
-          isEmployer && isDocLockedFinal({ status: safeStatus, isFinalFrozen: safeFrozen });
+          isEmployer &&
+          isDocLockedFinal({ status: safeStatus, isFinalFrozen: safeFrozen }) &&
+          isStatementReadyForEmployerFreeze(existingStatusNorm);
 
-        const prevPctMap = buildPriorCbsCumPctMap(pid, id, updatedDoc, existingList);
-        const cbsCtx = buildCbsLeafAndMinuteCeilingContext(pid, id, updatedDoc, existingList);
+        const prevPctMap = buildPriorCbsCumPctMap(pid, id, updatedDoc, existingList, cbsMaxCumPct);
+        const cbsCtx = buildCbsLeafAndMinuteCeilingContext(pid, id, updatedDoc, existingList, cbsMaxCumPct);
         updatedDoc.values = sanitizeCbsStatementValuesOnServer(
           updatedDoc.values,
           Array.isArray(existing.values) ? existing.values : [],
@@ -6272,7 +8863,8 @@ function startWorkerServer() {
           prevPctMap,
           isEmployerFinalizing,
           cbsCtx.validLeafIds,
-          cbsCtx.minuteCumCeilingByNodeId
+          cbsCtx.minuteCumCeilingByNodeId,
+          cbsMaxCumPct
         );
 
         const nowIso = new Date().toISOString();
@@ -6291,6 +8883,11 @@ function startWorkerServer() {
           updatedDoc.previousAmount = recomputed.previousAmount;
           updatedDoc.grossAmount = recomputed.grossAmount;
           updatedDoc.cumulativeAmount = recomputed.cumulativeAmount;
+          updatedDoc.managementFeeAmount = recomputed.managementFeeAmount;
+          updatedDoc.prevManagementFeeAmount = recomputed.prevManagementFeeAmount;
+          updatedDoc.cumulativeManagementFeeAmount = recomputed.cumulativeManagementFeeAmount;
+          updatedDoc.effectivePeriodGrossAmount = recomputed.effectivePeriodGrossAmount;
+          updatedDoc.cumulativeEffectiveGrossAmount = recomputed.cumulativeEffectiveGrossAmount;
           updatedDoc.totalDeductions = recomputed.totalDeductions;
           updatedDoc.vatAmount = recomputed.vatAmount;
           updatedDoc.netAmount = recomputed.netAmount;
@@ -6300,13 +8897,44 @@ function startWorkerServer() {
 
           if (existing.financialSnapshot) {
             updatedDoc.financialSnapshot = existing.financialSnapshot;
+          } else if (isEmployerFinalizing && (recomputed.isOverGmp || recomputed.hasDuplicateCostPlusInvoice)) {
+            // Hard server-side GMP ceiling & Cost-Plus duplicate invoice protection
+            updatedDoc.status = existing.status || 'IN_EMPLOYER_REVIEW';
+            updatedDoc.isFinalFrozen = false;
+            delete updatedDoc.frozenBy;
+            delete updatedDoc.frozenAt;
+            delete updatedDoc.financialSnapshot;
+            if (recomputed.isOverGmp) {
+              updatedDoc.gmpCeilingBlocked = true;
+              updatedDoc.gmpExceededAmount = recomputed.gmpExceededAmount;
+            }
+            if (recomputed.hasDuplicateCostPlusInvoice) {
+              updatedDoc.duplicateInvoiceBlocked = true;
+              updatedDoc.duplicateInvoiceRefs = recomputed.duplicateInvoiceRefs;
+            }
           } else if (isEmployerFinalizing) {
             updatedDoc.isFinalFrozen = true;
             updatedDoc.frozenBy = actorDisplayName || updatedDoc.frozenBy;
             updatedDoc.frozenAt = nowIso;
             updatedDoc.financialSnapshot = recomputed.snapshot;
+            delete updatedDoc.gmpCeilingBlocked;
+            delete updatedDoc.duplicateInvoiceBlocked;
+            delete updatedDoc.duplicateInvoiceRefs;
           } else {
             delete updatedDoc.financialSnapshot;
+            if (recomputed.isOverGmp) {
+              updatedDoc.gmpCeilingBlocked = true;
+              updatedDoc.gmpExceededAmount = recomputed.gmpExceededAmount;
+            } else {
+              delete updatedDoc.gmpCeilingBlocked;
+            }
+            if (recomputed.hasDuplicateCostPlusInvoice) {
+              updatedDoc.duplicateInvoiceBlocked = true;
+              updatedDoc.duplicateInvoiceRefs = recomputed.duplicateInvoiceRefs;
+            } else {
+              delete updatedDoc.duplicateInvoiceBlocked;
+              delete updatedDoc.duplicateInvoiceRefs;
+            }
           }
         } else {
           if (existing.netPayableAmount !== undefined) {
@@ -6460,21 +9088,190 @@ function startWorkerServer() {
             existingStatus: existingStatusNorm,
           }
         );
+        // Always strip client-supplied server-computed gate flags before recalculating
+        delete updatedDoc.gmpCeilingBlocked;
+        delete updatedDoc.gmpExceededAmount;
+        delete updatedDoc.ceilingBlocked;
+        delete updatedDoc.ceilingExceededAmount;
+        delete updatedDoc.reductionBelowCertifiedBlocked;
+        delete updatedDoc.reductionBelowCertifiedCode;
+        delete updatedDoc.reductionBelowCertifiedMinAmount;
+
+        // RBAC isolation for gmpCeilingDelta: locked once frozen; non-Employer cannot tamper post-submission
+        if (String(updatedDoc.variationType || '').trim().toUpperCase() === 'CEILING_AMENDMENT') {
+          if (isDocLockedFinal(existing)) {
+            updatedDoc.gmpCeilingDelta = existing.gmpCeilingDelta;
+          } else if (isExistingDraftOrRejected || isEmployer) {
+            const rawGmpDelta = Number(inc.gmpCeilingDelta ?? existing.gmpCeilingDelta ?? 0);
+            updatedDoc.gmpCeilingDelta = Number.isFinite(rawGmpDelta)
+              ? Math.max(-1e16, Math.min(1e16, Math.round(rawGmpDelta)))
+              : 0;
+          } else {
+            updatedDoc.gmpCeilingDelta = existing.gmpCeilingDelta;
+          }
+        } else {
+          delete updatedDoc.gmpCeilingDelta;
+        }
+        let breakdownSummaryForGate: ReturnType<typeof computeServerBreakdownVariationSummary> | null = null;
+        let breakdownProjNodesForGate: any[] = [];
+        let authoritativeWeightedDeltaForGate = 0;
         if (isBreakdownContractTypeOnServer(proj?.contractType)) {
-          const projNodes = existingCbsNodesList.filter(
+          breakdownProjNodesForGate = existingCbsNodesList.filter(
             (n: any) => String(n?.projectId || '').trim() === pid
           );
-          const summary = computeServerBreakdownVariationSummary(
+          breakdownSummaryForGate = computeServerBreakdownVariationSummary(
             updatedDoc.items,
-            projNodes,
-            Number(proj?.initialBudget || 0)
+            breakdownProjNodesForGate,
+            Number(proj?.initialBudget || 0),
+            id
           );
-          updatedDoc.totalOriginalAmount = summary.totalOrigBudget;
-          updatedDoc.revisedTotalAmount = summary.totalFinalBudget;
-          updatedDoc.totalAmountDelta = summary.netAmountDelta;
-          updatedDoc.netAmountDelta = summary.netAmountDelta;
+          authoritativeWeightedDeltaForGate = computeAuthoritativeVariationAmountDeltaOnServer(
+            updatedDoc,
+            proj,
+            breakdownProjNodesForGate
+          );
+          updatedDoc.totalOriginalAmount = breakdownSummaryForGate.totalOrigBudget;
+          updatedDoc.revisedTotalAmount = breakdownSummaryForGate.totalFinalBudget;
+          updatedDoc.directCostDelta = breakdownSummaryForGate.netAmountDelta;
+          updatedDoc.totalAmountDelta = authoritativeWeightedDeltaForGate;
+          updatedDoc.netAmountDelta = authoritativeWeightedDeltaForGate;
         }
-        if (
+        const isFreezingVoNow =
+          isEmployer &&
+          isDocLockedFinal({ status: updatedDoc.status, isFinalFrozen: updatedDoc.isFinalFrozen }) &&
+          !isDocLockedFinal(existing);
+        if (isFreezingVoNow && proj && isBreakdownContractTypeOnServer(proj.contractType)) {
+          const cTypeUp = String(proj.contractType || '').trim().toUpperCase();
+          const voTypeUp = String(updatedDoc.variationType || 'QUANTITY_CHANGE').trim().toUpperCase();
+          let blockedByCeiling = false;
+
+          // H2: Certified-Floor Guard — never allow reducing a CBS/Lump-Sum/Cost-Plus item below already-certified billed execution
+          const certifiedExec = computeCertifiedBreakdownExecutionOnServer(pid, breakdownProjNodesForGate);
+          if (breakdownSummaryForGate && certifiedExec.certifiedDirectByNormCode.size > 0) {
+            for (const [nc, lf] of breakdownSummaryForGate.leafByNormCode.entries()) {
+              const certifiedMin = Math.round(certifiedExec.certifiedDirectByNormCode.get(nc) || 0);
+              if (certifiedMin > 0 && Math.round(lf.budget) + 1 < certifiedMin) {
+                blockedByCeiling = true;
+                updatedDoc.status = existing.status || 'APPROVED_BY_EMPLOYER';
+                updatedDoc.isFinalFrozen = false;
+                delete updatedDoc.frozenBy;
+                delete updatedDoc.frozenAt;
+                updatedDoc.reductionBelowCertifiedBlocked = true;
+                updatedDoc.reductionBelowCertifiedCode = nc;
+                updatedDoc.reductionBelowCertifiedMinAmount = certifiedMin;
+                break;
+              }
+            }
+          }
+
+          // H3: Cost-Plus CEILING_AMENDMENT cannot reduce effective GMP below already-certified cumulative billed gross
+          if (!blockedByCeiling && cTypeUp === 'COST_PLUS' && voTypeUp === 'CEILING_AMENDMENT') {
+            const baseEffGmp = resolveEffectiveGmpCeilingOnServer(proj, id);
+            const gmpDelta = Math.round(Number(updatedDoc.gmpCeilingDelta || 0));
+            const nextEffGmp = baseEffGmp + gmpDelta;
+            if (
+              baseEffGmp > 0 &&
+              gmpDelta < 0 &&
+              certifiedExec.totalCertifiedGross > 0 &&
+              nextEffGmp + 1 < certifiedExec.totalCertifiedGross
+            ) {
+              blockedByCeiling = true;
+              updatedDoc.status = existing.status || 'APPROVED_BY_EMPLOYER';
+              updatedDoc.isFinalFrozen = false;
+              delete updatedDoc.frozenBy;
+              delete updatedDoc.frozenAt;
+              updatedDoc.gmpCeilingBlocked = true;
+              updatedDoc.gmpExceededAmount = Math.round(certifiedExec.totalCertifiedGross - nextEffGmp);
+            }
+          }
+
+          if (!blockedByCeiling && cTypeUp === 'COST_PLUS' && voTypeUp !== 'CEILING_AMENDMENT') {
+            const effGmp = resolveEffectiveGmpCeilingOnServer(proj, id);
+            if (effGmp > 0 && breakdownSummaryForGate) {
+              // Compute projected total Cost-Plus commitment (direct + fee) across all leaf CBS nodes after applying this VO
+              const parentIds = new Set<string>(
+                breakdownProjNodesForGate.map((n: any) => String(n?.parentId || '')).filter(Boolean)
+              );
+              const leafMap = new Map<string, { budget: number; node?: any; item?: any }>();
+              for (const n of breakdownProjNodesForGate) {
+                if (parentIds.has(String(n?.id || ''))) continue;
+                const nc = normalizeCbsCodeOnServer(n?.code);
+                if (nc) leafMap.set(nc, { budget: Math.max(0, Number(n.budget || 0)), node: n });
+              }
+              for (const [nc, lf] of breakdownSummaryForGate.leafByNormCode.entries()) {
+                const vItem = Array.isArray(updatedDoc.items)
+                  ? updatedDoc.items.find((it: any) => normalizeCbsCodeOnServer(it?.code) === nc)
+                  : undefined;
+                const prev = leafMap.get(nc);
+                leafMap.set(nc, { budget: Math.max(0, lf.budget), node: prev?.node, item: vItem });
+              }
+              let projectedCommitment = 0;
+              for (const entry of leafMap.values()) {
+                const mult = resolveBreakdownVariationMultiplierOnServer(proj, entry.item, entry.node);
+                projectedCommitment += entry.budget * mult;
+              }
+              projectedCommitment = Math.round(projectedCommitment);
+              if (projectedCommitment > effGmp + 1) {
+                blockedByCeiling = true;
+                updatedDoc.status = existing.status || 'APPROVED_BY_EMPLOYER';
+                updatedDoc.isFinalFrozen = false;
+                delete updatedDoc.frozenBy;
+                delete updatedDoc.frozenAt;
+                updatedDoc.gmpCeilingBlocked = true;
+                updatedDoc.gmpExceededAmount = Math.round(projectedCommitment - effGmp);
+              }
+            }
+          } else if (!blockedByCeiling && (cTypeUp === 'LUMP_SUM' || cTypeUp === 'CBS') && voTypeUp !== 'CEILING_AMENDMENT') {
+            const initBudget = Math.max(0, Number(proj.initialBudget || 0));
+            const rawMaxPct =
+              cTypeUp === 'LUMP_SUM'
+                ? proj?.lumpSumTerms?.maxVariationCeilingPercent
+                : (proj?.cbsTerms?.maxVariationCeilingPercent ?? proj?.cbsTerms?.maxAllowedAdditionPct);
+            const maxPct =
+              rawMaxPct !== undefined && rawMaxPct !== null && Number.isFinite(Number(rawMaxPct)) && Number(rawMaxPct) >= 0
+                ? Number(rawMaxPct)
+                : cTypeUp === 'LUMP_SUM'
+                  ? 10
+                  : 20;
+            if (initBudget > 0 && maxPct > 0) {
+              const priorApprovedRevsDelta = (Array.isArray(proj.revisions) ? proj.revisions : [])
+                .filter(
+                  (r: any) =>
+                    r &&
+                    String(r.status || 'APPROVED').toUpperCase() === 'APPROVED' &&
+                    String(r.type || '').toUpperCase() !== 'PRICE_ADJUSTMENT' &&
+                    String(r.sourceVariationId || '').trim() !== id &&
+                    String(r.id || '').trim() !== `rev_vo_${id}`
+                )
+                .reduce((s: number, r: any) => s + (Number(r.amountDifference) || 0), 0);
+              const projectedCumDelta = priorApprovedRevsDelta + authoritativeWeightedDeltaForGate;
+              const maxAllowedAbsDelta = Math.round(initBudget * (maxPct / 100));
+              if (Math.abs(projectedCumDelta) > maxAllowedAbsDelta + 1) {
+                blockedByCeiling = true;
+                updatedDoc.status = existing.status || 'APPROVED_BY_EMPLOYER';
+                updatedDoc.isFinalFrozen = false;
+                delete updatedDoc.frozenBy;
+                delete updatedDoc.frozenAt;
+                updatedDoc.ceilingBlocked = true;
+                updatedDoc.ceilingExceededAmount = Math.round(Math.abs(projectedCumDelta) - maxAllowedAbsDelta);
+              }
+            }
+          }
+
+          if (!blockedByCeiling) {
+            delete updatedDoc.gmpCeilingBlocked;
+            delete updatedDoc.gmpExceededAmount;
+            delete updatedDoc.ceilingBlocked;
+            delete updatedDoc.ceilingExceededAmount;
+            delete updatedDoc.reductionBelowCertifiedBlocked;
+            delete updatedDoc.reductionBelowCertifiedCode;
+            delete updatedDoc.reductionBelowCertifiedMinAmount;
+            const nowIso = new Date().toISOString();
+            updatedDoc.isFinalFrozen = true;
+            updatedDoc.frozenBy = actorDisplayName || updatedDoc.frozenBy;
+            updatedDoc.frozenAt = nowIso;
+          }
+        } else if (
           isEmployer &&
           isDocLockedFinal({ status: updatedDoc.status, isFinalFrozen: updatedDoc.isFinalFrozen })
         ) {
@@ -6491,14 +9288,71 @@ function startWorkerServer() {
           merged.push(existing);
           continue;
         }
-        if (!validateAdjustmentPayloadOnServer(updatedDoc, pid, id, existingList)) {
+
+        // H8: Lock PROVISIONAL adjustment against mutation once a FINAL/DIFFERENTIAL adjustment for the same statement is Employer-approved/frozen
+        const existingAdjTypeNorm = String(existing.adjustmentType || 'FINAL').trim().toUpperCase();
+        const existingStmtIdForLock = String(existing.statementId || '').trim();
+        if (existingAdjTypeNorm === 'PROVISIONAL' && pid && existingStmtIdForLock) {
+          const hasLockedFinalOrDiff = existingList.some(
+            (other) =>
+              other &&
+              String(other.id || '').trim() !== id &&
+              String(other.projectId || '').trim() === pid &&
+              other.isArchived !== true &&
+              String(other.statementId || '').trim() === existingStmtIdForLock &&
+              (String(other.adjustmentType || 'FINAL').trim().toUpperCase() === 'FINAL' ||
+                String(other.adjustmentType || 'FINAL').trim().toUpperCase() === 'DIFFERENTIAL') &&
+              isAdjustmentRecordApproved(other)
+          );
+          if (hasLockedFinalOrDiff) {
+            merged.push(existing);
+            continue;
+          }
+        }
+
+        // C9: Mid-workflow content lock once adjustment leaves DRAFT / REJECTED
+        const existingAdjStatusNorm = String(existing.status || 'DRAFT').trim().toUpperCase();
+        const isExistingDraftOrRejected =
+          existingAdjStatusNorm === 'DRAFT' || existingAdjStatusNorm === 'REJECTED';
+        if (!isExistingDraftOrRejected) {
+          // Structural identity fields are immutable for all non-admin actors once submitted
+          updatedDoc.statementId = existing.statementId;
+          updatedDoc.adjustmentType = existing.adjustmentType;
+          updatedDoc.number = existing.number;
+          updatedDoc.date = existing.date;
+          // Contractor cannot mutate calculation payload once handed off to Consultant/Employer
+          if (isContractor) {
+            updatedDoc.periods = existing.periods;
+            updatedDoc.totalDays = existing.totalDays;
+            updatedDoc.isMultiPeriod = existing.isMultiPeriod;
+            updatedDoc.coefficient = existing.coefficient;
+            updatedDoc.delayType = existing.delayType;
+            updatedDoc.baseIndexPeriod = existing.baseIndexPeriod;
+            updatedDoc.selectedRootCodes = existing.selectedRootCodes;
+            updatedDoc.cbsFormulaParams = existing.cbsFormulaParams;
+            updatedDoc.excludeInvoiceItems = existing.excludeInvoiceItems;
+            updatedDoc.starredBaseIndexOverride = existing.starredBaseIndexOverride;
+          }
+        }
+
+        const linkedStmt = findLinkedStatementForAdjustment(
+          pid,
+          String(updatedDoc.statementId || '').trim()
+        );
+        if (
+          !validateAdjustmentPayloadOnServer(updatedDoc, pid, id, existingList, {
+            project: proj,
+            linkedStatement: linkedStmt,
+            variations: existingVariationsList,
+            delayClaims: existingDelayClaimsList,
+          })
+        ) {
           merged.push(existing);
           continue;
         }
 
         // Two-step Employer approval guard (matches VOs & Statements):
         // Employer cannot jump directly from DRAFT/APPROVED_INTERNAL/APPROVED_BY_CONSULTANT/REJECTED to final frozen state
-        const existingAdjStatusNorm = String(existing.status || 'DRAFT').trim().toUpperCase();
         let effectiveSafeStatus = safeStatus;
         let effectiveSafeFrozen = safeFrozen;
         if (
@@ -6515,8 +9369,28 @@ function startWorkerServer() {
           delete updatedDoc.frozenAt;
         }
 
-        const isTransitioningToFrozen =
+        let isTransitioningToFrozen =
           isEmployer && isDocLockedFinal({ status: effectiveSafeStatus, isFinalFrozen: effectiveSafeFrozen });
+
+        // C9: Enforce Employer approval of linked statement before freezing a FINAL adjustment
+        const adjTypeNorm = String(updatedDoc.adjustmentType || 'FINAL').trim().toUpperCase();
+        if (
+          isTransitioningToFrozen &&
+          adjTypeNorm === 'FINAL' &&
+          (!linkedStmt || !isStatementEmployerApproved(linkedStmt))
+        ) {
+          isTransitioningToFrozen = false;
+          effectiveSafeStatus =
+            existingAdjStatusNorm === 'APPROVED_BY_EMPLOYER'
+              ? 'APPROVED_BY_EMPLOYER'
+              : existing.status || 'APPROVED_BY_EMPLOYER';
+          effectiveSafeFrozen = false;
+          updatedDoc.status = effectiveSafeStatus;
+          updatedDoc.isFinalFrozen = false;
+          delete updatedDoc.frozenBy;
+          delete updatedDoc.frozenAt;
+        }
+
         const nowIso = new Date().toISOString();
         const rawSnap =
           inc.financialSnapshot && typeof inc.financialSnapshot === 'object'
@@ -6547,6 +9421,9 @@ function startWorkerServer() {
         } else {
           delete updatedDoc.frozenAt;
           delete updatedDoc.frozenBy;
+        }
+        if (recomputed.enforcedCbsFormulaParams) {
+          updatedDoc.cbsFormulaParams = recomputed.enforcedCbsFormulaParams;
         }
         if (recomputed.snapshot) {
           updatedDoc.financialSnapshot = recomputed.snapshot;
@@ -6661,6 +9538,15 @@ function startWorkerServer() {
         safeFrozen = false;
       }
 
+      // New statements can NEVER be created directly in a final-approved/frozen state (prevents one-step self-freeze & Consultant bypass)
+      if (
+        (isUnitPriceStatements || isCbsStatements) &&
+        isDocLockedFinal({ status: safeStatus, isFinalFrozen: safeFrozen })
+      ) {
+        safeStatus = 'DRAFT';
+        safeFrozen = false;
+      }
+
       const sanitizedNew = sanitizeFinancialDocValuesOnServer(inc, null);
       const stampedNewHistory = stampWorkflowHistoryOnServer(
         [],
@@ -6686,7 +9572,8 @@ function startWorkerServer() {
             createdDoc.selectedMinuteIds,
             pid,
             id,
-            merged
+            merged,
+            createdDoc.number
           );
         }
         const nextStatusNorm = String(safeStatus || 'DRAFT').trim().toUpperCase();
@@ -6704,41 +9591,9 @@ function startWorkerServer() {
         // VAT remains bounded by the contract's includeVat setting.
         createdDoc.applyStatutoryDeductions = inc.applyStatutoryDeductions !== false;
         createdDoc.applyVat = contractAllowsVat ? inc.applyVat !== false : false;
-        if (
-          isEmployer &&
-          isDocLockedFinal({ status: safeStatus, isFinalFrozen: safeFrozen })
-        ) {
-          const nowIso = new Date().toISOString();
-          createdDoc.frozenBy = actorDisplayName || createdDoc.frozenBy;
-          createdDoc.frozenAt = nowIso;
-          if (proj && isUnitPriceProjectOnServer(proj) && existingMinutesList.length > 0) {
-            const recomputed = recomputeUnitPriceStatementSnapshot({
-              project: proj,
-              statement: createdDoc,
-              allStatements: [...merged, createdDoc],
-              minutes: existingMinutesList,
-              metres: existingMetresList,
-              estimates: existingEstimatesList,
-              variations: existingVariationsList,
-              frozenBy: actorDisplayName || undefined,
-              frozenAt: nowIso,
-            });
-            createdDoc.financialSnapshot = recomputed.snapshot;
-            createdDoc.cumulativeAmount = recomputed.cumulativeAmount;
-            createdDoc.periodAmount = recomputed.periodAmount;
-            createdDoc.netPayableAmount = recomputed.netPayableAmount;
-          } else if (inc.financialSnapshot && typeof inc.financialSnapshot === 'object') {
-            createdDoc.financialSnapshot = {
-              ...sanitizeFinancialSnapshotOnServer(inc.financialSnapshot),
-              frozenAt: nowIso,
-              ...(actorDisplayName ? { frozenBy: actorDisplayName } : {}),
-            };
-          } else {
-            delete createdDoc.financialSnapshot;
-          }
-        } else {
-          delete createdDoc.financialSnapshot;
-        }
+        delete createdDoc.financialSnapshot;
+        delete createdDoc.frozenBy;
+        delete createdDoc.frozenAt;
         if (isEmployer && Array.isArray(inc.paymentRecords) && inc.paymentRecords.length > 0) {
           Object.assign(createdDoc, derivePaymentTrackingPatchOnServer(createdDoc, inc));
         } else {
@@ -6752,12 +9607,15 @@ function startWorkerServer() {
       if (isCbsStatements) {
         const proj = pid ? projectsById.get(pid) : null;
         const contractAllowsVat = !(proj && proj.includeVat === false);
+        const cbsMaxCumPct =
+          String(proj?.contractType || '').trim().toUpperCase() === 'COST_PLUS' ? 500 : 125;
         if (pid && Array.isArray(createdDoc.selectedMinuteIds)) {
           createdDoc.selectedMinuteIds = sanitizeUnitPriceSelectedMinutes(
             createdDoc.selectedMinuteIds,
             pid,
             id,
-            merged
+            merged,
+            createdDoc.number
           );
         }
         const nextStatusNorm = String(safeStatus || 'DRAFT').trim().toUpperCase();
@@ -6774,56 +9632,51 @@ function startWorkerServer() {
         createdDoc.applyStatutoryDeductions = inc.applyStatutoryDeductions !== false;
         createdDoc.applyVat = contractAllowsVat ? inc.applyVat !== false : false;
 
-        const isEmployerFinalizing =
-          isEmployer && isDocLockedFinal({ status: safeStatus, isFinalFrozen: safeFrozen });
-        const prevPctMap = buildPriorCbsCumPctMap(pid, id, createdDoc, merged);
-        const cbsCtx = buildCbsLeafAndMinuteCeilingContext(pid, id, createdDoc, merged);
+        const prevPctMap = buildPriorCbsCumPctMap(pid, id, createdDoc, merged, cbsMaxCumPct);
+        const cbsCtx = buildCbsLeafAndMinuteCeilingContext(pid, id, createdDoc, merged, cbsMaxCumPct);
         createdDoc.values = sanitizeCbsStatementValuesOnServer(
           createdDoc.values,
           null,
           normActorOrgType,
           prevPctMap,
-          isEmployerFinalizing,
+          false,
           cbsCtx.validLeafIds,
-          cbsCtx.minuteCumCeilingByNodeId
+          cbsCtx.minuteCumCeilingByNodeId,
+          cbsMaxCumPct
         );
 
-        const nowIso = new Date().toISOString();
+        delete createdDoc.financialSnapshot;
+        delete createdDoc.frozenBy;
+        delete createdDoc.frozenAt;
         if (proj && existingCbsNodesList.length > 0) {
           const recomputed = recomputeCbsStatementOnServer({
             project: proj,
             statement: createdDoc,
             allStatements: [...merged, createdDoc],
             cbsNodes: existingCbsNodesList,
-            frozenBy: isEmployerFinalizing ? (actorDisplayName || undefined) : undefined,
-            frozenAt: isEmployerFinalizing ? nowIso : undefined,
           });
           createdDoc.previousAmount = recomputed.previousAmount;
           createdDoc.grossAmount = recomputed.grossAmount;
           createdDoc.cumulativeAmount = recomputed.cumulativeAmount;
+          createdDoc.managementFeeAmount = recomputed.managementFeeAmount;
+          createdDoc.prevManagementFeeAmount = recomputed.prevManagementFeeAmount;
+          createdDoc.cumulativeManagementFeeAmount = recomputed.cumulativeManagementFeeAmount;
+          createdDoc.effectivePeriodGrossAmount = recomputed.effectivePeriodGrossAmount;
+          createdDoc.cumulativeEffectiveGrossAmount = recomputed.cumulativeEffectiveGrossAmount;
           createdDoc.totalDeductions = recomputed.totalDeductions;
           createdDoc.vatAmount = recomputed.vatAmount;
           createdDoc.netAmount = recomputed.netAmount;
           createdDoc.netPayableAmount = recomputed.netAmount;
           createdDoc.periodProgressPercent = recomputed.periodProgressPercent;
           createdDoc.cumulativeProgressPercent = recomputed.cumulativeProgressPercent;
-          if (isEmployerFinalizing) {
-            createdDoc.isFinalFrozen = true;
-            createdDoc.frozenBy = actorDisplayName || createdDoc.frozenBy;
-            createdDoc.frozenAt = nowIso;
-            createdDoc.financialSnapshot = recomputed.snapshot;
+          if (recomputed.isOverGmp) {
+            createdDoc.gmpCeilingBlocked = true;
+            createdDoc.gmpExceededAmount = recomputed.gmpExceededAmount;
           } else {
-            delete createdDoc.financialSnapshot;
+            delete createdDoc.gmpCeilingBlocked;
           }
         } else {
           delete createdDoc.netPayableAmount;
-          if (isEmployerFinalizing) {
-            createdDoc.isFinalFrozen = true;
-            createdDoc.frozenBy = actorDisplayName || createdDoc.frozenBy;
-            createdDoc.frozenAt = nowIso;
-          } else {
-            delete createdDoc.financialSnapshot;
-          }
         }
 
         if (isEmployer && Array.isArray(inc.paymentRecords) && inc.paymentRecords.length > 0) {
@@ -6912,6 +9765,22 @@ function startWorkerServer() {
             existingStatus: 'DRAFT',
           }
         );
+        // Strip any client-supplied server-only gate flags on creation
+        delete createdDoc.gmpCeilingBlocked;
+        delete createdDoc.gmpExceededAmount;
+        delete createdDoc.ceilingBlocked;
+        delete createdDoc.ceilingExceededAmount;
+        delete createdDoc.reductionBelowCertifiedBlocked;
+        delete createdDoc.reductionBelowCertifiedCode;
+        delete createdDoc.reductionBelowCertifiedMinAmount;
+        if (String(createdDoc.variationType || '').trim().toUpperCase() === 'CEILING_AMENDMENT') {
+          const rawGmpDelta = Number(inc.gmpCeilingDelta ?? 0);
+          createdDoc.gmpCeilingDelta = Number.isFinite(rawGmpDelta)
+            ? Math.max(-1e16, Math.min(1e16, Math.round(rawGmpDelta)))
+            : 0;
+        } else {
+          delete createdDoc.gmpCeilingDelta;
+        }
         if (isBreakdownContractTypeOnServer(proj?.contractType)) {
           const projNodes = existingCbsNodesList.filter(
             (n: any) => String(n?.projectId || '').trim() === pid
@@ -6919,12 +9788,19 @@ function startWorkerServer() {
           const summary = computeServerBreakdownVariationSummary(
             createdDoc.items,
             projNodes,
-            Number(proj?.initialBudget || 0)
+            Number(proj?.initialBudget || 0),
+            id
+          );
+          const authoritativeWeightedDelta = computeAuthoritativeVariationAmountDeltaOnServer(
+            createdDoc,
+            proj,
+            projNodes
           );
           createdDoc.totalOriginalAmount = summary.totalOrigBudget;
           createdDoc.revisedTotalAmount = summary.totalFinalBudget;
-          createdDoc.totalAmountDelta = summary.netAmountDelta;
-          createdDoc.netAmountDelta = summary.netAmountDelta;
+          createdDoc.directCostDelta = summary.netAmountDelta;
+          createdDoc.totalAmountDelta = authoritativeWeightedDelta;
+          createdDoc.netAmountDelta = authoritativeWeightedDelta;
         }
       }
 
@@ -6933,7 +9809,18 @@ function startWorkerServer() {
         if (proj && isProjectAdjustmentDisabled(proj)) {
           continue;
         }
-        if (!validateAdjustmentPayloadOnServer(createdDoc, pid, id, merged)) {
+        const linkedStmt = findLinkedStatementForAdjustment(
+          pid,
+          String(createdDoc.statementId || '').trim()
+        );
+        if (
+          !validateAdjustmentPayloadOnServer(createdDoc, pid, id, merged, {
+            project: proj,
+            linkedStatement: linkedStmt,
+            variations: existingVariationsList,
+            delayClaims: existingDelayClaimsList,
+          })
+        ) {
           continue;
         }
         // Two-step Employer approval guard: new adjustment cannot be created directly as final frozen
@@ -6972,6 +9859,9 @@ function startWorkerServer() {
           createdDoc.isFinalFrozen = false;
           delete createdDoc.frozenAt;
           delete createdDoc.frozenBy;
+        }
+        if (recomputed.enforcedCbsFormulaParams) {
+          createdDoc.cbsFormulaParams = recomputed.enforcedCbsFormulaParams;
         }
         if (recomputed.snapshot) {
           createdDoc.financialSnapshot = recomputed.snapshot;
@@ -7256,18 +10146,63 @@ function startWorkerServer() {
         return callback(null, { origin: true, credentials: true });
       }
     } catch {}
-    return callback(new Error('دسترسی CORS از این مبدا مجاز نیست.'), { origin: false });
+    const corsErr: any = new Error('دسترسی CORS از این مبدا مجاز نیست.');
+    corsErr.statusCode = 403;
+    corsErr.code = 'CORS_ORIGIN_FORBIDDEN';
+    return callback(corsErr, { origin: false });
   }));
 
+  app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
+    if (err && (err.code === 'CORS_ORIGIN_FORBIDDEN' || err.statusCode === 403)) {
+      return res.status(403).json({
+        success: false,
+        error: 'دسترسی CORS از این مبدا مجاز نیست.',
+      });
+    }
+    return next(err);
+  });
+
+  const isProdEnv = process.env.NODE_ENV === 'production';
+  const spaCspPolicy = [
+    "default-src 'self'",
+    "base-uri 'self'",
+    "object-src 'none'",
+    "form-action 'self'",
+    isProdEnv
+      ? "script-src 'self' 'unsafe-inline' blob:"
+      : "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' data: https://fonts.gstatic.com https://cdn.jsdelivr.net",
+    "img-src 'self' data: blob: https:",
+    "connect-src 'self' https://fonts.googleapis.com https://fonts.gstatic.com https://cdn.jsdelivr.net ws: wss:",
+    "frame-src 'self' blob: data:",
+    "worker-src 'self' blob:",
+  ].join('; ');
+  const apiCspPolicy = "default-src 'none'; base-uri 'none'; form-action 'none'";
+
   app.use((req: Request, res: Response, next: NextFunction) => {
+    res.removeHeader('X-Powered-By');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    // Omit X-Frame-Options: SAMEORIGIN so hosted preview iframes can embed the app cleanly
+    // Omit X-Frame-Options & CSP frame-ancestors so hosted preview iframes can embed the app cleanly
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     res.setHeader('X-XSS-Protection', '1; mode=block');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    if (req.secure || forwardedProto === 'https') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+
     if (req.originalUrl.startsWith('/api/')) {
+      res.setHeader('Content-Security-Policy', apiCspPolicy);
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
       res.setHeader('Pragma', 'no-cache');
       res.setHeader('Expires', '0');
+    } else {
+      res.setHeader('Content-Security-Policy', spaCspPolicy);
     }
     next();
   });
@@ -7465,22 +10400,61 @@ function startWorkerServer() {
   // PUBLIC HEALTH & AUTHENTICATION ROUTES
   // =========================================================================
 
-  // 1. Minimal Safe Healthcheck Endpoint (Zero sensitive server/DB details exposed)
-  app.get('/api/health', (_req: Request, res: Response) => {
-    const kvStats = store.getKvStats();
-    res.status(200).json({
-      status: 'ok',
-      appName: 'سامانه جامع مدیریت و کنترل پروژه همیار',
-      version: '2.0.0-sqlite',
-      timestamp: new Date().toISOString(),
-      database: {
-        status: 'CONNECTED',
-        engine: 'SQLite WAL',
-        recordsCount: kvStats.keysCount,
-        snapshotsCount: kvStats.snapshotsCount,
-        sizeKB: kvStats.sizeKB,
-        isConfigured: true
+  // 1. Minimal Safe Healthcheck Endpoint (Unauthenticated callers receive only minimal liveness;
+  //    internal SQLite metrics are restricted to verified SYSTEM_ADMIN sessions)
+  app.get('/api/health', (req: Request, res: Response) => {
+    const timestamp = new Date().toISOString();
+    const token = extractToken(req);
+    let verifiedRole = '';
+    if (token) {
+      const payload = verifyJwt(token);
+      if (payload && payload.username) {
+        const unameLower = payload.username.trim().toLowerCase();
+        const credRecord = store.getCredential(unameLower);
+        const active = store.getActiveSession(unameLower);
+        const sessionOk =
+          !active || !active.token || !payload.sessionToken || active.token === payload.sessionToken;
+        if (
+          credRecord &&
+          credRecord.isActive !== false &&
+          !isAccountTombstoned(unameLower, credRecord.id) &&
+          sessionOk
+        ) {
+          verifiedRole = String(credRecord.role || payload.role || '');
+        }
       }
+    }
+
+    if (verifiedRole === 'SYSTEM_ADMIN') {
+      const kvStats = store.getKvStats();
+      return res.status(200).json({
+        status: 'ok',
+        timestamp,
+        database: {
+          status: 'CONNECTED',
+          engine: 'SQLite WAL',
+          recordsCount: kvStats.keysCount,
+          snapshotsCount: kvStats.snapshotsCount,
+          sizeKB: kvStats.sizeKB,
+          isConfigured: true
+        }
+      });
+    }
+
+    if (verifiedRole) {
+      return res.status(200).json({
+        status: 'ok',
+        timestamp,
+        database: {
+          status: 'CONNECTED',
+          isConfigured: true
+        }
+      });
+    }
+
+    return res.status(200).json({
+      status: 'ok',
+      timestamp
     });
   });
 
@@ -8014,6 +10988,7 @@ function startWorkerServer() {
 
     writeQueue = writeQueue.then(async () => {
       try {
+        const fullSyncRejectedDrafts: Array<{ id: string; reason: string }> = [];
         const result = store.withTransaction(() => {
           if (actorRole !== 'SYSTEM_ADMIN') {
             const existingOrgs = store.getKvValue('system_admin_organizations');
@@ -8054,6 +11029,8 @@ function startWorkerServer() {
             const existingVariations = store.getKvValue('hamyar_variations');
             const existingCbsNodesBaseline = store.getKvValue('hamyar_cbs_nodes');
             const existingEstimatesBaseline = store.getKvValue('hamyar_estimates');
+            const existingCbsStmtsForVo = store.getKvValue('hamyar_cbs_statements');
+            const existingRegStmtsForVo = store.getKvValue('hamyar_statements');
             let effectiveVariations: any[] = Array.isArray(existingVariations) ? existingVariations : [];
             if (existingVariations !== undefined || sanitizedData.hamyar_variations !== undefined) {
               sanitizedData.hamyar_variations = mergeNonAdminFinancialDocs(
@@ -8069,6 +11046,8 @@ function startWorkerServer() {
                   actorDisplayName: fullSyncActorDisplayName,
                   existingCbsNodes: Array.isArray(existingCbsNodesBaseline) ? existingCbsNodesBaseline : [],
                   existingEstimates: Array.isArray(existingEstimatesBaseline) ? existingEstimatesBaseline : [],
+                  existingCbsStatements: Array.isArray(existingCbsStmtsForVo) ? existingCbsStmtsForVo : [],
+                  otherStoreStatements: Array.isArray(existingRegStmtsForVo) ? existingRegStmtsForVo : [],
                 }
               );
               effectiveVariations = sanitizedData.hamyar_variations;
@@ -8087,6 +11066,7 @@ function startWorkerServer() {
                   allowedProjectIds: fullSyncAllowedProjectIds,
                   effectiveVariations,
                   existingCbsNodes: Array.isArray(existingCbsNodesBaseline) ? existingCbsNodesBaseline : [],
+                  rejectedDrafts: fullSyncRejectedDrafts,
                 }
               );
               mergedProjectsFullSync = sanitizedData.hamyar_projects;
@@ -8251,11 +11231,15 @@ function startWorkerServer() {
                 actorOrgType,
                 {
                   isUnitPriceStatements: true,
+                  otherStoreStatements: Array.isArray(existingCbsStatementsForMin)
+                    ? existingCbsStatementsForMin
+                    : [],
                   existingAdjustments: Array.isArray(existingAdjustments) ? existingAdjustments : [],
                   existingMinutes: effectiveMinutesForMetre,
                   existingMetres: effectiveMetresForStmt,
                   existingEstimates: effectiveEstimatesForStmt,
                   existingVariations: effectiveVariations,
+                  existingCbsNodes: effectiveCbsNodesForMetre,
                   existingJournals: Array.isArray(existingFinanceJournalsForFin) ? existingFinanceJournalsForFin : [],
                   allowedProjectIds: fullSyncAllowedProjectIds,
                   actorUserId: fullSyncActorUserId,
@@ -8264,6 +11248,11 @@ function startWorkerServer() {
               );
             }
             if (existingCbsStatementsForMin !== undefined || sanitizedData.hamyar_cbs_statements !== undefined) {
+              const effectiveRegStmtsForCrossCheck = Array.isArray(sanitizedData.hamyar_statements)
+                ? sanitizedData.hamyar_statements
+                : Array.isArray(existingStatementsForMin)
+                  ? existingStatementsForMin
+                  : [];
               sanitizedData.hamyar_cbs_statements = mergeNonAdminFinancialDocs(
                 Array.isArray(existingCbsStatementsForMin) ? existingCbsStatementsForMin : [],
                 Array.isArray(sanitizedData.hamyar_cbs_statements) ? sanitizedData.hamyar_cbs_statements : [],
@@ -8273,6 +11262,7 @@ function startWorkerServer() {
                 {
                   isCbsStatements: true,
                   allowEmployerPaymentTracking: true,
+                  otherStoreStatements: effectiveRegStmtsForCrossCheck,
                   existingAdjustments: Array.isArray(existingAdjustments) ? existingAdjustments : [],
                   existingMinutes: effectiveMinutesForMetre,
                   existingMetres: effectiveMetresForStmt,
@@ -8290,6 +11280,25 @@ function startWorkerServer() {
                 : Array.isArray(existingCbsStatementsForMin)
                   ? existingCbsStatementsForMin
                   : [];
+              const effectiveRegStatementsForAdj = Array.isArray(sanitizedData.hamyar_statements)
+                ? sanitizedData.hamyar_statements
+                : Array.isArray(existingStatementsForMin)
+                  ? existingStatementsForMin
+                  : [];
+              const existingDelayClaimsA = store.getKvValue('hamyar_delay_claims');
+              const existingDelayClaimsB = store.getKvValue('delay_claims_list');
+              const effectiveDelayClaimsForAdj: any[] = [];
+              const seenDelayClaimIds = new Set<string>();
+              for (const list of [existingDelayClaimsA, existingDelayClaimsB]) {
+                if (!Array.isArray(list)) continue;
+                for (const dc of list) {
+                  if (!dc) continue;
+                  const dcid = String(dc.id || '').trim();
+                  if (dcid && seenDelayClaimIds.has(dcid)) continue;
+                  if (dcid) seenDelayClaimIds.add(dcid);
+                  effectiveDelayClaimsForAdj.push(dc);
+                }
+              }
               sanitizedData.hamyar_adjustments = mergeNonAdminFinancialDocs(
                 Array.isArray(existingAdjustments) ? existingAdjustments : [],
                 Array.isArray(sanitizedData.hamyar_adjustments) ? sanitizedData.hamyar_adjustments : [],
@@ -8300,6 +11309,9 @@ function startWorkerServer() {
                   isUnitPriceAdjustments: true,
                   allowEmployerPaymentTracking: true,
                   existingCbsStatements: effectiveCbsStatementsForAdj,
+                  otherStoreStatements: effectiveRegStatementsForAdj,
+                  existingVariations: effectiveVariations,
+                  existingDelayClaims: effectiveDelayClaimsForAdj,
                   existingCbsNodes: effectiveCbsNodesForMetre,
                   allowedProjectIds: fullSyncAllowedProjectIds,
                   actorUserId: fullSyncActorUserId,
@@ -8347,33 +11359,95 @@ function startWorkerServer() {
                 'EXPENSES'
               );
             }
-            const materialSyncPairs: Array<{ key: string; kind: 'MRS' | 'MIV' | 'MRV' | 'STOCKTAKING' }> = [
-              { key: 'hamyar_mrs', kind: 'MRS' },
-              { key: 'hamyar_mivs', kind: 'MIV' },
-              { key: 'hamyar_mrvs', kind: 'MRV' },
-              { key: 'hamyar_stocktaking', kind: 'STOCKTAKING' },
-            ];
-            for (const pair of materialSyncPairs) {
-              const existingMat = store.getKvValue(pair.key);
-              if (existingMat !== undefined || sanitizedData[pair.key] !== undefined) {
-                sanitizedData[pair.key] = mergeNonAdminMaterialsDocs(
-                  Array.isArray(existingMat) ? existingMat : [],
-                  Array.isArray(sanitizedData[pair.key]) ? sanitizedData[pair.key] : [],
-                  Array.isArray(existingProjects) ? existingProjects : [],
-                  actorOrgId,
-                  actorOrgType,
-                  pair.kind
-                );
-              }
-            }
+            // Merge materials in strict dependency order: Catalog -> MRS -> STOCKTAKING -> MIV -> MRV
             const existingMatCatalog = store.getKvValue('hamyar_material_catalog');
+            let effectiveMatCatalog = Array.isArray(existingMatCatalog) ? existingMatCatalog : [];
             if (existingMatCatalog !== undefined || sanitizedData.hamyar_material_catalog !== undefined) {
-              sanitizedData.hamyar_material_catalog = mergeNonAdminMaterialCatalog(
-                Array.isArray(existingMatCatalog) ? existingMatCatalog : [],
+              effectiveMatCatalog = mergeNonAdminMaterialCatalog(
+                effectiveMatCatalog,
                 Array.isArray(sanitizedData.hamyar_material_catalog) ? sanitizedData.hamyar_material_catalog : [],
                 Array.isArray(existingProjects) ? existingProjects : [],
-                actorOrgType
+                actorOrgType,
+                fullSyncAllowedProjectIds
               );
+              sanitizedData.hamyar_material_catalog = effectiveMatCatalog;
+            }
+            const existingMrsSync = store.getKvValue('hamyar_mrs');
+            const existingStkSync = store.getKvValue('hamyar_stocktaking');
+            const existingMivSync = store.getKvValue('hamyar_mivs');
+            const existingMrvSync = store.getKvValue('hamyar_mrvs');
+            let effectiveMrsSync = Array.isArray(existingMrsSync) ? existingMrsSync : [];
+            let effectiveStkSync = Array.isArray(existingStkSync) ? existingStkSync : [];
+            let effectiveMivSync = Array.isArray(existingMivSync) ? existingMivSync : [];
+            let effectiveMrvSync = Array.isArray(existingMrvSync) ? existingMrvSync : [];
+
+            if (existingMrsSync !== undefined || sanitizedData.hamyar_mrs !== undefined) {
+              const effectiveCbsStatementsForMrs = Array.isArray(sanitizedData.hamyar_cbs_statements)
+                ? sanitizedData.hamyar_cbs_statements
+                : Array.isArray(existingCbsStatementsForMin)
+                  ? existingCbsStatementsForMin
+                  : [];
+              effectiveMrsSync = mergeNonAdminMaterialsDocs(
+                effectiveMrsSync,
+                Array.isArray(sanitizedData.hamyar_mrs) ? sanitizedData.hamyar_mrs : [],
+                Array.isArray(existingProjects) ? existingProjects : [],
+                actorOrgId,
+                actorOrgType,
+                'MRS',
+                {
+                  allowedProjectIds: fullSyncAllowedProjectIds,
+                  effectiveCbsStatements: effectiveCbsStatementsForMrs,
+                }
+              );
+              sanitizedData.hamyar_mrs = effectiveMrsSync;
+            }
+            if (existingStkSync !== undefined || sanitizedData.hamyar_stocktaking !== undefined) {
+              effectiveStkSync = mergeNonAdminMaterialsDocs(
+                effectiveStkSync,
+                Array.isArray(sanitizedData.hamyar_stocktaking) ? sanitizedData.hamyar_stocktaking : [],
+                Array.isArray(existingProjects) ? existingProjects : [],
+                actorOrgId,
+                actorOrgType,
+                'STOCKTAKING',
+                { allowedProjectIds: fullSyncAllowedProjectIds }
+              );
+              sanitizedData.hamyar_stocktaking = effectiveStkSync;
+            }
+            if (existingMivSync !== undefined || sanitizedData.hamyar_mivs !== undefined) {
+              effectiveMivSync = mergeNonAdminMaterialsDocs(
+                effectiveMivSync,
+                Array.isArray(sanitizedData.hamyar_mivs) ? sanitizedData.hamyar_mivs : [],
+                Array.isArray(existingProjects) ? existingProjects : [],
+                actorOrgId,
+                actorOrgType,
+                'MIV',
+                {
+                  allowedProjectIds: fullSyncAllowedProjectIds,
+                  effectiveCatalog: effectiveMatCatalog,
+                  effectiveMrs: effectiveMrsSync,
+                  effectiveStocktaking: effectiveStkSync,
+                  effectiveMrv: effectiveMrvSync,
+                }
+              );
+              sanitizedData.hamyar_mivs = effectiveMivSync;
+            }
+            if (existingMrvSync !== undefined || sanitizedData.hamyar_mrvs !== undefined) {
+              effectiveMrvSync = mergeNonAdminMaterialsDocs(
+                effectiveMrvSync,
+                Array.isArray(sanitizedData.hamyar_mrvs) ? sanitizedData.hamyar_mrvs : [],
+                Array.isArray(existingProjects) ? existingProjects : [],
+                actorOrgId,
+                actorOrgType,
+                'MRV',
+                {
+                  allowedProjectIds: fullSyncAllowedProjectIds,
+                  effectiveCatalog: effectiveMatCatalog,
+                  effectiveMrs: effectiveMrsSync,
+                  effectiveStocktaking: effectiveStkSync,
+                  effectiveMiv: effectiveMivSync,
+                }
+              );
+              sanitizedData.hamyar_mrvs = effectiveMrvSync;
             }
             const existingPermits = store.getKvValue('hamyar_permits');
             if (existingPermits !== undefined || sanitizedData.hamyar_permits !== undefined) {
@@ -8389,6 +11463,7 @@ function startWorkerServer() {
                   actorUserRecord,
                   isContractManager,
                   existingHsePermits: Array.isArray(existingHsePermitsSync) ? existingHsePermitsSync : [],
+                  existingMinutes: Array.isArray(effectiveMinutesForMetre) ? effectiveMinutesForMetre : [],
                 }
               );
             }
@@ -8402,7 +11477,12 @@ function startWorkerServer() {
                 Array.isArray(sanitizedData.hamyar_permit_consultant_checklists)
                   ? sanitizedData.hamyar_permit_consultant_checklists
                   : [],
-                actorOrgType
+                actorOrgType,
+                {
+                  actorUserRecord,
+                  isContractManager,
+                  allowedProjectIds: fullSyncAllowedProjectIds,
+                }
               );
             }
           }
@@ -8430,7 +11510,8 @@ function startWorkerServer() {
           fileSizeKB: result.sizeKB,
           keyVersions: result.keyVersions,
           wipeEpoch: store.getWipeEpoch(),
-          kvRevision: store.getKvRevision()
+          kvRevision: store.getKvRevision(),
+          ...(fullSyncRejectedDrafts.length > 0 ? { rejectedDrafts: fullSyncRejectedDrafts } : {}),
         });
       } catch (err: any) {
         console.error(`[${workerId}] SQLite sync error:`, err);
@@ -8451,13 +11532,20 @@ function startWorkerServer() {
     const actorUsername = req.auth!.username;
 
     const normalizedChanges: Record<string, DeltaChangeEntry> = {};
-    if (body.changes && typeof body.changes === 'object') {
+    if (body.changes && typeof body.changes === 'object' && !Array.isArray(body.changes)) {
       for (const [k, entry] of Object.entries(body.changes)) {
-        if (!SESSION_EXCLUDED_KEYS.has(k) && !k.startsWith('__') && entry && typeof entry === 'object') {
-          normalizedChanges[k] = entry as DeltaChangeEntry;
+        if (SESSION_EXCLUDED_KEYS.has(k) || k.startsWith('__')) continue;
+        const isPlainObj = Boolean(entry && typeof entry === 'object' && !Array.isArray(entry));
+        const hasDeltaField = isPlainObj && ('value' in (entry as Record<string, any>) || 'deleted' in (entry as Record<string, any>));
+        if (!hasDeltaField) {
+          return res.status(400).json({
+            success: false,
+            error: `فرمت ورودی کلید «${k}» در changes نامعتبر است؛ هر کلید باید آبجکت دارای فیلد value یا deleted باشد.`,
+          });
         }
+        normalizedChanges[k] = entry as DeltaChangeEntry;
       }
-    } else if (body.keys && typeof body.keys === 'object') {
+    } else if (body.keys && typeof body.keys === 'object' && !Array.isArray(body.keys)) {
       for (const [k, val] of Object.entries(body.keys)) {
         if (!SESSION_EXCLUDED_KEYS.has(k) && !k.startsWith('__')) {
           normalizedChanges[k] = { value: val };
@@ -8483,6 +11571,7 @@ function startWorkerServer() {
 
     writeQueue = writeQueue.then(async () => {
       try {
+        const deltaRejectedDrafts: Array<{ id: string; reason: string }> = [];
         const result = store.withTransaction(() => {
           // Enforce strict RBAC per key while allowing authorized PMs to save contract org assignments
           if (actorRole !== 'SYSTEM_ADMIN') {
@@ -8527,6 +11616,8 @@ function startWorkerServer() {
             const existingVariationsDelta = store.getKvValue('hamyar_variations');
             const existingCbsNodesBaselineDelta = store.getKvValue('hamyar_cbs_nodes');
             const existingEstimatesBaselineDelta = store.getKvValue('hamyar_estimates');
+            const existingCbsStmtsForVoDelta = store.getKvValue('hamyar_cbs_statements');
+            const existingRegStmtsForVoDelta = store.getKvValue('hamyar_statements');
             let effectiveVariationsDelta: any[] = Array.isArray(existingVariationsDelta) ? existingVariationsDelta : [];
             if (normalizedChanges.hamyar_variations) {
               if (normalizedChanges.hamyar_variations.deleted) {
@@ -8545,6 +11636,8 @@ function startWorkerServer() {
                     actorDisplayName: deltaActorDisplayNameTop,
                     existingCbsNodes: Array.isArray(existingCbsNodesBaselineDelta) ? existingCbsNodesBaselineDelta : [],
                     existingEstimates: Array.isArray(existingEstimatesBaselineDelta) ? existingEstimatesBaselineDelta : [],
+                    existingCbsStatements: Array.isArray(existingCbsStmtsForVoDelta) ? existingCbsStmtsForVoDelta : [],
+                    otherStoreStatements: Array.isArray(existingRegStmtsForVoDelta) ? existingRegStmtsForVoDelta : [],
                   }
                 );
                 effectiveVariationsDelta = normalizedChanges.hamyar_variations.value;
@@ -8570,6 +11663,7 @@ function startWorkerServer() {
                     allowedProjectIds: deltaAllowedProjectIdsTop,
                     effectiveVariations: effectiveVariationsDelta,
                     existingCbsNodes: Array.isArray(existingCbsNodesBaselineDelta) ? existingCbsNodesBaselineDelta : [],
+                    rejectedDrafts: deltaRejectedDrafts,
                   }
                 );
                 mergedProjectsDelta = normalizedChanges.hamyar_projects.value;
@@ -8799,14 +11893,38 @@ function startWorkerServer() {
                   : store.getKvValue('hamyar_estimates')
                 : undefined;
               const existingCbsNodesForFin =
-                normalizedChanges.hamyar_cbs_statements || normalizedChanges.hamyar_adjustments
+                normalizedChanges.hamyar_statements ||
+                normalizedChanges.hamyar_cbs_statements ||
+                normalizedChanges.hamyar_adjustments
                   ? Array.isArray(normalizedChanges.hamyar_cbs_nodes?.value)
                     ? normalizedChanges.hamyar_cbs_nodes.value
                     : store.getKvValue('hamyar_cbs_nodes')
                   : undefined;
-              const existingCbsStatementsBaselineForAdj = normalizedChanges.hamyar_adjustments
-                ? store.getKvValue('hamyar_cbs_statements')
-                : undefined;
+              const existingCbsStatementsBaselineForAdj =
+                normalizedChanges.hamyar_adjustments || normalizedChanges.hamyar_statements
+                  ? store.getKvValue('hamyar_cbs_statements')
+                  : undefined;
+              const existingRegStatementsBaselineForCbs =
+                normalizedChanges.hamyar_cbs_statements || normalizedChanges.hamyar_adjustments
+                  ? store.getKvValue('hamyar_statements')
+                  : undefined;
+              const existingDelayClaimsForAdj: any[] = [];
+              if (normalizedChanges.hamyar_adjustments) {
+                const seenDcIds = new Set<string>();
+                for (const dcList of [
+                  store.getKvValue('hamyar_delay_claims'),
+                  store.getKvValue('delay_claims_list'),
+                ]) {
+                  if (!Array.isArray(dcList)) continue;
+                  for (const dc of dcList) {
+                    if (!dc) continue;
+                    const dcid = String(dc.id || '').trim();
+                    if (dcid && seenDcIds.has(dcid)) continue;
+                    if (dcid) seenDcIds.add(dcid);
+                    existingDelayClaimsForAdj.push(dc);
+                  }
+                }
+              }
               const existingJournalsForFin = needsStmtContext
                 ? store.getKvValue('hamyar_finance_journals')
                 : undefined;
@@ -8827,6 +11945,9 @@ function startWorkerServer() {
                       ? {
                           isUnitPriceStatements: true,
                           allowEmployerPaymentTracking: true,
+                          otherStoreStatements: Array.isArray(existingCbsStatementsBaselineForAdj)
+                            ? existingCbsStatementsBaselineForAdj
+                            : [],
                           existingAdjustments: Array.isArray(existingAdjustmentsForFin)
                             ? existingAdjustmentsForFin
                             : [],
@@ -8840,6 +11961,9 @@ function startWorkerServer() {
                             ? existingEstimatesForFin
                             : [],
                           existingVariations: effectiveVariationsDelta,
+                          existingCbsNodes: Array.isArray(existingCbsNodesForFin)
+                            ? existingCbsNodesForFin
+                            : [],
                           existingJournals: Array.isArray(existingJournalsForFin)
                             ? existingJournalsForFin
                             : [],
@@ -8851,6 +11975,11 @@ function startWorkerServer() {
                         ? {
                             isCbsStatements: true,
                             allowEmployerPaymentTracking: true,
+                            otherStoreStatements: Array.isArray(normalizedChanges.hamyar_statements?.value)
+                              ? normalizedChanges.hamyar_statements.value
+                              : Array.isArray(existingRegStatementsBaselineForCbs)
+                                ? existingRegStatementsBaselineForCbs
+                                : [],
                             existingAdjustments: Array.isArray(existingAdjustmentsForFin)
                               ? existingAdjustmentsForFin
                               : [],
@@ -8881,6 +12010,18 @@ function startWorkerServer() {
                                     ? existingCbsStatementsBaselineForAdj
                                     : []
                                 : undefined,
+                            otherStoreStatements:
+                              finKey === 'hamyar_adjustments'
+                                ? Array.isArray(normalizedChanges.hamyar_statements?.value)
+                                  ? normalizedChanges.hamyar_statements.value
+                                  : Array.isArray(existingRegStatementsBaselineForCbs)
+                                    ? existingRegStatementsBaselineForCbs
+                                    : []
+                                : undefined,
+                            existingVariations:
+                              finKey === 'hamyar_adjustments' ? effectiveVariationsDelta : undefined,
+                            existingDelayClaims:
+                              finKey === 'hamyar_adjustments' ? existingDelayClaimsForAdj : undefined,
                             existingCbsNodes:
                               finKey === 'hamyar_adjustments' && Array.isArray(existingCbsNodesForFin)
                                 ? existingCbsNodesForFin
@@ -8954,39 +12095,116 @@ function startWorkerServer() {
               }
             }
 
-            const deltaMaterialPairs: Array<{ key: string; kind: 'MRS' | 'MIV' | 'MRV' | 'STOCKTAKING' }> = [
-              { key: 'hamyar_mrs', kind: 'MRS' },
-              { key: 'hamyar_mivs', kind: 'MIV' },
-              { key: 'hamyar_mrvs', kind: 'MRV' },
-              { key: 'hamyar_stocktaking', kind: 'STOCKTAKING' },
-            ];
-            for (const pair of deltaMaterialPairs) {
-              if (!normalizedChanges[pair.key]) continue;
-              if (normalizedChanges[pair.key].deleted) {
-                delete normalizedChanges[pair.key];
-              } else if (Array.isArray(normalizedChanges[pair.key].value)) {
-                const existingMatDelta = store.getKvValue(pair.key);
-                normalizedChanges[pair.key].value = mergeNonAdminMaterialsDocs(
-                  Array.isArray(existingMatDelta) ? existingMatDelta : [],
-                  normalizedChanges[pair.key].value,
-                  Array.isArray(existingProjectsBaselineDelta) ? existingProjectsBaselineDelta : [],
-                  actorOrgId,
-                  actorOrgTypeDelta,
-                  pair.kind
-                );
-              }
-            }
+            // Merge delta materials in strict dependency order: Catalog -> MRS -> STOCKTAKING -> MIV -> MRV
+            const existingCatalogDeltaBase = store.getKvValue('hamyar_material_catalog');
+            let effectiveCatalogDelta = Array.isArray(existingCatalogDeltaBase) ? existingCatalogDeltaBase : [];
             if (normalizedChanges.hamyar_material_catalog) {
               if (normalizedChanges.hamyar_material_catalog.deleted) {
                 delete normalizedChanges.hamyar_material_catalog;
               } else if (Array.isArray(normalizedChanges.hamyar_material_catalog.value)) {
-                const existingCatalogDelta = store.getKvValue('hamyar_material_catalog');
-                normalizedChanges.hamyar_material_catalog.value = mergeNonAdminMaterialCatalog(
-                  Array.isArray(existingCatalogDelta) ? existingCatalogDelta : [],
+                effectiveCatalogDelta = mergeNonAdminMaterialCatalog(
+                  effectiveCatalogDelta,
                   normalizedChanges.hamyar_material_catalog.value,
                   Array.isArray(existingProjectsBaselineDelta) ? existingProjectsBaselineDelta : [],
-                  actorOrgTypeDelta
+                  actorOrgTypeDelta,
+                  deltaAllowedProjectIdsTop
                 );
+                normalizedChanges.hamyar_material_catalog.value = effectiveCatalogDelta;
+              }
+            }
+
+            const existingMrsDeltaBase = store.getKvValue('hamyar_mrs');
+            const existingStkDeltaBase = store.getKvValue('hamyar_stocktaking');
+            const existingMivDeltaBase = store.getKvValue('hamyar_mivs');
+            const existingMrvDeltaBase = store.getKvValue('hamyar_mrvs');
+            let effectiveMrsDelta = Array.isArray(existingMrsDeltaBase) ? existingMrsDeltaBase : [];
+            let effectiveStkDelta = Array.isArray(existingStkDeltaBase) ? existingStkDeltaBase : [];
+            let effectiveMivDelta = Array.isArray(existingMivDeltaBase) ? existingMivDeltaBase : [];
+            let effectiveMrvDelta = Array.isArray(existingMrvDeltaBase) ? existingMrvDeltaBase : [];
+
+            if (normalizedChanges.hamyar_mrs) {
+              if (normalizedChanges.hamyar_mrs.deleted) {
+                delete normalizedChanges.hamyar_mrs;
+              } else if (Array.isArray(normalizedChanges.hamyar_mrs.value)) {
+                const existingCbsDeltaForMrs = store.getKvValue('hamyar_cbs_statements');
+                const effectiveCbsDeltaForMrs = Array.isArray(normalizedChanges.hamyar_cbs_statements?.value)
+                  ? normalizedChanges.hamyar_cbs_statements.value
+                  : Array.isArray(existingCbsDeltaForMrs)
+                    ? existingCbsDeltaForMrs
+                    : [];
+                effectiveMrsDelta = mergeNonAdminMaterialsDocs(
+                  effectiveMrsDelta,
+                  normalizedChanges.hamyar_mrs.value,
+                  Array.isArray(existingProjectsBaselineDelta) ? existingProjectsBaselineDelta : [],
+                  actorOrgId,
+                  actorOrgTypeDelta,
+                  'MRS',
+                  {
+                    allowedProjectIds: deltaAllowedProjectIdsTop,
+                    effectiveCbsStatements: effectiveCbsDeltaForMrs,
+                  }
+                );
+                normalizedChanges.hamyar_mrs.value = effectiveMrsDelta;
+              }
+            }
+            if (normalizedChanges.hamyar_stocktaking) {
+              if (normalizedChanges.hamyar_stocktaking.deleted) {
+                delete normalizedChanges.hamyar_stocktaking;
+              } else if (Array.isArray(normalizedChanges.hamyar_stocktaking.value)) {
+                effectiveStkDelta = mergeNonAdminMaterialsDocs(
+                  effectiveStkDelta,
+                  normalizedChanges.hamyar_stocktaking.value,
+                  Array.isArray(existingProjectsBaselineDelta) ? existingProjectsBaselineDelta : [],
+                  actorOrgId,
+                  actorOrgTypeDelta,
+                  'STOCKTAKING',
+                  { allowedProjectIds: deltaAllowedProjectIdsTop }
+                );
+                normalizedChanges.hamyar_stocktaking.value = effectiveStkDelta;
+              }
+            }
+            if (normalizedChanges.hamyar_mivs) {
+              if (normalizedChanges.hamyar_mivs.deleted) {
+                delete normalizedChanges.hamyar_mivs;
+              } else if (Array.isArray(normalizedChanges.hamyar_mivs.value)) {
+                effectiveMivDelta = mergeNonAdminMaterialsDocs(
+                  effectiveMivDelta,
+                  normalizedChanges.hamyar_mivs.value,
+                  Array.isArray(existingProjectsBaselineDelta) ? existingProjectsBaselineDelta : [],
+                  actorOrgId,
+                  actorOrgTypeDelta,
+                  'MIV',
+                  {
+                    allowedProjectIds: deltaAllowedProjectIdsTop,
+                    effectiveCatalog: effectiveCatalogDelta,
+                    effectiveMrs: effectiveMrsDelta,
+                    effectiveStocktaking: effectiveStkDelta,
+                    effectiveMrv: effectiveMrvDelta,
+                  }
+                );
+                normalizedChanges.hamyar_mivs.value = effectiveMivDelta;
+              }
+            }
+            if (normalizedChanges.hamyar_mrvs) {
+              if (normalizedChanges.hamyar_mrvs.deleted) {
+                delete normalizedChanges.hamyar_mrvs;
+              } else if (Array.isArray(normalizedChanges.hamyar_mrvs.value)) {
+                effectiveMrvDelta = mergeNonAdminMaterialsDocs(
+                  effectiveMrvDelta,
+                  normalizedChanges.hamyar_mrvs.value,
+                  Array.isArray(existingProjectsBaselineDelta) ? existingProjectsBaselineDelta : [],
+                  actorOrgId,
+                  actorOrgTypeDelta,
+                  'MRV',
+                  {
+                    allowedProjectIds: deltaAllowedProjectIdsTop,
+                    effectiveCatalog: effectiveCatalogDelta,
+                    effectiveMrs: effectiveMrsDelta,
+                    effectiveStocktaking: effectiveStkDelta,
+                    effectiveMiv: effectiveMivDelta,
+                  }
+                );
+                normalizedChanges.hamyar_mrvs.value = effectiveMrvDelta;
               }
             }
             if (normalizedChanges.hamyar_permits) {
@@ -8995,6 +12213,12 @@ function startWorkerServer() {
               } else if (Array.isArray(normalizedChanges.hamyar_permits.value)) {
                 const existingPermitsDelta = store.getKvValue('hamyar_permits');
                 const existingHsePermitsDelta = store.getKvValue('hamyar_hse_work_permits');
+                const existingMinutesDeltaRaw = store.getKvValue('hamyar_minutes');
+                const effectiveMinutesDelta = Array.isArray(normalizedChanges.hamyar_minutes?.value)
+                  ? normalizedChanges.hamyar_minutes.value
+                  : Array.isArray(existingMinutesDeltaRaw)
+                    ? existingMinutesDeltaRaw
+                    : [];
                 normalizedChanges.hamyar_permits.value = mergeNonAdminWorkPermits(
                   Array.isArray(existingPermitsDelta) ? existingPermitsDelta : [],
                   normalizedChanges.hamyar_permits.value,
@@ -9006,6 +12230,7 @@ function startWorkerServer() {
                     actorUserRecord: deltaActorRecTop,
                     isContractManager,
                     existingHsePermits: Array.isArray(existingHsePermitsDelta) ? existingHsePermitsDelta : [],
+                    existingMinutes: effectiveMinutesDelta,
                   }
                 );
               }
@@ -9018,7 +12243,12 @@ function startWorkerServer() {
                 normalizedChanges.hamyar_permit_consultant_checklists.value = mergeNonAdminPermitChecklists(
                   Array.isArray(existingChecklistsDelta) ? existingChecklistsDelta : [],
                   normalizedChanges.hamyar_permit_consultant_checklists.value,
-                  actorOrgTypeDelta
+                  actorOrgTypeDelta,
+                  {
+                    actorUserRecord: deltaActorRecTop,
+                    isContractManager,
+                    allowedProjectIds: deltaAllowedProjectIdsTop,
+                  }
                 );
               }
             }
@@ -9056,7 +12286,8 @@ function startWorkerServer() {
           fileSizeKB: result.fileSizeKB,
           serverTime: result.lastUpdated,
           wipeEpoch: store.getWipeEpoch(),
-          kvRevision: store.getKvRevision()
+          kvRevision: store.getKvRevision(),
+          ...(deltaRejectedDrafts.length > 0 ? { rejectedDrafts: deltaRejectedDrafts } : {}),
         });
       } catch (err: any) {
         console.error(`[${workerId}] Delta sync error:`, err);

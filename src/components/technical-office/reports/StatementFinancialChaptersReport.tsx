@@ -11,6 +11,7 @@ interface Props {
   currentProject: any;
   getStatementItems: (statement: Statement) => any[];
   renderStatementReportHeader: (title: string, stmt: Statement) => React.ReactNode;
+  cbsNodes?: any[];
 }
 
 const resolveRowItemType = (
@@ -35,6 +36,7 @@ export const StatementFinancialChaptersReport: React.FC<Props> = ({
   currentProject,
   getStatementItems,
   renderStatementReportHeader,
+  cbsNodes,
 }) => {
   const items = getStatementItems(statement);
 
@@ -126,6 +128,8 @@ export const StatementFinancialChaptersReport: React.FC<Props> = ({
             {
               isUnbudgetedBasePriceListItem: Boolean(it.isUnbudgetedBaseItem),
               priceListId: plKey,
+              cbsNodeId: (it as any).cbsNodeId,
+              cbsNodes,
             },
           ).total;
 

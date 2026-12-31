@@ -21,8 +21,10 @@ import {
 import { numberToPersianWords } from './statementsReportTemplate';
 import {
   clampPercent,
+  isMaterialDocApproved,
   makeMaterialSkuKey,
   normalizeMaterialName,
+  resolveMaterialsOnSiteGovernance,
 } from './materialsInventoryEngine';
 
 const findBalanceForItem = <T extends { key: string; materialName: string; unit: string }>(
@@ -82,6 +84,8 @@ export interface MaterialsPrintBalanceRow {
   materialType: string;
   unit: string;
   approvedIn: number;
+  pendingMrsIn?: number;
+  employerFreeIssueIn?: number;
   quarantineIn: number;
   rejectedIn: number;
   totalOut: number;
@@ -245,17 +249,7 @@ const DOC_TYPE_LABELS: Record<string, string> = {
   STOCKTAKING: 'انبارگردانی',
 };
 
-const isApprovedForLedger = (item: any): boolean => {
-  const st = WorkflowService.getStatus(item) as string;
-  return (
-    st === 'APPROVED_INTERNAL' ||
-    st === 'APPROVED_BY_CONSULTANT' ||
-    st === 'APPROVED_BY_EMPLOYER' ||
-    st === 'APPROVED_FINAL' ||
-    st === 'APPROVED' ||
-    Boolean(item?.isFinalFrozen)
-  );
-};
+const isApprovedForLedger = (item: any): boolean => isMaterialDocApproved(item);
 
 const resolveMaterialSignatories = (
   docs: any[],
@@ -401,9 +395,36 @@ export const computeMaterialsWorkspace = (
       });
     });
 
+  // Subtract approved MRV returns from WBS buckets so WBS analytics reflects net consumption (MIV - MRV)
+  (input.projectMrv || [])
+    .filter((rec) => isApprovedForLedger(rec) && WorkflowService.getStatus(rec) !== 'REJECTED')
+    .forEach((rec) => {
+      (rec.items || []).forEach((it) => {
+        const wbsCode = (it.wbsCode || rec.targetWbsCode || 'بدون کد WBS (عمومی)').trim();
+        if (!wbsAccMap.has(wbsCode)) return;
+        const acc = wbsAccMap.get(wbsCode)!;
+        const qty = Number(it.quantity) || 0;
+        if (qty <= 0) return;
+        const itemSkuKey = makeMaterialSkuKey(it.materialName, it.unit);
+        const unitPrice =
+          Number((it as any).unitPrice) ||
+          avgPriceMap.get(itemSkuKey) ||
+          (!it.unit?.trim() ? avgPriceByNameFallback.get(normalizeMaterialName(it.materialName)) : undefined) ||
+          0;
+        const matKey = `${it.materialName}__${it.unit}`;
+        const prevMat = acc.materialQtyMap.get(matKey);
+        if (prevMat) {
+          prevMat.qty = Math.max(0, prevMat.qty - qty);
+          acc.materialQtyMap.set(matKey, prevMat);
+        }
+        acc.estimatedCost = Math.max(0, acc.estimatedCost - qty * unitPrice);
+      });
+    });
+
   const wbsRows: ComputedWbsMaterialRow[] = Array.from(wbsAccMap.values())
     .map((acc) => {
       const topMaterials = Array.from(acc.materialQtyMap.entries())
+        .filter(([, v]) => v.qty > 0)
         .slice(0, 4)
         .map(([k, v]) => {
           const name = k.split('__')[0];
@@ -415,7 +436,7 @@ export const computeMaterialsWorkspace = (
         wbsTitle: cbsTitleMap.get(acc.wbsCode) || (acc.wbsCode.includes('بدون کد') ? 'هزینه‌های عمومی کارگاه' : 'فعالیت ساختار شکست'),
         voucherCount: acc.voucherIds.size,
         itemsCount: acc.itemsCount,
-        materialsSummary: topMaterials || 'در انتظار تایید حواله',
+        materialsSummary: topMaterials || 'در انتظار تایید حواله / برگشت‌شده',
         totalWastage: acc.totalWastage,
         estimatedCost: acc.estimatedCost,
       };
@@ -424,25 +445,26 @@ export const computeMaterialsWorkspace = (
 
   const totalWbsCost = wbsRows.reduce((s, r) => s + r.estimatedCost, 0);
 
-  // 2. BOQ & Wastage Analysis
+  // 2. BOQ & Wastage Analysis (strictly based on net consumption = MIV - MRV)
   let totalConsumedCost = 0;
   let wastageExceededCount = 0;
   let boqExceededCount = 0;
 
   const boqWastageRows: ComputedBoqWastageRow[] = input.balanceRows.map((row) => {
+    const netOut = Math.max(0, (Number(row.totalOut) || 0) - (Number(row.totalReturned) || 0));
     const boqQty = row.estimatedBoqQty || 0;
-    const boqVarianceQty = boqQty > 0 ? row.totalOut - boqQty : 0;
-    const boqUsagePercent = boqQty > 0 ? Math.round((row.totalOut / boqQty) * 1000) / 10 : null;
-    const isBoqExceeded = boqQty > 0 && row.totalOut > boqQty;
+    const boqVarianceQty = boqQty > 0 ? netOut - boqQty : 0;
+    const boqUsagePercent = boqQty > 0 ? Math.round((netOut / boqQty) * 1000) / 10 : null;
+    const isBoqExceeded = boqQty > 0 && netOut > boqQty;
     if (isBoqExceeded) boqExceededCount += 1;
 
     const actualWastagePercent =
-      row.totalOut > 0 ? Math.round((row.wastageQty / row.totalOut) * 10000) / 100 : 0;
+      netOut > 0 ? Math.round((row.wastageQty / netOut) * 10000) / 100 : row.wastageQty > 0 ? 100 : 0;
     const wastageLimitPercent = row.wastageLimitPercent ?? 5;
     const isWastageExceeded = row.wastageQty > 0 && actualWastagePercent > wastageLimitPercent;
     if (isWastageExceeded) wastageExceededCount += 1;
 
-    const consumedValue = row.totalOut * (row.weightedAvgPrice || 0);
+    const consumedValue = netOut * (row.weightedAvgPrice || 0);
     totalConsumedCost += consumedValue;
 
     return {
@@ -451,7 +473,7 @@ export const computeMaterialsWorkspace = (
       materialType: row.materialType,
       unit: row.unit,
       estimatedBoqQty: boqQty,
-      totalOut: row.totalOut,
+      totalOut: netOut,
       boqVarianceQty,
       boqUsagePercent,
       wastageQty: row.wastageQty,
@@ -464,41 +486,47 @@ export const computeMaterialsWorkspace = (
     };
   });
 
-  // 3. On-Site Materials (مصالح پای‌کار قابل درج در صورت‌وضعیت)
+  // 3. On-Site Materials (مصالح پای‌کار قابل درج در صورت‌وضعیت — مشروط به مجاز بودن ماده ۳۷ در نوع قرارداد)
+  const onSiteGov = resolveMaterialsOnSiteGovernance(input.project);
   const mrsSerialsByMat = new Map<string, Set<string>>();
-  input.projectMrs.forEach((rec) => {
-    if (WorkflowService.getStatus(rec) === 'REJECTED') return;
-    (rec.items || []).forEach((it) => {
-      const qc = it.qcStatus || 'APPROVED';
-      if (qc === 'PENDING_LAB' || qc === 'REJECTED') return;
-      if (rec.isOnSitePayable || it.onSiteEligible) {
-        const k = makeMaterialSkuKey(it.materialName, it.unit);
-        if (!mrsSerialsByMat.has(k)) mrsSerialsByMat.set(k, new Set());
-        mrsSerialsByMat.get(k)!.add(rec.serialNumber);
-      }
+  if (onSiteGov.isAllowed) {
+    input.projectMrs.forEach((rec) => {
+      if (!isMaterialDocApproved(rec) || WorkflowService.getStatus(rec) === 'REJECTED') return;
+      if (rec.supplySource === 'EMPLOYER_FREE_ISSUE') return;
+      (rec.items || []).forEach((it) => {
+        const qc = it.qcStatus || 'APPROVED';
+        if (qc === 'PENDING_LAB' || qc === 'REJECTED') return;
+        if (rec.isOnSitePayable || it.onSiteEligible) {
+          const k = makeMaterialSkuKey(it.materialName, it.unit);
+          if (!mrsSerialsByMat.has(k)) mrsSerialsByMat.set(k, new Set());
+          mrsSerialsByMat.get(k)!.add(rec.serialNumber);
+        }
+      });
     });
-  });
+  }
 
-  const onSiteRows: ComputedOnSiteMaterialRow[] = input.balanceRows
-    .filter((r) => r.onSiteEligible || mrsSerialsByMat.has(r.key))
-    .map((r) => {
-      const remQty =
-        typeof (r as any).onSiteRemainingQty === 'number'
-          ? Math.max(0, (r as any).onSiteRemainingQty)
-          : Math.max(0, r.remaining);
-      return {
-        key: r.key,
-        materialName: r.materialName,
-        materialType: r.materialType,
-        unit: r.unit,
-        approvedIn: r.approvedIn,
-        totalOut: r.totalOut,
-        remaining: remQty,
-        weightedAvgPrice: r.weightedAvgPrice,
-        onSiteValue: r.onSiteValue,
-        mrsSerials: Array.from(mrsSerialsByMat.get(r.key) || []).join('، ') || 'کاتالوگ پای‌کار',
-      };
-    });
+  const onSiteRows: ComputedOnSiteMaterialRow[] = onSiteGov.isAllowed
+    ? input.balanceRows
+        .filter((r) => r.onSiteEligible || mrsSerialsByMat.has(r.key))
+        .map((r) => {
+          const remQty =
+            typeof (r as any).onSiteRemainingQty === 'number'
+              ? Math.max(0, (r as any).onSiteRemainingQty)
+              : Math.max(0, r.remaining);
+          return {
+            key: r.key,
+            materialName: r.materialName,
+            materialType: r.materialType,
+            unit: r.unit,
+            approvedIn: r.approvedIn,
+            totalOut: r.totalOut,
+            remaining: remQty,
+            weightedAvgPrice: r.weightedAvgPrice,
+            onSiteValue: r.onSiteValue,
+            mrsSerials: Array.from(mrsSerialsByMat.get(r.key) || []).join('، ') || 'کاتالوگ پای‌کار',
+          };
+        })
+    : [];
 
   const totalOnSiteValue = onSiteRows.reduce((s, r) => s + r.onSiteValue, 0);
 
@@ -893,8 +921,9 @@ const renderBalanceReport = (
   const tableRowsHtml = rows
     .map((row, idx) => {
       const healthCfg = HEALTH_LABELS[row.healthStatus] || HEALTH_LABELS.OK;
+      const netOut = Math.max(0, (Number(row.totalOut) || 0) - (Number(row.totalReturned) || 0));
       const bomPct =
-        row.estimatedBoqQty > 0 ? Math.round((row.totalOut / row.estimatedBoqQty) * 100) : null;
+        row.estimatedBoqQty > 0 ? Math.round((netOut / row.estimatedBoqQty) * 100) : null;
       return `
         <tr>
           <td class="center-cell strong">${formatFaNumber(idx + 1)}</td>
@@ -905,7 +934,11 @@ const renderBalanceReport = (
             ${row.minStockLevel > 0 ? `<div class="row-subnote">نقطه سفارش: ${formatFaNumber(row.minStockLevel)} ${escapeHtml(row.unit)}</div>` : ''}
           </td>
           <td class="center-cell">${escapeHtml(row.unit)}</td>
-          <td class="num-cell strong" style="color:#065f46;background:#f0fdf4;">${formatFaNumber(row.approvedIn)}</td>
+          <td class="num-cell strong" style="color:#065f46;background:#f0fdf4;">
+            ${formatFaNumber(row.approvedIn)}
+            ${(row.pendingMrsIn || 0) > 0 ? `<div class="row-subnote" style="color:#b45309;">در انتظار: ${formatFaNumber(row.pendingMrsIn || 0)}</div>` : ''}
+            ${(row.employerFreeIssueIn || 0) > 0 ? `<div class="row-subnote" style="color:#6d28d9;">امانی: ${formatFaNumber(row.employerFreeIssueIn || 0)}</div>` : ''}
+          </td>
           ${cfg.includeQcDetails ? `<td class="num-cell">${row.quarantineIn > 0 ? formatFaNumber(row.quarantineIn) : '---'}</td><td class="num-cell" style="color:#991b1b;">${row.rejectedIn > 0 ? formatFaNumber(row.rejectedIn) : '---'}</td>` : ''}
           <td class="num-cell strong" style="color:#92400e;">${formatFaNumber(row.totalOut)}</td>
           <td class="num-cell">${formatFaNumber(row.totalReturned)}</td>
@@ -1484,13 +1517,23 @@ const renderLedgerReport = (
         .filter((v, i, a) => a.indexOf(v) === i)
         .join(' / ');
 
+      const supplyBadge =
+        rec.supplySource === 'EMPLOYER_FREE_ISSUE'
+          ? ' <span class="type-tag" style="background:#f5f3ff;border-color:#8b5cf6;color:#5b21b6;">امانی کارفرما</span>'
+          : rec.supplySource === 'COST_PLUS_REVOLVING'
+            ? ' <span class="type-tag" style="background:#fffbeb;border-color:#f59e0b;color:#92400e;">تنخواه مدیریت پیمان</span>'
+            : '';
+      const billedBadge = rec.linkedStatementId
+        ? ' <span class="type-tag" style="background:#eef2ff;border-color:#6366f1;color:#3730a3;">تسویه‌شده در ص.و</span>'
+        : '';
+
       return `
         <tr>
           <td class="center-cell strong">${formatFaNumber(idx + 1)}</td>
           <td class="center-cell mono-code">${escapeHtml(rec.serialNumber)}</td>
           <td class="center-cell">${escapeHtml(rec.entryDate)}</td>
           <td class="desc-cell"><div class="strong">${escapeHtml(rec.supplierName || '---')}</div><div class="row-subnote">${escapeHtml(rec.storageLocation || 'انبار مرکزی')}</div></td>
-          <td class="desc-cell">${escapeHtml(itemsDesc || '---')}${rec.isOnSitePayable ? ' <span class="type-tag" style="background:#ecfdf5;border-color:#10b981;color:#065f46;">پای‌کار</span>' : ''}</td>
+          <td class="desc-cell">${escapeHtml(itemsDesc || '---')}${rec.isOnSitePayable ? ' <span class="type-tag" style="background:#ecfdf5;border-color:#10b981;color:#065f46;">پای‌کار</span>' : ''}${supplyBadge}${billedBadge}</td>
           ${cfg.includeQcDetails ? `<td class="center-cell"><span class="status-text">${escapeHtml(qcSummary || 'تایید کیفی')}</span></td>` : ''}
           ${cfg.includeFinancialColumns ? `<td class="center-cell mono-code">${escapeHtml(rec.invoiceNumber || '---')}</td><td class="num-cell strong">${docTotal > 0 ? formatFaCurrency(docTotal) : '---'}</td>` : ''}
           <td class="center-cell"><span class="status-text">${escapeHtml(WorkflowService.getStatusLabel(rec))}</span></td>
@@ -1561,8 +1604,14 @@ const renderWbsAnalyticsReport = (
       .join('');
     sections.push(`
       <section class="block-gap">
-        <div class="section-bar">${formatFaNumber(secIdx++)}. مقایسه مصرف واقعی کارگاه با برآورد (BOQ) و پایش پرت مجاز مصالح</div>
-        <div class="sub-note-bar">اقلام دارای اضافه‌مصرف نسبت به BOQ: <strong>${formatFaNumber(ws.boqExceededCount)}</strong> قلم | اقلام دارای پرت فراتر از سقف مجاز: <strong>${formatFaNumber(ws.wastageExceededCount)}</strong> قلم</div>
+        <div class="section-bar">${formatFaNumber(secIdx++)}. مقایسه مصرف خالص کارگاه (MIV-MRV) با برآورد (BOQ) و پایش پرت مجاز مصالح</div>
+        <div class="sub-note-bar">اقلام دارای اضافه‌مصرف نسبت به BOQ: <strong>${formatFaNumber(ws.boqExceededCount)}</strong> قلم | اقلام دارای پرت فراتر از سقف مجاز: <strong>${formatFaNumber(ws.wastageExceededCount)}</strong> قلم${
+          String(ws.input.project?.contractType || '').toUpperCase() === 'LUMP_SUM'
+            ? ' | <strong>قرارداد سرجمع:</strong> صرفاً پایش داخلی بهای تمام‌شده پیمانکار (غیرقابل مطالبه مستقیم از کارفرما)'
+            : String(ws.input.project?.contractType || '').toUpperCase() === 'COST_PLUS'
+              ? ' | <strong>قرارداد مدیریت پیمان:</strong> مبنای استرداد هزینه کارفرما اسناد مثبته فاکتوردار تاییدشده (MRS) است'
+              : ''
+        }</div>
         <table class="formal-table compact-table">
           <thead>
             <tr>
@@ -1571,7 +1620,7 @@ const renderWbsAnalyticsReport = (
               <th>شرح کالا</th>
               <th style="width:6%;">واحد</th>
               <th style="width:9%;">برآورد BOQ</th>
-              <th style="width:9%;">مصرف واقعی</th>
+              <th style="width:9%;">مصرف خالص</th>
               <th style="width:8%;">٪ جذب BOQ</th>
               <th style="width:8%;">پرت واقعی</th>
               <th style="width:12%;">٪ پرت (به سقف مجاز)</th>
@@ -1581,7 +1630,7 @@ const renderWbsAnalyticsReport = (
           <tbody>
             ${rowsHtml || '<tr><td colspan="10" class="empty-cell">داده‌ای ثبت نشده است.</td></tr>'}
             <tr class="grand-row">
-              <td colspan="9" style="text-align:left;">جمع کل ارزش برآوردی مصالح مصرف‌شده (${escapeHtml(currency)}):</td>
+              <td colspan="9" style="text-align:left;">جمع کل ارزش مصرف خالص مصالح (${escapeHtml(currency)}):</td>
               <td class="num-cell strong">${formatFaCurrency(ws.totalConsumedCost)}</td>
             </tr>
           </tbody>
@@ -1630,55 +1679,67 @@ const renderWbsAnalyticsReport = (
   }
 
   if (cfg.includeAnalyticOnSiteTable) {
-    const onSiteHtml = ws.onSiteRows
-      .map((r, idx) => `
-        <tr>
-          <td class="center-cell strong">${formatFaNumber(idx + 1)}</td>
-          <td class="center-cell">${escapeHtml(r.materialType)}</td>
-          <td class="desc-cell"><div class="strong">${escapeHtml(r.materialName)}</div><div class="row-subnote">مبنا / قبض‌های MRS: ${escapeHtml(r.mrsSerials)}</div></td>
-          <td class="center-cell">${escapeHtml(r.unit)}</td>
-          <td class="num-cell">${formatFaNumber(r.approvedIn)}</td>
-          <td class="num-cell">${formatFaNumber(r.totalOut)}</td>
-          <td class="num-cell strong">${formatFaNumber(r.remaining)}</td>
-          <td class="num-cell">${formatFaCurrency(r.weightedAvgPrice)}</td>
-          <td class="num-cell strong highlight-col">${formatFaCurrency(r.onSiteValue)}</td>
-        </tr>
-      `)
-      .join('');
-    const art37Pct = clampPercent(ws.input.project?.materialsOnSitePercent, 70);
-    const art37Cap = Math.round(ws.totalOnSiteValue * (art37Pct / 100));
-    sections.push(`
-      <section class="block-gap">
-        <div class="section-bar">${formatFaNumber(secIdx++)}. خلاصه مصالح پای‌کار تاییدشده قابل درج در صورت‌وضعیت (ماده ۳۷ — ضریب ${formatFaNumber(art37Pct)}٪)</div>
-        <table class="formal-table compact-table">
-          <thead>
-            <tr>
-              <th style="width:4%;">ردیف</th>
-              <th style="width:9%;">نوع</th>
-              <th>شرح مصالح پای‌کار و قبض‌های مبنا</th>
-              <th style="width:6%;">واحد</th>
-              <th style="width:10%;">وارده تاییدشده</th>
-              <th style="width:10%;">مصرف‌شده</th>
-              <th style="width:10%;">مانده پای‌کار</th>
-              <th style="width:11%;">بهای واحد (${escapeHtml(currency)})</th>
-              <th style="width:13%;">ارزش پای‌کار (${escapeHtml(currency)})</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${onSiteHtml || '<tr><td colspan="9" class="empty-cell">قلم مشمول مصالح پای‌کار تعریف نشده است.</td></tr>'}
-            <tr class="grand-row">
-              <td colspan="8" style="text-align:left;">جمع کل ارزش ناخالص مصالح پای‌کار (${escapeHtml(currency)}):</td>
-              <td class="num-cell strong">${formatFaCurrency(ws.totalOnSiteValue)}</td>
-            </tr>
-            <tr class="grand-row" style="background:#fffbeb;">
-              <td colspan="8" style="text-align:left;">سقف قابل پرداخت در صورت‌وضعیت طبق ماده ۳۷ (${formatFaNumber(art37Pct)}٪):</td>
-              <td class="num-cell strong">${formatFaCurrency(art37Cap)}</td>
-            </tr>
-          </tbody>
-        </table>
-        ${ws.totalOnSiteValue > 0 ? renderAmountWordsBar(art37Cap, currency, `سقف قابل پرداخت مصالح پای‌کار (${formatFaNumber(art37Pct)}٪)`) : ''}
-      </section>
-    `);
+    const onSiteGov = resolveMaterialsOnSiteGovernance(ws.input.project);
+    if (!onSiteGov.isAllowed) {
+      sections.push(`
+        <section class="block-gap">
+          <div class="section-bar">${formatFaNumber(secIdx++)}. وضعیت مصالح پای‌کار (ماده ۳۷ شرایط عمومی پیمان)</div>
+          <div style="border:1px solid #d6d3d1;background:#faf8f4;border-radius:8px;padding:12px 14px;font-size:11px;line-height:1.9;color:#44403c;">
+            <strong>غیرفعال بر اساس نوع قرارداد:</strong> ${escapeHtml(onSiteGov.reason)}
+          </div>
+        </section>
+      `);
+    } else {
+      const onSiteHtml = ws.onSiteRows
+        .map((r, idx) => `
+          <tr>
+            <td class="center-cell strong">${formatFaNumber(idx + 1)}</td>
+            <td class="center-cell">${escapeHtml(r.materialType)}</td>
+            <td class="desc-cell"><div class="strong">${escapeHtml(r.materialName)}</div><div class="row-subnote">مبنا / قبض‌های MRS: ${escapeHtml(r.mrsSerials)}</div></td>
+            <td class="center-cell">${escapeHtml(r.unit)}</td>
+            <td class="num-cell">${formatFaNumber(r.approvedIn)}</td>
+            <td class="num-cell">${formatFaNumber(r.totalOut)}</td>
+            <td class="num-cell strong">${formatFaNumber(r.remaining)}</td>
+            <td class="num-cell">${formatFaCurrency(r.weightedAvgPrice)}</td>
+            <td class="num-cell strong highlight-col">${formatFaCurrency(r.onSiteValue)}</td>
+          </tr>
+        `)
+        .join('');
+      const art37Pct = onSiteGov.effectivePercent;
+      const art37Cap = Math.round(ws.totalOnSiteValue * (art37Pct / 100));
+      sections.push(`
+        <section class="block-gap">
+          <div class="section-bar">${formatFaNumber(secIdx++)}. خلاصه مصالح پای‌کار تاییدشده قابل درج در صورت‌وضعیت (ماده ۳۷ — ضریب ${formatFaNumber(art37Pct)}٪)</div>
+          <table class="formal-table compact-table">
+            <thead>
+              <tr>
+                <th style="width:4%;">ردیف</th>
+                <th style="width:9%;">نوع</th>
+                <th>شرح مصالح پای‌کار و قبض‌های مبنا</th>
+                <th style="width:6%;">واحد</th>
+                <th style="width:10%;">وارده تاییدشده</th>
+                <th style="width:10%;">مصرف‌شده</th>
+                <th style="width:10%;">مانده پای‌کار</th>
+                <th style="width:11%;">بهای واحد (${escapeHtml(currency)})</th>
+                <th style="width:13%;">ارزش پای‌کار (${escapeHtml(currency)})</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${onSiteHtml || '<tr><td colspan="9" class="empty-cell">قلم مشمول مصالح پای‌کار تعریف نشده است.</td></tr>'}
+              <tr class="grand-row">
+                <td colspan="8" style="text-align:left;">جمع کل ارزش ناخالص مصالح پای‌کار (${escapeHtml(currency)}):</td>
+                <td class="num-cell strong">${formatFaCurrency(ws.totalOnSiteValue)}</td>
+              </tr>
+              <tr class="grand-row" style="background:#fffbeb;">
+                <td colspan="8" style="text-align:left;">سقف قابل پرداخت در صورت‌وضعیت طبق ماده ۳۷ (${formatFaNumber(art37Pct)}٪):</td>
+                <td class="num-cell strong">${formatFaCurrency(art37Cap)}</td>
+              </tr>
+            </tbody>
+          </table>
+          ${ws.totalOnSiteValue > 0 ? renderAmountWordsBar(art37Cap, currency, `سقف قابل پرداخت مصالح پای‌کار (${formatFaNumber(art37Pct)}٪)`) : ''}
+        </section>
+      `);
+    }
   }
 
   return {
@@ -1853,9 +1914,15 @@ export const exportMaterialsReportCsv = (
         rows.push([idx + 1, r.serialNumber, r.date, r.countManager, r.storageLocation, (r.items || []).length, WorkflowService.getStatusLabel(r)]);
       });
     } else {
-      headers = ['ردیف', 'سریال قبض', 'تاریخ ورود', 'تامین‌کننده', 'انبار', 'شماره فاکتور', 'مبلغ فاکتور', 'وضعیت'];
+      headers = ['ردیف', 'سریال قبض', 'تاریخ ورود', 'منبع تامین', 'تامین‌کننده', 'انبار', 'شماره فاکتور', 'مبلغ فاکتور', 'تسویه ص.و', 'وضعیت'];
       ws.effectiveMrsRows.forEach((r, idx) => {
-        rows.push([idx + 1, r.serialNumber, r.entryDate, r.supplierName || '', r.storageLocation || '', r.invoiceNumber || '', r.invoiceAmount || 0, WorkflowService.getStatusLabel(r)]);
+        const srcLabel =
+          r.supplySource === 'EMPLOYER_FREE_ISSUE'
+            ? 'امانی کارفرما'
+            : r.supplySource === 'COST_PLUS_REVOLVING'
+              ? 'تنخواه مدیریت پیمان'
+              : 'تامین پیمانکار';
+        rows.push([idx + 1, r.serialNumber, r.entryDate, srcLabel, r.supplierName || '', r.storageLocation || '', r.invoiceNumber || '', r.invoiceAmount || 0, r.linkedStatementId || '', WorkflowService.getStatusLabel(r)]);
       });
     }
   } else {

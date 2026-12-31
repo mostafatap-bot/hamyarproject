@@ -728,29 +728,25 @@ export const computeProjectFinancialReports = (params: {
       const snapMgmtFee =
         isCostPlusProj && snap && Number.isFinite(Number(snap.managementFeeAmount))
           ? Number(snap.managementFeeAmount)
-          : 0;
-      const gross = Math.max(
-        0,
-        Math.round(
-          snapGrossBase !== undefined
-            ? snapGrossBase + snapMgmtFee
-            : Number(cbs.grossAmount ?? cbs.netAmount ?? 0)
-        )
+          : isCostPlusProj && Number.isFinite(Number((cbs as any).managementFeeAmount))
+            ? Number((cbs as any).managementFeeAmount)
+            : 0;
+      const gross = Math.round(
+        snapGrossBase !== undefined
+          ? snapGrossBase + snapMgmtFee
+          : Number(cbs.grossAmount ?? cbs.netAmount ?? 0) + snapMgmtFee
       );
-      const netTarget = Math.max(
-        0,
-        Math.round(
-          Number(
-            snap?.periodNetPayable ??
-              cbs.netPayableAmount ??
-              cbs.netAmount ??
-              gross
-          )
+      const netTarget = Math.round(
+        Number(
+          snap?.periodNetPayable ??
+            cbs.netPayableAmount ??
+            cbs.netAmount ??
+            gross
         )
       );
       statementRevenue += gross;
-      const paySum = computeStatementPaymentSummary(cbs, netTarget);
-      openReceivablesFromEmployer += paySum.remainingPayable;
+      const paySum = computeStatementPaymentSummary(cbs, Math.max(0, netTarget));
+      openReceivablesFromEmployer += netTarget < 0 ? netTarget : paySum.remainingPayable;
       processPayments(cbs.paymentRecords, paySum.paidAmount);
     }
 
@@ -760,17 +756,11 @@ export const computeProjectFinancialReports = (params: {
       if ((s.id && seenStmtIds.has(String(s.id))) || (numKey && seenStmtNums.has(numKey))) {
         continue;
       }
-      const gross = Math.max(
-        0,
-        Math.round(Number(s.financialSnapshot?.periodGross ?? s.periodAmount ?? 0))
-      );
-      const netTarget = Math.max(
-        0,
-        Math.round(Number(s.financialSnapshot?.periodNetPayable ?? s.netPayableAmount ?? gross))
-      );
+      const gross = Math.round(Number(s.financialSnapshot?.periodGross ?? s.periodAmount ?? 0));
+      const netTarget = Math.round(Number(s.financialSnapshot?.periodNetPayable ?? s.netPayableAmount ?? gross));
       statementRevenue += gross;
-      const paySum = computeStatementPaymentSummary(s, netTarget);
-      openReceivablesFromEmployer += paySum.remainingPayable;
+      const paySum = computeStatementPaymentSummary(s, Math.max(0, netTarget));
+      openReceivablesFromEmployer += netTarget < 0 ? netTarget : paySum.remainingPayable;
       processPayments(s.paymentRecords, paySum.paidAmount);
     }
 

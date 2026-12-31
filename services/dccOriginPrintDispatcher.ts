@@ -30,6 +30,7 @@ import {
 } from './contractLegalMetricsService';
 import { resolveContractItemMultipliers } from './financialCalculationEngine';
 import { rollupHierarchyAmounts } from '../src/utils/cpmAndBoqWbsEngine';
+import { resolveCostPlusNodeFeeInfo } from '../utils/cbsSync';
 import {
   EnvironmentalReport,
   HseEquipmentAndMedicalCert,
@@ -201,11 +202,23 @@ const buildProjectCalculators = (
     return undefined;
   };
 
+  const projEstimates = estimates.filter(
+    (e) => String(e.projectId) === String(projectId) && !(e as any).isArchived,
+  );
+  const projCbsNodes = cbsNodes.filter(
+    (n) => !n.projectId || String(n.projectId) === String(projectId),
+  );
+
   const getMultipliers: MultiplierResolver = (
     itemCode: string,
     itemType: ItemType = 'NORMAL',
     independentCoef: number = 1,
-    options?: { isUnbudgetedBasePriceListItem?: boolean; priceListId?: string },
+    options?: {
+      isUnbudgetedBasePriceListItem?: boolean;
+      priceListId?: string;
+      cbsNodeId?: string;
+      cbsNodes?: any[];
+    },
   ) => {
     const chapterPart = extractChapterFromRowCode(itemCode);
     const resolved = resolveContractItemMultipliers(
@@ -213,7 +226,10 @@ const buildProjectCalculators = (
       itemCode,
       itemType,
       independentCoef,
-      options,
+      {
+        ...options,
+        cbsNodes: options?.cbsNodes ?? projCbsNodes,
+      },
     );
     const cType = String(project?.contractType || 'FEHREST_BAHA').trim().toUpperCase();
     const isBreakdown = cType === 'CBS' || cType === 'LUMP_SUM' || cType === 'COST_PLUS';
@@ -243,13 +259,6 @@ const buildProjectCalculators = (
       others: c.others || 1,
     };
   };
-
-  const projEstimates = estimates.filter(
-    (e) => String(e.projectId) === String(projectId) && !(e as any).isArchived,
-  );
-  const projCbsNodes = cbsNodes.filter(
-    (n) => !n.projectId || String(n.projectId) === String(projectId),
-  );
 
   const getRowEffectivePrice = (row: any): number => {
     const direct = Number(row?.unitPrice);
@@ -2197,7 +2206,11 @@ export const buildContractDatasheetReportParts = (
 
   const cur = p.currency || 'ریال';
   const isCbsContract = fin.canonicalType === 'CBS';
+  const isLumpSumContract = fin.canonicalType === 'LUMP_SUM';
+  const isCostPlusContract = fin.canonicalType === 'COST_PLUS';
   const cbsTerms = p.cbsTerms;
+  const lumpSumTerms = p.lumpSumTerms;
+  const costPlusTerms = p.costPlusTerms;
   const financialCbsList = p.cbsMapping || [];
   const cbsRollup = isCbsContract
     ? rollupHierarchyAmounts(
@@ -2209,7 +2222,7 @@ export const buildContractDatasheetReportParts = (
   const wbsList =
     p.wbsScheduleMapping && p.wbsScheduleMapping.length > 0
       ? p.wbsScheduleMapping
-      : isCbsContract
+      : isCbsContract || isLumpSumContract || isCostPlusContract
         ? []
         : p.cbsMapping || [];
   const baseQuarterText =
@@ -2242,7 +2255,11 @@ export const buildContractDatasheetReportParts = (
 
   const feeOrAdjustmentValue =
     fin.canonicalType === 'COST_PLUS'
-      ? `${fin.managementFeePercent}٪${fin.fixedMonthlyFeeAmount > 0 ? ` + ${fin.fixedMonthlyFeeAmount.toLocaleString('fa-IR')} ${escapeHtml(cur)} ماهانه` : ''}`
+      ? `${
+          costPlusTerms?.feeModel === 'TIERED_BY_CATEGORY'
+            ? `طبقه‌بندی‌شده (مصالح ${costPlusTerms.materialsFeePercent ?? 0}٪ / دستمزد ${costPlusTerms.laborSubcontractorFeePercent ?? 0}٪ / ماشین‌آلات ${costPlusTerms.machineryEquipmentFeePercent ?? 0}٪)`
+            : `${fin.managementFeePercent}٪${fin.fixedMonthlyFeeAmount > 0 ? ` + ${fin.fixedMonthlyFeeAmount.toLocaleString('fa-IR')} ${escapeHtml(cur)} ماهانه` : ''}`
+        }${costPlusTerms?.deductionsOnFeeOnly ? ' · کسور صرفاً بر کارمزد' : ''}`
       : `${fin.adjustmentDelta.toLocaleString('fa-IR')} ${escapeHtml(cur)} (${fin.isAdjustmentAllowed ? 'مشمول تعدیل' : 'فاقد تعدیل'})`;
 
   const revisionsBreakdownText =
@@ -2316,6 +2333,153 @@ export const buildContractDatasheetReportParts = (
     </section>`
     : '';
 
+  const lsValuationBasisFa =
+    lumpSumTerms?.variationValuationBasis === 'CONTRACT_BREAKDOWN'
+      ? 'ریزبرآورد آنالیز پیمان'
+      : lumpSumTerms?.variationValuationBasis === 'AGREED_INVOICE'
+        ? 'فاکتور توافقی / استعلام بها'
+        : 'فهرست‌بهای پایه مرجع';
+  const lsAdjTypeFa =
+    lumpSumTerms?.adjustmentType === 'INDEX_BASED'
+      ? 'مشمول تعدیل (شاخص کل سازمان برنامه)'
+      : lumpSumTerms?.adjustmentType === 'FORMULA_BASED'
+        ? 'مشمول تعدیل (فرمول اختصاصی)'
+        : 'مقطوع (فاقد تعدیل)';
+
+  const lumpSumTermsSectionHtml = isLumpSumContract
+    ? `
+    <section class="keep-together block-gap">
+      <div class="section-bar">۲-ب. ضوابط اختصاصی پیمان سرجمع (بخشنامه ۶۴۰۵)</div>
+      <table class="formal-table compact-table">
+        <tbody>
+          <tr>
+            <td class="spec-lbl">مبنای قیمت‌گذاری تغییرات</td>
+            <td class="spec-val strong">${escapeHtml(lsValuationBasisFa)}</td>
+            <td class="spec-lbl">فهرست‌بهای مرجع تغییرات</td>
+            <td class="spec-val">${escapeHtml(lumpSumTerms?.variationReferencePriceList || 'ثبت نشده')}</td>
+          </tr>
+          <tr>
+            <td class="spec-lbl">سقف مجاز تغییرات مقادیر</td>
+            <td class="spec-val strong">±${Number(lumpSumTerms?.maxVariationCeilingPercent ?? fin.maxVariationCeilingPct).toLocaleString('fa-IR')}٪ مبلغ پیمان</td>
+            <td class="spec-lbl">ضریب / پلاس‌ومینوس تغییرات</td>
+            <td class="spec-val">ضریب ${Number(lumpSumTerms?.variationCoefficient ?? 1).toLocaleString('fa-IR')} | پلاس/مینوس: ${Number(lumpSumTerms?.variationPlusMinusPercent ?? 0).toLocaleString('fa-IR')}٪</td>
+          </tr>
+          <tr>
+            <td class="spec-lbl">وضعیت تعدیل پیمان سرجمع</td>
+            <td class="spec-val">${escapeHtml(lsAdjTypeFa)}</td>
+            <td class="spec-lbl">دوره شاخص مبنای تعدیل</td>
+            <td class="spec-val">${escapeHtml(baseQuarterText)}</td>
+          </tr>
+          ${
+            lumpSumTerms?.milestonePaymentPolicy
+              ? `
+          <tr>
+            <td class="spec-lbl">ضابطه پرداخت مراحل (Milestones)</td>
+            <td class="spec-val" colspan="3">${escapeHtml(lumpSumTerms.milestonePaymentPolicy)}</td>
+          </tr>`
+              : ''
+          }
+        </tbody>
+      </table>
+    </section>`
+    : '';
+
+  const cpFeeModelFa =
+    costPlusTerms?.feeModel === 'TIERED_BY_CATEGORY'
+      ? 'درصد تفکیکی بر اساس دسته هزینه'
+      : costPlusTerms?.feeModel === 'FIXED_FEE_PLUS_PERCENT'
+        ? 'حق‌الزحمه ثابت ماهانه + درصد کارمزد'
+        : 'درصد واحد (ثابت برای کل هزینه‌ها)';
+
+  const costPlusTermsSectionHtml = isCostPlusContract
+    ? `
+    <section class="keep-together block-gap">
+      <div class="section-bar">۲-ب. ضوابط اختصاصی قرارداد مدیریت پیمان (Cost-Plus / MC)</div>
+      <table class="formal-table compact-table">
+        <tbody>
+          <tr>
+            <td class="spec-lbl">مدل محاسبه حق‌الزحمه</td>
+            <td class="spec-val strong">${escapeHtml(cpFeeModelFa)}</td>
+            <td class="spec-lbl">نرخ‌های حق‌الزحمه</td>
+            <td class="spec-val strong">${
+              costPlusTerms?.feeModel === 'TIERED_BY_CATEGORY'
+                ? `مصالح: ${Number(costPlusTerms.materialsFeePercent ?? 0)}٪ | دستمزد: ${Number(costPlusTerms.laborSubcontractorFeePercent ?? 0)}٪ | ماشین‌آلات: ${Number(costPlusTerms.machineryEquipmentFeePercent ?? 0)}٪`
+                : costPlusTerms?.feeModel === 'FIXED_FEE_PLUS_PERCENT'
+                  ? `${Number(costPlusTerms.baseManagementFeePercent ?? fin.managementFeePercent)}٪ + ${Number(costPlusTerms.fixedMonthlyFeeAmount ?? 0).toLocaleString('fa-IR')} ${escapeHtml(cur)} ماهانه`
+                  : `${Number(costPlusTerms?.baseManagementFeePercent ?? fin.managementFeePercent)}٪`
+            }</td>
+          </tr>
+          <tr>
+            <td class="spec-lbl">سقف تضمین‌شده (GMP)</td>
+            <td class="spec-val strong">${fin.gmpCeiling > 0 ? `${fin.gmpCeiling.toLocaleString('fa-IR')} ${escapeHtml(cur)} (مصرف: ${fin.gmpUtilizationPct}٪)` : 'سقف GMP تعیین نشده'}</td>
+            <td class="spec-lbl">سقف تنخواه کارگاهی و حد شارژ مجدد</td>
+            <td class="spec-val">${fin.revolvingFundAmount.toLocaleString('fa-IR')} ${escapeHtml(cur)} (حد شارژ مجدد: ${Number(costPlusTerms?.revolvingFundReplenishPercent ?? 70).toLocaleString('fa-IR')}٪)</td>
+          </tr>
+          <tr>
+            <td class="spec-lbl">مبنای اعمال کسور قانونی و ارزش افزوده</td>
+            <td class="spec-val" colspan="3">${
+              costPlusTerms?.deductionsOnFeeOnly
+                ? '<strong>صرفاً روی حق‌الزحمه مدیریت پیمان</strong> (هزینه‌های بازپرداختی معاف از کسور قانونی پیمانکار)'
+                : 'روی کل ناخالص کارکرد (هزینه‌های بازپرداختی + حق‌الزحمه مدیریت)'
+            }</td>
+          </tr>
+          ${
+            costPlusTerms?.reimbursableCostsPolicy
+              ? `
+          <tr>
+            <td class="spec-lbl">ضابطه هزینه‌های قابل بازپرداخت</td>
+            <td class="spec-val" colspan="3">${escapeHtml(costPlusTerms.reimbursableCostsPolicy)}</td>
+          </tr>`
+              : ''
+          }
+          ${
+            costPlusTerms?.nonReimbursableCostsPolicy
+              ? `
+          <tr>
+            <td class="spec-lbl">ضابطه هزینه‌های غیرقابل بازپرداخت</td>
+            <td class="spec-val" colspan="3">${escapeHtml(costPlusTerms.nonReimbursableCostsPolicy)}</td>
+          </tr>`
+              : ''
+          }
+        </tbody>
+      </table>
+    </section>`
+    : '';
+
+  const optionalWbsScheduleSubSectionHtml =
+    wbsList.length > 0
+      ? `
+    <section class="block-gap">
+      <div class="section-bar">۳-ب. ساختار شکست زمان‌بندی مبنا (WBS) (${wbsList.length.toLocaleString('fa-IR')} فعالیت)</div>
+      <table class="formal-table compact-table">
+        <thead>
+          <tr>
+            <th style="width:72px;">کد WBS</th>
+            <th>شرح فعالیت زمان‌بندی</th>
+            <th style="width:65px;">وزن فیزیکی (٪)</th>
+            <th style="width:110px;">مبلغ تخصیصی (${escapeHtml(cur)})</th>
+            <th style="width:130px;">شروع الی پایان مبنا</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${wbsList
+            .map(
+              (w) => `
+            <tr>
+              <td class="center-cell mono-code">${escapeHtml(w.cbsCode || '—')}</td>
+              <td class="desc-cell">${escapeHtml(w.description || '—')}</td>
+              <td class="num-cell">${Number(w.weightPercent || 0)}٪</td>
+              <td class="num-cell strong">${Number(w.allocatedAmount || 0).toLocaleString('fa-IR')}</td>
+              <td class="center-cell">${escapeHtml(w.baselineStartDate || '—')} الی ${escapeHtml(w.baselineEndDate || '—')}</td>
+            </tr>
+          `,
+            )
+            .join('')}
+        </tbody>
+      </table>
+    </section>`
+      : '';
+
   const breakdownSectionHtml = isCbsContract
     ? `
     <section class="block-gap">
@@ -2381,41 +2545,160 @@ export const buildContractDatasheetReportParts = (
         </tbody>
       </table>
     </section>
-    ${
-      wbsList.length > 0
-        ? `
+    ${optionalWbsScheduleSubSectionHtml}`
+    : isLumpSumContract
+      ? (() => {
+          const lsWeightSum = Number(
+            financialCbsList.reduce((s, r) => s + (Number(r.weightPercent ?? r.financialWeightPercent) || 0), 0).toFixed(2),
+          );
+          const lsAmountSum = financialCbsList.reduce((s, r) => s + (Number(r.allocatedAmount) || 0), 0);
+          return `
     <section class="block-gap">
-      <div class="section-bar">۳-ب. ساختار شکست زمان‌بندی مبنا (WBS) (${wbsList.length.toLocaleString('fa-IR')} فعالیت)</div>
+      <div class="section-bar">۳. جدول مراحل پرداخت پیمان سرجمع (Payment Milestones) (${financialCbsList.length.toLocaleString('fa-IR')} مرحله)</div>
       <table class="formal-table compact-table">
         <thead>
           <tr>
-            <th style="width:72px;">کد WBS</th>
-            <th>شرح فعالیت زمان‌بندی</th>
-            <th style="width:65px;">وزن فیزیکی (٪)</th>
-            <th style="width:110px;">مبلغ تخصیصی (${escapeHtml(cur)})</th>
-            <th style="width:130px;">شروع الی پایان مبنا</th>
+            <th style="width:68px;">کد مرحله</th>
+            <th>شرح مرحله پرداخت</th>
+            <th style="width:165px;">شرط تحقق و پرداخت</th>
+            <th style="width:82px;">تاریخ هدف</th>
+            <th style="width:62px;">درصد (٪)</th>
+            <th style="width:120px;">مبلغ مرحله (${escapeHtml(cur)})</th>
           </tr>
         </thead>
         <tbody>
-          ${wbsList
+          ${financialCbsList
             .map(
-              (w) => `
+              (m) => `
             <tr>
-              <td class="center-cell mono-code">${escapeHtml(w.cbsCode || '—')}</td>
-              <td class="desc-cell">${escapeHtml(w.description || '—')}</td>
-              <td class="num-cell">${Number(w.weightPercent || 0)}٪</td>
-              <td class="num-cell strong">${Number(w.allocatedAmount || 0).toLocaleString('fa-IR')}</td>
-              <td class="center-cell">${escapeHtml(w.baselineStartDate || '—')} الی ${escapeHtml(w.baselineEndDate || '—')}</td>
+              <td class="center-cell mono-code">${escapeHtml(m.cbsCode || '—')}</td>
+              <td class="desc-cell strong">${escapeHtml(m.description || '—')}</td>
+              <td class="desc-cell">${escapeHtml(m.milestoneCondition || 'تکمیل و تأیید دستگاه نظارت')}</td>
+              <td class="center-cell">${escapeHtml(m.targetDate || m.baselineEndDate || '—')}</td>
+              <td class="num-cell strong">${Number(m.weightPercent ?? m.financialWeightPercent ?? 0)}٪</td>
+              <td class="num-cell strong">${Number(m.allocatedAmount || 0).toLocaleString('fa-IR')}</td>
             </tr>
           `,
             )
             .join('')}
+          ${
+            financialCbsList.length === 0
+              ? '<tr><td colspan="6" class="center-cell">فاقد مرحله پرداخت ثبت‌شده</td></tr>'
+              : `
+            <tr style="background:#f1f5f9;font-weight:900;">
+              <td colspan="4" class="desc-cell strong">جمع کل مراحل پرداخت پیمان سرجمع</td>
+              <td class="num-cell strong">${lsWeightSum}٪</td>
+              <td class="num-cell strong">${lsAmountSum.toLocaleString('fa-IR')}</td>
+            </tr>`
+          }
         </tbody>
       </table>
-    </section>`
-        : ''
-    }`
-    : `
+    </section>
+    ${optionalWbsScheduleSubSectionHtml}`;
+        })()
+      : isCostPlusContract
+        ? (() => {
+            const cpDirectSum = financialCbsList.reduce(
+              (s, r) => s + Number(r.directCostAmount ?? r.estimatedCeiling ?? r.allocatedAmount ?? 0),
+              0,
+            );
+            const cpWithFeeSum = financialCbsList.reduce((s, r) => {
+              const direct = Number(r.directCostAmount ?? r.estimatedCeiling ?? r.allocatedAmount ?? 0);
+              const cpFeeInfo = resolveCostPlusNodeFeeInfo(
+                {
+                  code: r.cbsCode,
+                  title: r.description,
+                  costCategory: r.costCategory,
+                  costPlusFeePercent: r.costPlusFeePercent,
+                  isFeeExempt: r.isFeeExempt,
+                },
+                p,
+                r,
+                direct,
+              );
+              const withFee = Number(r.allocatedAmountWithFee ?? cpFeeInfo.totalWithFee);
+              return s + withFee;
+            }, 0);
+            const cpFixedMonthly =
+              costPlusTerms?.feeModel === 'FIXED_FEE_PLUS_PERCENT'
+                ? Number(costPlusTerms.fixedMonthlyFeeAmount || 0)
+                : 0;
+            const durationMonthsApprox = Math.max(1, Math.round(initialDuration / 30));
+            const fixedMonthlyTotal = cpFixedMonthly > 0 ? Math.round(cpFixedMonthly * durationMonthsApprox) : 0;
+            return `
+    <section class="block-gap">
+      <div class="section-bar">۳. برآورد بخش‌های هزینه و کارمزد مدیریت پیمان (${financialCbsList.length.toLocaleString('fa-IR')} بخش)</div>
+      <table class="formal-table compact-table">
+        <thead>
+          <tr>
+            <th style="width:68px;">کد بخش</th>
+            <th style="width:115px;">دسته هزینه</th>
+            <th>شرح بخش اجرایی</th>
+            <th style="width:112px;">هزینه مستقیم (${escapeHtml(cur)})</th>
+            <th style="width:68px;">کارمزد (٪)</th>
+            <th style="width:120px;">جمع با کارمزد (${escapeHtml(cur)})</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${financialCbsList
+            .map((r) => {
+              const direct = Number(r.directCostAmount ?? r.estimatedCeiling ?? r.allocatedAmount ?? 0);
+              const cpFeeInfo = resolveCostPlusNodeFeeInfo(
+                {
+                  code: r.cbsCode,
+                  title: r.description,
+                  costCategory: r.costCategory,
+                  costPlusFeePercent: r.costPlusFeePercent,
+                  isFeeExempt: r.isFeeExempt,
+                },
+                p,
+                r,
+                direct,
+              );
+              const feePct = cpFeeInfo.feePercent;
+              const withFee = Number(r.allocatedAmountWithFee ?? cpFeeInfo.totalWithFee);
+              return `
+            <tr>
+              <td class="center-cell mono-code">${escapeHtml(r.cbsCode || '—')}</td>
+              <td class="center-cell">${escapeHtml(r.costCategory || cpFeeInfo.costCategory || '—')}</td>
+              <td class="desc-cell strong">${escapeHtml(r.description || '—')}${cpFeeInfo.isFeeExempt ? ' (معاف از کارمزد)' : ''}</td>
+              <td class="num-cell">${direct.toLocaleString('fa-IR')}</td>
+              <td class="center-cell">${cpFeeInfo.isFeeExempt ? 'معاف (۰٪)' : `${feePct}٪`}</td>
+              <td class="num-cell strong">${withFee.toLocaleString('fa-IR')}</td>
+            </tr>
+          `;
+            })
+            .join('')}
+          ${
+            fixedMonthlyTotal > 0
+              ? `
+            <tr style="background:#fffbeb;">
+              <td class="center-cell mono-code">FIXED-FEE</td>
+              <td class="center-cell">حق‌الزحمه ثابت</td>
+              <td class="desc-cell strong">جمع حق‌الزحمه ثابت ماهانه (${cpFixedMonthly.toLocaleString('fa-IR')} ${escapeHtml(cur)} × ${durationMonthsApprox.toLocaleString('fa-IR')} ماه)</td>
+              <td class="num-cell">۰</td>
+              <td class="center-cell">ثابت</td>
+              <td class="num-cell strong">${fixedMonthlyTotal.toLocaleString('fa-IR')}</td>
+            </tr>`
+              : ''
+          }
+          ${
+            financialCbsList.length === 0
+              ? '<tr><td colspan="6" class="center-cell">فاقد بخش بودجه مدیریت پیمان ثبت‌شده</td></tr>'
+              : `
+            <tr style="background:#f1f5f9;font-weight:900;">
+              <td colspan="3" class="desc-cell strong">جمع کل برآورد مدیریت پیمان (هزینه مستقیم + حق‌الزحمه مدیریت)</td>
+              <td class="num-cell strong">${cpDirectSum.toLocaleString('fa-IR')}</td>
+              <td class="center-cell strong">${(cpWithFeeSum + fixedMonthlyTotal - cpDirectSum).toLocaleString('fa-IR')}</td>
+              <td class="num-cell strong">${(cpWithFeeSum + fixedMonthlyTotal).toLocaleString('fa-IR')}</td>
+            </tr>`
+          }
+        </tbody>
+      </table>
+    </section>
+    ${optionalWbsScheduleSubSectionHtml}`;
+          })()
+        : `
     <section class="block-gap">
       <div class="section-bar">۳. ساختار شکست کار و زمان‌بندی مبنا (${wbsList.length.toLocaleString('fa-IR')} ردیف)</div>
       <table class="formal-table compact-table">
@@ -2529,6 +2812,8 @@ export const buildContractDatasheetReportParts = (
     </section>
 
     ${cbsTermsSectionHtml}
+    ${lumpSumTermsSectionHtml}
+    ${costPlusTermsSectionHtml}
     ${breakdownSectionHtml}
 
     <section class="keep-together block-gap">
@@ -2817,6 +3102,7 @@ export const buildOriginModuleSingleDocumentParts = (
         const minutes = readJsonArray<ProjectMinute>('hamyar_minutes');
         const metres = readJsonArray<MetreRow>('hamyar_metres');
         const estimates = readJsonArray<EstimateItem>('hamyar_estimates');
+        const variations = readJsonArray<VariationOrder>('hamyar_variations');
         const cbsNodes = readJsonArray<any>('hamyar_cbs_nodes');
         const calc = buildProjectCalculators(project, projectId, estimates, cbsNodes);
 
@@ -2843,6 +3129,7 @@ export const buildOriginModuleSingleDocumentParts = (
           minutes,
           metres,
           estimates: calc.projEstimates,
+          variations,
           cbsNodes: calc.projCbsNodes,
           config: adjConfig,
           getRowEffectivePrice: calc.getRowEffectivePrice,

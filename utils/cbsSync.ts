@@ -1,5 +1,247 @@
 import { Project, CbsMappingItem, CbsRevision } from '../types';
-import { getTodayShamsi, addDaysToShamsiDate } from './dateUtils';
+import { getTodayShamsi, addDaysToShamsiDate, calculateShamsiDayDiff } from './dateUtils';
+
+export interface CostPlusNodeFeeInfo {
+  isFeeExempt: boolean;
+  feePercent: number;
+  costCategory?: string;
+  directCost: number;
+  feeAmount: number;
+  totalWithFee: number;
+}
+
+export interface CostPlusBaselineSummary {
+  directCostTotal: number;
+  variableFeeTotal: number;
+  fixedMonthlyFeeAmount: number;
+  fixedMonthlyFeeMonths: number;
+  fixedMonthlyFeeTotal: number;
+  totalManagementFee: number;
+  totalCommitmentWithFee: number;
+  effectiveFeePercent: number;
+  baseFeePercent: number;
+  exemptNodesCount: number;
+  feeModel: 'FIXED_PERCENT' | 'TIERED_BY_CATEGORY' | 'FIXED_FEE_PLUS_PERCENT';
+  rawGmpCeiling: number;
+  gmpCeiling: number;
+  gmpHeadroom: number;
+  gmpUtilizationPct: number;
+  deductionsOnFeeOnly: boolean;
+}
+
+export const resolveCostPlusNodeFeeInfo = (
+  node: any,
+  project?: Project,
+  mappingRow?: Partial<CbsMappingItem> | null,
+  overrideDirectBudget?: number
+): CostPlusNodeFeeInfo => {
+  const directCost = Math.max(
+    0,
+    Math.round(
+      overrideDirectBudget !== undefined
+        ? Number(overrideDirectBudget || 0)
+        : Number(node?.budget ?? node?.directCostAmount ?? mappingRow?.directCostAmount ?? mappingRow?.allocatedAmount ?? 0)
+    )
+  );
+  const costCategory = node?.costCategory || mappingRow?.costCategory || undefined;
+  const isFeeExempt = Boolean(node?.isFeeExempt || mappingRow?.isFeeExempt);
+  const terms = (project as any)?.costPlusTerms || {};
+  const baseFee = Math.max(
+    0,
+    Number(terms.baseManagementFeePercent ?? terms.managementFeePercent ?? 0)
+  );
+
+  let feePercent = 0;
+  if (isFeeExempt) {
+    feePercent = 0;
+  } else if (
+    node?.costPlusFeePercent !== undefined &&
+    node?.costPlusFeePercent !== null &&
+    Number.isFinite(Number(node.costPlusFeePercent))
+  ) {
+    feePercent = Math.max(0, Number(node.costPlusFeePercent));
+  } else if (
+    mappingRow?.costPlusFeePercent !== undefined &&
+    mappingRow?.costPlusFeePercent !== null &&
+    Number.isFinite(Number(mappingRow.costPlusFeePercent))
+  ) {
+    feePercent = Math.max(0, Number(mappingRow.costPlusFeePercent));
+  } else if (terms.feeModel === 'TIERED_BY_CATEGORY') {
+    const cat = String(costCategory || '');
+    const catUpper = cat.toUpperCase();
+    if (cat.includes('ماشین') || cat.includes('تجهیز کارگاه') || catUpper.includes('MACHINERY')) {
+      feePercent = Math.max(0, Number(terms.machineryEquipmentFeePercent ?? baseFee));
+    } else if (cat.includes('مصالح') || cat.includes('تجهیزات') || catUpper.includes('MATERIAL') || catUpper.includes('EQUIPMENT')) {
+      feePercent = Math.max(0, Number(terms.materialsFeePercent ?? baseFee));
+    } else {
+      feePercent = Math.max(0, Number(terms.laborSubcontractorFeePercent ?? baseFee));
+    }
+  } else {
+    feePercent = baseFee;
+  }
+
+  const feeAmount = isFeeExempt ? 0 : Math.round((directCost * feePercent) / 100);
+  return {
+    isFeeExempt,
+    feePercent,
+    costCategory,
+    directCost,
+    feeAmount,
+    totalWithFee: directCost + feeAmount,
+  };
+};
+
+export const isGmpCeilingAmendmentRevision = (rev: any): boolean => {
+  if (!rev || typeof rev !== 'object' || rev.isArchived === true) return false;
+  const st = String(rev.status || 'APPROVED').trim().toUpperCase();
+  if (st !== 'APPROVED' && st !== 'APPROVED_BY_EMPLOYER' && st !== 'FINAL_APPROVED') return false;
+  const rType = String(rev.type || '').trim().toUpperCase();
+  if (rType === 'PRICE_ADJUSTMENT' || rType === 'TIME_EXTENSION') return false;
+  if (
+    rev.gmpCeilingDelta !== undefined &&
+    rev.gmpCeilingDelta !== null &&
+    Number.isFinite(Number(rev.gmpCeilingDelta))
+  ) {
+    return true;
+  }
+  const voType = String(rev.variationType || '').trim().toUpperCase();
+  if (voType === 'CEILING_AMENDMENT') return true;
+  if (String(rev.sourceOrigin || '').trim().toUpperCase() === 'TECHNICAL_OFFICE_VARIATION') {
+    return false;
+  }
+  return rType === 'AMENDMENT';
+};
+
+export const computeApprovedGmpAmendmentDelta = (
+  project?: Partial<Project> | null,
+  revisionsOverride?: any[]
+): number => {
+  const revs = Array.isArray(revisionsOverride)
+    ? revisionsOverride
+    : Array.isArray((project as any)?.revisions)
+      ? ((project as any).revisions as any[])
+      : [];
+  let sum = 0;
+  for (const rev of revs) {
+    if (!isGmpCeilingAmendmentRevision(rev)) continue;
+    const rawDelta =
+      rev.gmpCeilingDelta !== undefined &&
+      rev.gmpCeilingDelta !== null &&
+      Number.isFinite(Number(rev.gmpCeilingDelta))
+        ? Number(rev.gmpCeilingDelta)
+        : Number(rev.amountDifference || 0);
+    if (Number.isFinite(rawDelta)) {
+      sum += rawDelta;
+    }
+  }
+  return Math.round(sum);
+};
+
+export const resolveEffectiveGmpCeiling = (
+  project?: Partial<Project> | null,
+  revisionsOverride?: any[]
+): number => {
+  const terms = (project as any)?.costPlusTerms || {};
+  const rawGmpCeiling = Math.max(
+    0,
+    Math.round(Number(terms.gmpCeiling || terms.gmpAmount || terms.maxBudgetCeiling || 0))
+  );
+  if (rawGmpCeiling <= 0) return 0;
+  const gmpDelta = computeApprovedGmpAmendmentDelta(project, revisionsOverride);
+  return Math.max(0, Math.round(rawGmpCeiling + gmpDelta));
+};
+
+export const computeCostPlusBaselineSummary = (
+  leafNodes: any[],
+  project?: Project,
+  gmpAmendmentDelta?: number,
+  getDirectBudget?: (node: any) => number
+): CostPlusBaselineSummary => {
+  const terms = (project as any)?.costPlusTerms || {};
+  const feeModel: 'FIXED_PERCENT' | 'TIERED_BY_CATEGORY' | 'FIXED_FEE_PLUS_PERCENT' =
+    terms.feeModel === 'TIERED_BY_CATEGORY' || terms.feeModel === 'FIXED_FEE_PLUS_PERCENT'
+      ? terms.feeModel
+      : 'FIXED_PERCENT';
+  const baseFeePercent = Math.max(
+    0,
+    Number(terms.baseManagementFeePercent ?? terms.managementFeePercent ?? 0)
+  );
+  const fixedMonthlyFeeAmount = Math.max(0, Number(terms.fixedMonthlyFeeAmount || 0));
+  const rawDays =
+    project?.startDate && project?.endDate
+      ? calculateShamsiDayDiff(project.startDate, project.endDate)
+      : 0;
+  const fixedMonthlyFeeMonths =
+    feeModel === 'FIXED_FEE_PLUS_PERCENT' && fixedMonthlyFeeAmount > 0
+      ? Math.max(1, Math.round((rawDays > 0 ? rawDays : 365) / 30))
+      : 0;
+  const fixedMonthlyFeeTotal =
+    feeModel === 'FIXED_FEE_PLUS_PERCENT' && fixedMonthlyFeeAmount > 0
+      ? Math.round(fixedMonthlyFeeAmount * fixedMonthlyFeeMonths)
+      : 0;
+
+  const mappingByCode = new Map<string, CbsMappingItem>();
+  (project?.cbsMapping || []).forEach((m) => {
+    const k = normalizeCbsCode(m.cbsCode);
+    if (k && !mappingByCode.has(k)) mappingByCode.set(k, m);
+  });
+  (project?.wbsScheduleMapping || []).forEach((m) => {
+    const k = normalizeCbsCode(m.cbsCode);
+    if (k && !mappingByCode.has(k)) mappingByCode.set(k, m);
+  });
+
+  let directCostTotal = 0;
+  let variableFeeTotal = 0;
+  let exemptNodesCount = 0;
+
+  (Array.isArray(leafNodes) ? leafNodes : []).forEach((n) => {
+    const normCode = normalizeCbsCode(n?.code);
+    const mapRow = normCode ? mappingByCode.get(normCode) : undefined;
+    const directOverride = getDirectBudget ? getDirectBudget(n) : undefined;
+    const info = resolveCostPlusNodeFeeInfo(n, project, mapRow, directOverride);
+    directCostTotal += info.directCost;
+    variableFeeTotal += info.feeAmount;
+    if (info.isFeeExempt) exemptNodesCount += 1;
+  });
+
+  const totalManagementFee = variableFeeTotal + fixedMonthlyFeeTotal;
+  const totalCommitmentWithFee = directCostTotal + totalManagementFee;
+  const effectiveFeePercent =
+    directCostTotal > 0 ? Number(((totalManagementFee / directCostTotal) * 100).toFixed(2)) : baseFeePercent;
+
+  const rawGmpCeiling = Math.max(
+    0,
+    Math.round(Number(terms.gmpCeiling || terms.gmpAmount || terms.maxBudgetCeiling || 0))
+  );
+  const resolvedGmpDelta =
+    gmpAmendmentDelta !== undefined && Number.isFinite(Number(gmpAmendmentDelta))
+      ? Math.round(Number(gmpAmendmentDelta))
+      : computeApprovedGmpAmendmentDelta(project);
+  const gmpCeiling =
+    rawGmpCeiling > 0 ? Math.max(0, Math.round(rawGmpCeiling + resolvedGmpDelta)) : 0;
+  const gmpHeadroom = gmpCeiling > 0 ? gmpCeiling - totalCommitmentWithFee : 0;
+  const gmpUtilizationPct =
+    gmpCeiling > 0 ? Number(((totalCommitmentWithFee / gmpCeiling) * 100).toFixed(1)) : 0;
+
+  return {
+    directCostTotal,
+    variableFeeTotal,
+    fixedMonthlyFeeAmount,
+    fixedMonthlyFeeMonths,
+    fixedMonthlyFeeTotal,
+    totalManagementFee,
+    totalCommitmentWithFee,
+    effectiveFeePercent,
+    baseFeePercent,
+    exemptNodesCount,
+    feeModel,
+    rawGmpCeiling,
+    gmpCeiling,
+    gmpHeadroom,
+    gmpUtilizationPct,
+    deductionsOnFeeOnly: Boolean(terms.deductionsOnFeeOnly),
+  };
+};
 
 export const normalizeDigits = (val: string): string =>
   String(val || '')
@@ -261,11 +503,14 @@ export const syncProjectMappingToCbsNodes = (
   const projectExisting = existingAll.filter((n) => String(n.projectId).trim() === projId);
   const otherNodes = existingAll.filter((n) => String(n.projectId).trim() !== projId);
 
-  const isCbsContract = project.contractType === 'CBS';
+  const normType = String(project.contractType || '').trim().toUpperCase();
+  const isBreakdownContract =
+    normType === 'CBS' || normType === 'LUMP_SUM' || normType === 'COST_PLUS';
+  const isCostPlusContract = normType === 'COST_PLUS';
   const effectiveMapping: CbsMappingItem[] =
     options?.overrideMapping && options.overrideMapping.length > 0
       ? options.overrideMapping
-      : isCbsContract && project.cbsMapping && project.cbsMapping.length > 0
+      : isBreakdownContract && project.cbsMapping && project.cbsMapping.length > 0
       ? project.cbsMapping
       : project.wbsScheduleMapping && project.wbsScheduleMapping.length > 0
       ? project.wbsScheduleMapping
@@ -281,32 +526,95 @@ export const syncProjectMappingToCbsNodes = (
       pl.title?.includes('ساختار')
   );
 
+  const resolveCostPlusDirectBudget = (w: any, feePct: number): number => {
+    if (!isCostPlusContract) return Number(w.allocatedAmount ?? w.price ?? 0);
+    if (w.directCostAmount !== undefined && Number.isFinite(Number(w.directCostAmount))) {
+      return Math.max(0, Math.round(Number(w.directCostAmount)));
+    }
+    if (w.estimatedCeiling !== undefined && Number.isFinite(Number(w.estimatedCeiling))) {
+      return Math.max(0, Math.round(Number(w.estimatedCeiling)));
+    }
+    if (w.costPlusBudgetMode === 'DIRECT_COST') {
+      return Math.max(0, Math.round(Number(w.allocatedAmount ?? w.price ?? 0)));
+    }
+    const rawAmt = Math.max(0, Number(w.allocatedAmount ?? w.price ?? 0));
+    if (w.costPlusBudgetMode === 'FEE_INCLUSIVE' && feePct > 0 && rawAmt > 0) {
+      return Math.round(rawAmt / (1 + feePct / 100));
+    }
+    return Math.round(rawAmt);
+  };
+
+  const defaultFee = Number(
+    (project as any)?.costPlusTerms?.baseManagementFeePercent ??
+      (project as any)?.costPlusTerms?.managementFeePercent ??
+      0
+  );
+
+  const resolveItemFeePct = (w: any): number => {
+    if (w.isFeeExempt) return 0;
+    if (w.costPlusFeePercent !== undefined && Number.isFinite(Number(w.costPlusFeePercent))) {
+      return Math.max(0, Number(w.costPlusFeePercent));
+    }
+    const terms = (project as any)?.costPlusTerms;
+    if (isCostPlusContract && terms?.feeModel === 'TIERED_BY_CATEGORY') {
+      const cat = String(w.costCategory || '');
+      if (cat.includes('ماشین') || cat.includes('تجهیز کارگاه')) {
+        return Math.max(0, Number(terms.machineryEquipmentFeePercent ?? 0));
+      }
+      if (cat.includes('مصالح') || cat.includes('تجهیزات')) {
+        return Math.max(0, Number(terms.materialsFeePercent ?? 0));
+      }
+      return Math.max(0, Number(terms.laborSubcontractorFeePercent ?? 0));
+    }
+    return Math.max(0, defaultFee);
+  };
+
   const sourceItems =
     effectiveMapping.length > 0
-      ? effectiveMapping.map((w) => ({
-          code: normalizeCbsCode(w.cbsCode),
-          description: w.description || `فعالیت ${w.cbsCode}`,
-          unit: w.unit || 'پروژه',
-          quantity: Number(w.quantity !== undefined ? w.quantity : 1) || 1,
-          weightPercent: Number(w.weightPercent || 0),
-          budget: Number(w.allocatedAmount || 0),
-          unitPrice: Number(w.unitPrice || 0),
-          milestoneCondition: w.milestoneCondition,
-          costPlusFeePercent: w.costPlusFeePercent,
-          costCategory: w.costCategory,
-        }))
-      : (cbsPl?.items || []).map((it: any) => ({
-          code: normalizeCbsCode(it.code),
-          description: it.description || `فعالیت ${it.code}`,
-          unit: it.unit || 'پروژه',
-          quantity: Number(it.quantity !== undefined ? it.quantity : 1) || 1,
-          weightPercent: Number(it.weightPercent || 0),
-          budget: Number(it.price || 0),
-          unitPrice: Number(it.unitPrice || 0),
-          milestoneCondition: it.milestoneCondition,
-          costPlusFeePercent: it.costPlusFeePercent,
-          costCategory: it.costCategory,
-        }));
+      ? effectiveMapping.map((w) => {
+          const isExempt = Boolean(w.isFeeExempt);
+          const feePct = isCostPlusContract ? resolveItemFeePct(w) : w.costPlusFeePercent;
+          const directBudget = resolveCostPlusDirectBudget(w, Number(feePct || 0));
+          return {
+            code: normalizeCbsCode(w.cbsCode),
+            wbsCode: w.wbsCode ? String(w.wbsCode).trim() : undefined,
+            targetDate: w.targetDate || w.baselineEndDate,
+            description: w.description || (w as any).title || `فعالیت ${w.cbsCode}`,
+            unit: w.unit || 'پروژه',
+            quantity: Number(w.quantity !== undefined ? w.quantity : 1) || 1,
+            weightPercent: Number(w.financialWeightPercent ?? w.weightPercent ?? 0),
+            budget: directBudget,
+            unitPrice: isCostPlusContract ? directBudget : Number(w.unitPrice || 0),
+            milestoneCondition: w.milestoneCondition,
+            costPlusFeePercent: feePct,
+            isFeeExempt: isExempt,
+            directCostAmount: isCostPlusContract ? directBudget : undefined,
+            costPlusBudgetMode: isCostPlusContract ? ('DIRECT_COST' as const) : undefined,
+            costCategory: w.costCategory,
+          };
+        })
+      : (cbsPl?.items || []).map((it: any) => {
+          const isExempt = Boolean(it.isFeeExempt);
+          const feePct = isCostPlusContract ? resolveItemFeePct(it) : it.costPlusFeePercent;
+          const directBudget = resolveCostPlusDirectBudget(it, Number(feePct || 0));
+          return {
+            code: normalizeCbsCode(it.code),
+            wbsCode: it.wbsCode ? String(it.wbsCode).trim() : undefined,
+            targetDate: it.targetDate,
+            description: it.description || it.title || `فعالیت ${it.code}`,
+            unit: it.unit || 'پروژه',
+            quantity: Number(it.quantity !== undefined ? it.quantity : 1) || 1,
+            weightPercent: Number(it.weightPercent || 0),
+            budget: directBudget,
+            unitPrice: isCostPlusContract ? directBudget : Number(it.unitPrice || 0),
+            milestoneCondition: it.milestoneCondition,
+            costPlusFeePercent: feePct,
+            isFeeExempt: isExempt,
+            directCostAmount: isCostPlusContract ? directBudget : undefined,
+            costPlusBudgetMode: isCostPlusContract ? ('DIRECT_COST' as const) : undefined,
+            costCategory: it.costCategory,
+          };
+        });
 
   if (sourceItems.length === 0) {
     return existingAll;
@@ -347,12 +655,6 @@ export const syncProjectMappingToCbsNodes = (
     }
   });
 
-  const defaultFee = Number(
-    (project as any)?.costPlusTerms?.baseManagementFeePercent ??
-      (project as any)?.costPlusTerms?.managementFeePercent ??
-      12
-  );
-
   const builtNodes = sortedItems.map((item, index) => {
     const existing = matchedExisting[index];
     const id = itemIds[index];
@@ -360,6 +662,11 @@ export const syncProjectMappingToCbsNodes = (
     const qty = item.quantity > 0 ? item.quantity : 1;
     const budget = item.budget || 0;
     const unitPrice = item.unitPrice > 0 ? item.unitPrice : qty > 0 ? Math.round(budget / qty) : budget;
+    const resolvedFeePct = item.isFeeExempt
+      ? 0
+      : item.costPlusFeePercent !== undefined
+        ? item.costPlusFeePercent
+        : existing?.costPlusFeePercent ?? defaultFee;
 
     if (existing) {
       return {
@@ -367,6 +674,8 @@ export const syncProjectMappingToCbsNodes = (
         id,
         projectId: projId,
         code: item.code,
+        wbsCode: item.wbsCode ?? existing.wbsCode,
+        targetDate: item.targetDate ?? existing.targetDate,
         title: item.description || existing.title,
         description: item.description || existing.description || '',
         parentId,
@@ -376,10 +685,10 @@ export const syncProjectMappingToCbsNodes = (
         quantity: qty,
         unitPrice,
         milestoneCondition: item.milestoneCondition ?? existing.milestoneCondition,
-        costPlusFeePercent:
-          item.costPlusFeePercent !== undefined
-            ? item.costPlusFeePercent
-            : existing.costPlusFeePercent ?? defaultFee,
+        isFeeExempt: item.isFeeExempt,
+        costPlusFeePercent: resolvedFeePct,
+        directCostAmount: item.directCostAmount ?? existing.directCostAmount,
+        costPlusBudgetMode: item.costPlusBudgetMode ?? existing.costPlusBudgetMode,
         costCategory: item.costCategory ?? existing.costCategory,
       };
     }
@@ -388,6 +697,8 @@ export const syncProjectMappingToCbsNodes = (
       id,
       projectId: projId,
       code: item.code,
+      wbsCode: item.wbsCode,
+      targetDate: item.targetDate,
       title: item.description || `فعالیت ${item.code}`,
       description: item.description || '',
       parentId,
@@ -401,8 +712,10 @@ export const syncProjectMappingToCbsNodes = (
       quantity: qty,
       unitPrice,
       milestoneCondition: item.milestoneCondition,
-      costPlusFeePercent:
-        item.costPlusFeePercent !== undefined ? item.costPlusFeePercent : defaultFee,
+      isFeeExempt: item.isFeeExempt,
+      costPlusFeePercent: resolvedFeePct,
+      directCostAmount: item.directCostAmount,
+      costPlusBudgetMode: item.costPlusBudgetMode,
       costCategory: item.costCategory,
       responsibleUser: options?.actorName || 'مدیر پروژه',
       notes: [],
@@ -454,6 +767,7 @@ export const syncCbsNodesToProjectAndPlanning = (
       directiveNumber?: string;
       description: string;
       netAmountDelta: number;
+      gmpCeilingDelta?: number;
       durationDifference?: number;
       remove?: boolean;
     };
@@ -487,11 +801,36 @@ export const syncCbsNodesToProjectAndPlanning = (
     const storedProjs = JSON.parse(localStorage.getItem('hamyar_projects') || '[]');
     let activeProjectObj: Project | undefined;
     let hasPreservedCustomSchedule = false;
+    if (Array.isArray(storedProjs)) {
+      activeProjectObj = storedProjs.find((p: any) => String(p.id).trim() === projId);
+    }
+    const isCostPlusProj = String(activeProjectObj?.contractType || '').trim().toUpperCase() === 'COST_PLUS';
+    const costPlusSummary = isCostPlusProj
+      ? computeCostPlusBaselineSummary(sourceNodes, activeProjectObj)
+      : null;
+    const effectiveContractTotalForBudget =
+      isCostPlusProj && costPlusSummary && costPlusSummary.totalCommitmentWithFee > 0
+        ? costPlusSummary.totalCommitmentWithFee
+        : totalContractBudget;
     const budgetByNormCode = new Map<string, number>();
+    const scheduleBudgetByNormCode = new Map<string, number>();
+    let scheduleTotalBudget = 0;
     sourceNodes.forEach((n) => {
       const nc = normalizeCbsCode(n.code);
-      if (nc) budgetByNormCode.set(nc, Number(n.budget || 0));
+      const directBgt = Number(n.budget || 0);
+      const feeInfo = isCostPlusProj
+        ? resolveCostPlusNodeFeeInfo(n, activeProjectObj, undefined, directBgt)
+        : null;
+      const schedBgt = isCostPlusProj && feeInfo ? feeInfo.totalWithFee : directBgt;
+      scheduleTotalBudget += schedBgt;
+      if (nc) {
+        budgetByNormCode.set(nc, directBgt);
+        scheduleBudgetByNormCode.set(nc, schedBgt);
+      }
     });
+    if (!isCostPlusProj || scheduleTotalBudget <= 0) {
+      scheduleTotalBudget = totalContractBudget;
+    }
 
     const proRateScheduleItemsByCbs = <T extends { allocatedAmount?: number; durationDays?: number; isSummary?: boolean; isSummaryTask?: boolean; activityType?: string }>(
       items: T[],
@@ -501,7 +840,7 @@ export const syncCbsNodesToProjectAndPlanning = (
       items.forEach((item, idx) => {
         if (item.isSummary || item.isSummaryTask || item.activityType === 'MILESTONE') return;
         const k = normalizeCbsCode(getCbsKey(item));
-        if (!k || !budgetByNormCode.has(k)) return;
+        if (!k || !scheduleBudgetByNormCode.has(k)) return;
         const arr = groupedIndices.get(k) || [];
         arr.push(idx);
         groupedIndices.set(k, arr);
@@ -509,7 +848,7 @@ export const syncCbsNodesToProjectAndPlanning = (
 
       const next = items.map((item) => ({ ...item }));
       groupedIndices.forEach((indices, cbsKey) => {
-        const targetBudget = budgetByNormCode.get(cbsKey) || 0;
+        const targetBudget = scheduleBudgetByNormCode.get(cbsKey) || 0;
         if (indices.length === 1) {
           next[indices[0]] = { ...next[indices[0]], allocatedAmount: targetBudget };
           return;
@@ -529,7 +868,6 @@ export const syncCbsNodesToProjectAndPlanning = (
     };
 
     if (Array.isArray(storedProjs)) {
-      activeProjectObj = storedProjs.find((p: any) => String(p.id).trim() === projId);
       const existingCbsMap = new Map<string, CbsMappingItem>();
       (activeProjectObj?.cbsMapping || activeProjectObj?.wbsScheduleMapping || []).forEach(
         (m: CbsMappingItem) => {
@@ -539,24 +877,45 @@ export const syncCbsNodesToProjectAndPlanning = (
 
       const newCbsMapping: CbsMappingItem[] = sourceNodes.map((n) => {
         const old = existingCbsMap.get(normalizeCbsCode(n.code));
+        const directBgt = Number(n.budget || 0);
+        const isExempt = Boolean(n.isFeeExempt ?? old?.isFeeExempt);
+        const feePct = isExempt
+          ? 0
+          : n.costPlusFeePercent !== undefined
+            ? Number(n.costPlusFeePercent)
+            : old?.costPlusFeePercent;
+        const amtWithFee = isCostPlusProj
+          ? Math.round(directBgt * (1 + Math.max(0, Number(feePct || 0)) / 100))
+          : old?.allocatedAmountWithFee;
         return {
           ...(old || {}),
           cbsCode: n.code,
+          wbsCode: n.wbsCode ?? old?.wbsCode,
+          targetDate: n.targetDate ?? old?.targetDate,
           description: n.title,
           unit: n.unit || old?.unit || 'پروژه',
           quantity: Number(n.quantity !== undefined ? n.quantity : old?.quantity ?? 1),
-          unitPrice: Number(n.unitPrice || n.budget || 0),
-          allocatedAmount: Number(n.budget || 0),
+          unitPrice: Number(n.unitPrice || directBgt || 0),
+          allocatedAmount: directBgt,
+          ...(isCostPlusProj
+            ? {
+                directCostAmount: directBgt,
+                estimatedCeiling: directBgt,
+                allocatedAmountWithFee: amtWithFee,
+                costPlusBudgetMode: 'DIRECT_COST' as const,
+                isFeeExempt: isExempt,
+              }
+            : {}),
           weightPercent: Number(n.weightPercent || 0),
           financialWeightPercent:
             totalContractBudget > 0
-              ? Number((((Number(n.budget) || 0) / totalContractBudget) * 100).toFixed(2))
+              ? Number(((directBgt / totalContractBudget) * 100).toFixed(2))
               : Number(n.weightPercent || 0),
           baselineStartDate: old?.baselineStartDate || activeProjectObj?.startDate || '1404/01/01',
-          baselineEndDate: old?.baselineEndDate || activeProjectObj?.endDate || '1404/12/29',
+          baselineEndDate: old?.baselineEndDate || n.targetDate || activeProjectObj?.endDate || '1404/12/29',
           durationDays: old?.durationDays || 90,
           milestoneCondition: n.milestoneCondition ?? old?.milestoneCondition,
-          costPlusFeePercent: n.costPlusFeePercent ?? old?.costPlusFeePercent,
+          costPlusFeePercent: feePct,
           costCategory: n.costCategory ?? old?.costCategory,
         };
       });
@@ -564,6 +923,10 @@ export const syncCbsNodesToProjectAndPlanning = (
       const existingSchedule = Array.isArray(activeProjectObj?.wbsScheduleMapping)
         ? activeProjectObj!.wbsScheduleMapping!
         : [];
+      const isBreakdownType =
+        activeProjectObj?.contractType === 'CBS' ||
+        activeProjectObj?.contractType === 'LUMP_SUM' ||
+        activeProjectObj?.contractType === 'COST_PLUS';
       hasPreservedCustomSchedule =
         existingSchedule.length > 0 &&
         (existingSchedule.some(
@@ -573,15 +936,15 @@ export const syncCbsNodesToProjectAndPlanning = (
             Boolean(row.predecessorCodes && String(row.predecessorCodes).trim()) ||
             (row.wbsCode && normalizeCbsCode(row.wbsCode) !== normalizeCbsCode(row.cbsCode))
         ) ||
-          (activeProjectObj?.contractType === 'CBS' && existingSchedule.length !== newCbsMapping.length));
+          (isBreakdownType && existingSchedule.length !== newCbsMapping.length));
 
       const nextScheduleMapping: CbsMappingItem[] = hasPreservedCustomSchedule
         ? proRateScheduleItemsByCbs(existingSchedule, (row) => row.cbsCode || row.linkedContractCode || '').map(
             (row) => ({
               ...row,
               financialWeightPercent:
-                totalContractBudget > 0 && Number(row.allocatedAmount || 0) > 0
-                  ? Number((((Number(row.allocatedAmount) || 0) / totalContractBudget) * 100).toFixed(2))
+                scheduleTotalBudget > 0 && Number(row.allocatedAmount || 0) > 0
+                  ? Number((((Number(row.allocatedAmount) || 0) / scheduleTotalBudget) * 100).toFixed(2))
                   : row.financialWeightPercent,
             })
           )
@@ -605,6 +968,11 @@ export const syncCbsNodesToProjectAndPlanning = (
             ? 'AMENDMENT'
             : 'SCOPE_CHANGE';
 
+        const isCeilingAmendment = voSync.variationType === 'CEILING_AMENDMENT';
+        const resolvedGmpDelta =
+          isCeilingAmendment
+            ? Math.round(Number((voSync as any).gmpCeilingDelta ?? voSync.netAmountDelta ?? 0))
+            : undefined;
         const revEntry = {
           id: `rev_vo_${voSync.variationId}`,
           version: `تغییر مقادیر شماره ${voSync.variationNumber || '۱'}`,
@@ -620,9 +988,17 @@ export const syncCbsNodesToProjectAndPlanning = (
           clauseRef:
             activeProjectObj?.contractType === 'CBS'
               ? 'تغییر محدوده و مقادیر پیمان EPC (ماده ۲۲ نشریه ۵۴۹۰)'
-              : 'تغییر مقادیر پیمان (ساختار شکست)',
+              : activeProjectObj?.contractType === 'LUMP_SUM'
+                ? 'تغییر کار و مقادیر پیمان سرجمع (بخشنامه ۶۴۰۵)'
+                : activeProjectObj?.contractType === 'COST_PLUS'
+                  ? isCeilingAmendment
+                    ? 'الحاقیه اصلاح سقف تضمین‌شده (GMP) مدیریت پیمان'
+                    : 'تغییر بودجه مراکز هزینه مدیریت پیمان (در چارچوب سقف GMP)'
+                  : 'تغییر مقادیر پیمان (ساختار شکست)',
           sourceVariationId: voSync.variationId,
           sourceOrigin: 'TECHNICAL_OFFICE_VARIATION' as const,
+          variationType: voSync.variationType || 'QUANTITY_CHANGE',
+          ...(resolvedGmpDelta !== undefined ? { gmpCeilingDelta: resolvedGmpDelta } : {}),
         };
         return { nextRevisions: [...filtered, revEntry], daysDelta: nextDays - prevDays };
       };
@@ -640,14 +1016,14 @@ export const syncCbsNodesToProjectAndPlanning = (
           const shouldUpdateInitialBudget =
             Boolean(options?.updateContractAmount) &&
             !options?.variationOrderSync &&
-            totalContractBudget > 0;
+            effectiveContractTotalForBudget > 0;
           return {
             ...p,
             wbsScheduleMapping: nextScheduleMapping,
             cbsMapping: newCbsMapping,
             ...(revResult.nextRevisions !== undefined ? { revisions: revResult.nextRevisions } : {}),
             ...(nextEndDate ? { endDate: nextEndDate } : {}),
-            ...(shouldUpdateInitialBudget ? { initialBudget: totalContractBudget } : {}),
+            ...(shouldUpdateInitialBudget ? { initialBudget: effectiveContractTotalForBudget } : {}),
           };
         }
         return p;
@@ -670,13 +1046,13 @@ export const syncCbsNodesToProjectAndPlanning = (
               const shouldUpdateInitialAmount =
                 Boolean(options?.updateContractAmount) &&
                 !options?.variationOrderSync &&
-                totalContractBudget > 0;
+                effectiveContractTotalForBudget > 0;
               return {
                 ...c,
                 cbsMapping: newCbsMapping,
                 ...(revResult.nextRevisions !== undefined ? { revisions: revResult.nextRevisions } : {}),
                 ...(nextCurrentEndDate ? { currentEndDate: nextCurrentEndDate } : {}),
-                ...(shouldUpdateInitialAmount ? { initialAmount: totalContractBudget } : {}),
+                ...(shouldUpdateInitialAmount ? { initialAmount: effectiveContractTotalForBudget } : {}),
               };
             }
             return c;
@@ -753,14 +1129,14 @@ export const syncCbsNodesToProjectAndPlanning = (
         nextActs.forEach((a: any, idx: number) => {
           if (a.isSummary || a.isSummaryTask || a.activityType === 'MILESTONE') return;
           const ck = resolveActCbsCode(a);
-          if (!ck || !budgetByNormCode.has(ck)) return;
+          if (!ck || !scheduleBudgetByNormCode.has(ck)) return;
           const list = indicesByCode.get(ck) || [];
           list.push(idx);
           indicesByCode.set(ck, list);
         });
 
         indicesByCode.forEach((indices, ck) => {
-          const targetBudget = budgetByNormCode.get(ck) || 0;
+          const targetBudget = scheduleBudgetByNormCode.get(ck) || 0;
           const prevGroupSum = prevGroupBudgetByCode.get(ck) || 0;
           if (indices.length === 1) {
             nextActs[indices[0]].allocatedAmount = targetBudget;
@@ -791,8 +1167,8 @@ export const syncCbsNodesToProjectAndPlanning = (
             ? rescaleActualProgress(Number(a.actualProgress || 0), prevAllocByIdx[i] || 0, nextAlloc)
             : Number(a.actualProgress || 0);
           const nextWt =
-            totalContractBudget > 0 && nextAlloc > 0
-              ? Number(((nextAlloc / totalContractBudget) * 100).toFixed(2))
+            scheduleTotalBudget > 0 && nextAlloc > 0
+              ? Number(((nextAlloc / scheduleTotalBudget) * 100).toFixed(2))
               : Number(a.weightPercent ?? a.financialWeightPercent ?? 0);
           return {
             ...a,
@@ -809,10 +1185,13 @@ export const syncCbsNodesToProjectAndPlanning = (
           leafNodesForPlan.forEach((n: any, idx: number) => {
             const ck = normalizeCbsCode(n.code);
             if (!ck || coveredCodes.has(ck)) return;
-            const alloc = Number(n.budget || 0);
+            const alloc = isCostPlusProj
+              ? (scheduleBudgetByNormCode.get(ck) ?? Number(n.budget || 0))
+              : Number(n.budget || 0);
+            const wtDenom = isCostPlusProj ? scheduleTotalBudget : totalContractBudget;
             const wt =
-              totalContractBudget > 0 && alloc > 0
-                ? Number(((alloc / totalContractBudget) * 100).toFixed(2))
+              wtDenom > 0 && alloc > 0
+                ? Number(((alloc / wtDenom) * 100).toFixed(2))
                 : Number(n.weightPercent || 0);
             syncedActs.push({
               id: `act_${projId}_vo_${ck}_${idx}`,
@@ -824,7 +1203,7 @@ export const syncCbsNodesToProjectAndPlanning = (
               weightPercent: wt,
               financialWeightPercent: wt,
               baselineStartDate: activeProjectObj?.startDate || todayShamsi,
-              baselineEndDate: activeProjectObj?.endDate || todayShamsi,
+              baselineEndDate: n.targetDate || activeProjectObj?.endDate || todayShamsi,
               durationDays: 90,
               plannedProgress: 0,
               actualProgress: 0,
@@ -849,7 +1228,10 @@ export const syncCbsNodesToProjectAndPlanning = (
         syncedActs = sourceNodes.map((n, idx) => {
           const key = normalizeCbsCode(n.code);
           const prevAct = prevProjActsMap.get(key);
-          const nextAlloc = Number(n.budget || 0);
+          const nextAlloc = isCostPlusProj
+            ? (scheduleBudgetByNormCode.get(key) ?? Number(n.budget || 0))
+            : Number(n.budget || 0);
+          const wtDenom = isCostPlusProj ? scheduleTotalBudget : totalContractBudget;
           const prevAlloc = Number(prevAct?.allocatedAmount || 0);
           const scaledActual = options?.variationOrderSync
             ? rescaleActualProgress(Number(prevAct?.actualProgress || 0), prevAlloc, nextAlloc)
@@ -863,13 +1245,13 @@ export const syncCbsNodesToProjectAndPlanning = (
             cbsNodeId: n.code,
             weightPercent: Number(n.weightPercent || 0),
             financialWeightPercent:
-              totalContractBudget > 0
-                ? Number(((nextAlloc / totalContractBudget) * 100).toFixed(2))
+              wtDenom > 0
+                ? Number(((nextAlloc / wtDenom) * 100).toFixed(2))
                 : Number(n.weightPercent || 0),
             baselineStartDate:
               prevAct?.baselineStartDate || activeProjectObj?.startDate || '1404/01/01',
             baselineEndDate:
-              prevAct?.baselineEndDate || activeProjectObj?.endDate || '1404/12/29',
+              prevAct?.baselineEndDate || n.targetDate || activeProjectObj?.endDate || '1404/12/29',
             durationDays: prevAct?.durationDays || 90,
             plannedProgress: prevAct?.plannedProgress || 0,
             actualProgress: scaledActual,

@@ -15,6 +15,7 @@ import {
   QCInspection,
   QCLabTest,
 } from '../src/types/qc';
+import { normalizeCbsCode, resolveCostPlusNodeFeeInfo } from '../utils/cbsSync';
 
 /**
  * Normalize Persian/Arabic digits and trim whitespace for consistent code/number comparisons.
@@ -59,6 +60,11 @@ export interface BreakdownWorkPackage {
   chapterCode: string;
   isPercentBased: boolean;
   costPlusFeePercent?: number;
+  isFeeExempt?: boolean;
+  costCategory?: string;
+  milestoneCondition?: string;
+  targetDate?: string;
+  wbsCode?: string;
 }
 
 export const buildBreakdownWorkPackages = (params: {
@@ -71,6 +77,18 @@ export const buildBreakdownWorkPackages = (params: {
   if (!projectId || (project && !isBreakdownProjectType(project))) return [];
 
   const contractBudget = Number(project?.initialBudget || 0);
+  const isCostPlusContract = String(project?.contractType || '').trim().toUpperCase() === 'COST_PLUS';
+
+  const mappingByCode = new Map<string, any>();
+  (project?.cbsMapping || []).forEach((m: any) => {
+    const k = normalizeCbsCode(m?.cbsCode || m?.wbsCode);
+    if (k && !mappingByCode.has(k)) mappingByCode.set(k, m);
+  });
+  (project?.wbsScheduleMapping || []).forEach((m: any) => {
+    const k = normalizeCbsCode(m?.cbsCode || m?.wbsCode);
+    if (k && !mappingByCode.has(k)) mappingByCode.set(k, m);
+  });
+
   const projNodes = (Array.isArray(cbsNodes) ? cbsNodes : []).filter(
     (n) =>
       n &&
@@ -90,8 +108,14 @@ export const buildBreakdownWorkPackages = (params: {
     budget?: number;
     weightPercent?: number;
     costPlusFeePercent?: number;
+    isFeeExempt?: boolean;
+    costCategory?: string;
+    milestoneCondition?: string;
+    targetDate?: string;
+    wbsCode?: string;
   }): BreakdownWorkPackage => {
     const code = String(rawNode.code || '').trim();
+    const mapRow = mappingByCode.get(normalizeCbsCode(code));
     const rawUnit = String(rawNode.unit || '').trim();
     const rawQty = Number(rawNode.quantity ?? 0);
     const rawUP = Number(rawNode.unitPrice ?? 0);
@@ -153,6 +177,10 @@ export const buildBreakdownWorkPackages = (params: {
         : firstSeg.substring(0, 2)
       : '01';
 
+    const feeInfo = isCostPlusContract
+      ? resolveCostPlusNodeFeeInfo(rawNode, project || undefined, mapRow, rawBudget)
+      : null;
+
     return {
       id: String(rawNode.id || `cbs_${code}`),
       code,
@@ -168,7 +196,16 @@ export const buildBreakdownWorkPackages = (params: {
       weightPercent,
       chapterCode,
       isPercentBased: isExplicitPercentUnit,
-      costPlusFeePercent: rawNode.costPlusFeePercent,
+      costPlusFeePercent: isCostPlusContract
+        ? feeInfo?.feePercent ?? 0
+        : rawNode.costPlusFeePercent,
+      isFeeExempt: isCostPlusContract
+        ? Boolean(feeInfo?.isFeeExempt)
+        : Boolean(rawNode.isFeeExempt ?? mapRow?.isFeeExempt),
+      costCategory: rawNode.costCategory || mapRow?.costCategory || feeInfo?.costCategory,
+      milestoneCondition: rawNode.milestoneCondition || mapRow?.milestoneCondition,
+      targetDate: rawNode.targetDate || mapRow?.targetDate || mapRow?.baselineEndDate,
+      wbsCode: rawNode.wbsCode || mapRow?.wbsCode,
     };
   };
 
@@ -199,12 +236,23 @@ export const buildBreakdownWorkPackages = (params: {
           budget: n.budget ?? n.totalPrice,
           weightPercent: n.weightPercent,
           costPlusFeePercent: n.costPlusFeePercent,
+          isFeeExempt: n.isFeeExempt,
+          costCategory: n.costCategory,
+          milestoneCondition: n.milestoneCondition,
+          targetDate: n.targetDate,
+          wbsCode: n.wbsCode,
         }),
       )
       .sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }));
   }
 
-  const wbsRows = project?.wbsScheduleMapping || project?.cbsMapping || [];
+  // Prefer cbsMapping over wbsScheduleMapping for breakdown contracts (consistent with utils/cbsSync.ts)
+  const wbsRows =
+    (project?.cbsMapping && project.cbsMapping.length > 0 ? project.cbsMapping : null) ||
+    (project?.wbsScheduleMapping && project.wbsScheduleMapping.length > 0
+      ? project.wbsScheduleMapping
+      : null) ||
+    [];
   if (wbsRows.length > 0) {
     const leafWbs = wbsRows.filter((row: any) => {
       const code = String(row.cbsCode || row.wbsCode || '').trim();
@@ -220,13 +268,20 @@ export const buildBreakdownWorkPackages = (params: {
         buildPackageItem({
           id: row.id || `wbs_${idx}`,
           code: String(row.cbsCode || row.wbsCode || `${idx + 1}`),
-          title: String(row.cbsTitle || row.wbsTitle || row.title || `ردیف ${idx + 1}`),
+          title: String(
+            row.description || row.cbsTitle || row.wbsTitle || row.title || `ردیف ${idx + 1}`,
+          ),
           unit: row.unit,
           quantity: row.quantity ?? row.estimatedQuantity,
           unitPrice: row.unitPrice,
-          budget: row.allocatedAmount ?? row.budget,
-          weightPercent: row.weightPercent,
+          budget: row.directCostAmount ?? row.allocatedAmount ?? row.budget,
+          weightPercent: row.financialWeightPercent ?? row.weightPercent,
           costPlusFeePercent: row.costPlusFeePercent,
+          isFeeExempt: row.isFeeExempt,
+          costCategory: row.costCategory,
+          milestoneCondition: row.milestoneCondition,
+          targetDate: row.targetDate || row.baselineEndDate,
+          wbsCode: row.wbsCode,
         }),
       )
       .sort((a, b) => a.code.localeCompare(b.code, undefined, { numeric: true }));
@@ -1066,83 +1121,112 @@ export interface ParsedRizMetrehExcelResult {
 export const downloadRizMetrehSampleExcel = (
   projectName?: string,
   isBreakdownContract?: boolean,
+  contractType?: string,
 ): void => {
   const wb = XLSX.utils.book_new();
-  const data = isBreakdownContract
+  const normContractType = String(contractType || '').toUpperCase();
+  const isLumpSum = isBreakdownContract && normContractType === 'LUMP_SUM';
+  const isCostPlus = isBreakdownContract && normContractType === 'COST_PLUS';
+
+  const data = isLumpSum
     ? [
         [
-          'کد بسته کاری (CBS)',
-          'شرح عملیات / توضیح موضعی',
+          'کد مرحله پرداخت (CBS)',
+          'شرح مرحله / مایلستون اجرایی',
           'واحد',
-          'مقدار / درصد پیشرفت',
-          'محل / جبهه کاری',
+          'درصد پیشرفت / مقدار',
+          'شماره صورت‌جلسه تحویل / موقعیت',
         ],
-        ['1.1', 'تکمیل فونداسیون بلوک A', 'درصد', 15, 'بلوک A - تراز زیرزمین'],
-        ['1.2', 'اجرای ستون‌های طبقه همکف', 'مترمکعب', 42.5, 'محور A تا D'],
+        ['1.1', 'تکمیل فونداسیون و تحویل گیت مرحله اول', 'درصد', 25, 'بلوک A - تایید آزمایش مقاومت بتن'],
+        ['1.2', 'اجرای اسکلت طبقه همکف مطابق نقشه مصوب', 'درصد', 15, 'محور A تا D - تحویل مرحله‌ای'],
       ]
-    : [
-        [
-          'کد آیتم',
-          'شرح آیتم / توضیح موضعی',
-          'واحد',
-          'تعداد',
-          'طول',
-          'عرض',
-          'ارتفاع',
-          'ضریب',
-          'کسورات (بله/خیر)',
-          'مقدار دستی',
-          'بهای واحد (ریال)',
-          'شرح جزئی / محل',
-        ],
-        [
-          '010101',
-          'گودبرداری در زمین‌های دج با ماشین‌آلات',
-          'مترمکعب',
-          1,
-          25,
-          12,
-          2.4,
-          1,
-          'خیر',
-          '',
-          '',
-          'ضلع شمالی محور 1-4',
-        ],
-        [
-          '010101',
-          'کسر رمپ ورودی از حجم گودبرداری',
-          'مترمکعب',
-          1,
-          8,
-          3.5,
-          1.2,
-          1,
-          'بله',
-          '',
-          '',
-          'رمپ ضلع شرقی',
-        ],
-        [
-          '080102',
-          'بتن‌ریزی فونداسیون با بتن آماده C25',
-          'مترمکعب',
-          4,
-          6,
-          2.5,
-          0.6,
-          1,
-          'خیر',
-          '',
-          '',
-          'شالوده محور B',
-        ],
-      ];
+    : isCostPlus
+      ? [
+          [
+            'کد سرفصل هزینه (CBS)',
+            'شرح هزینه مستقیم قابل بازپرداخت',
+            'واحد',
+            'درصد هزینه / مقدار',
+            'شماره فاکتور / سند مثبته و موقعیت',
+          ],
+          ['2.1', 'خرید مصالح مصرفی کارگاه طبق فاکتور مثبته', 'درصد', 10, 'فاکتور شماره ۱۴۰۴-۲۰۸ - انبار کارگاه'],
+          ['2.2', 'دستمزد اکیپ اجرایی و پیمانکار جزء دوره', 'درصد', 15, 'صورت‌حساب شماره ۱۴۰۴-۳۱۲ - جبهه شمالی'],
+        ]
+      : isBreakdownContract
+        ? [
+            [
+              'کد بسته کاری (CBS)',
+              'شرح عملیات / توضیح موضعی',
+              'واحد',
+              'مقدار / درصد پیشرفت',
+              'محل / جبهه کاری',
+            ],
+            ['1.1', 'تکمیل فونداسیون بلوک A', 'درصد', 15, 'بلوک A - تراز زیرزمین'],
+            ['1.2', 'اجرای ستون‌های طبقه همکف', 'مترمکعب', 42.5, 'محور A تا D'],
+          ]
+        : [
+            [
+              'کد آیتم',
+              'شرح آیتم / توضیح موضعی',
+              'واحد',
+              'تعداد',
+              'طول',
+              'عرض',
+              'ارتفاع',
+              'ضریب',
+              'کسورات (بله/خیر)',
+              'مقدار دستی',
+              'بهای واحد (ریال)',
+              'شرح جزئی / محل',
+            ],
+            [
+              '010101',
+              'گودبرداری در زمین‌های دج با ماشین‌آلات',
+              'مترمکعب',
+              1,
+              25,
+              12,
+              2.4,
+              1,
+              'خیر',
+              '',
+              '',
+              'ضلع شمالی محور 1-4',
+            ],
+            [
+              '010101',
+              'کسر رمپ ورودی از حجم گودبرداری',
+              'مترمکعب',
+              1,
+              8,
+              3.5,
+              1.2,
+              1,
+              'بله',
+              '',
+              '',
+              'رمپ ضلع شرقی',
+            ],
+            [
+              '080102',
+              'بتن‌ریزی فونداسیون با بتن آماده C25',
+              'مترمکعب',
+              4,
+              6,
+              2.5,
+              0.6,
+              1,
+              'خیر',
+              '',
+              '',
+              'شالوده محور B',
+            ],
+          ];
 
   const ws = XLSX.utils.aoa_to_sheet(data);
   ws['!views'] = [{ rightToLeft: true }];
   ws['!cols'] = isBreakdownContract
-    ? [{ wch: 20 }, { wch: 36 }, { wch: 12 }, { wch: 20 }, { wch: 26 }]
+    ? [{ wch: 24 }, { wch: 40 }, { wch: 12 }, { wch: 22 }, { wch: 32 }]
     : [
         { wch: 14 },
         { wch: 38 },
@@ -1158,18 +1242,19 @@ export const downloadRizMetrehSampleExcel = (
         { wch: 26 },
       ];
 
-  XLSX.utils.book_append_sheet(
-    wb,
-    ws,
-    isBreakdownContract ? 'نمونه_کارکرد_CBS' : 'نمونه_ریزمتره',
-  );
+  const sheetTitle = isLumpSum
+    ? 'نمونه_مراحل_سرجمع'
+    : isCostPlus
+      ? 'نمونه_هزینه_مدیریت_پیمان'
+      : isBreakdownContract
+        ? 'نمونه_کارکرد_CBS'
+        : 'نمونه_ریزمتره';
+
+  XLSX.utils.book_append_sheet(wb, ws, sheetTitle);
   const safeProj = String(projectName || 'پروژه')
     .replace(/[\\/:*?"<>|]/g, '_')
     .slice(0, 32);
-  XLSX.writeFile(
-    wb,
-    `${isBreakdownContract ? 'نمونه_کارکرد_CBS' : 'نمونه_ریزمتره'}_${safeProj}.xlsx`,
-  );
+  XLSX.writeFile(wb, `${sheetTitle}_${safeProj}.xlsx`);
 };
 
 const normalizeHeaderCell = (val: unknown): string =>
@@ -1281,6 +1366,8 @@ export const parseRizMetrehExcelFile = async (
       h.includes('شمارهردیف') ||
       h.includes('کدفهرست') ||
       h.includes('کدبسته') ||
+      h.includes('کدمرحله') ||
+      h.includes('کدسرفصل') ||
       h === 'کد' ||
       h === 'code' ||
       h === 'itemcode' ||
@@ -1292,7 +1379,11 @@ export const parseRizMetrehExcelFile = async (
       h.includes('شرحجزئی') ||
       h.includes('توضیحموضعی') ||
       h.includes('محل') ||
+      h.includes('موقعیت') ||
       h.includes('جبههکاری') ||
+      h.includes('شمارهفاکتور') ||
+      h.includes('سندمثبته') ||
+      h.includes('شمارهصورتجلسهتحویل') ||
       h === 'location' ||
       h === 'locationnote'
     ) {
@@ -1342,6 +1433,8 @@ export const parseRizMetrehExcelFile = async (
       h.includes('جمعجزء') ||
       h.includes('مقدارکارکرد') ||
       h.includes('درصدپیشرفت') ||
+      h.includes('درصدهزینه') ||
+      h.includes('مبلغهزینه') ||
       h.includes('مقدار') ||
       h === 'partialtotal' ||
       h === 'total' ||

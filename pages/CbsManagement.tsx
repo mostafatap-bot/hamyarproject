@@ -5,8 +5,13 @@ import { Project, VariationOrder, WorkflowStatus } from "../types";
 import { SystemAdminService } from "../services/systemAdminService";
 import {
   syncProjectMappingToCbsNodes,
-  syncCbsNodesToProjectAndPlanning as sharedSyncCbsNodesToProjectAndPlanning,
+  syncCbsNodesToProjectAndPlanning,
+  computeCostPlusBaselineSummary,
+  normalizeCbsCode,
+  resolveCostPlusNodeFeeInfo,
 } from "../utils/cbsSync";
+import { sanitizeExcelCell } from "../services/cbsReportTemplate";
+import { resolveLumpSumVariationEffectiveCoeff } from "../services/financialCalculationEngine";
 import CbsEstimateOfficialPrintModal from "../src/components/technical-office/CbsEstimateOfficialPrintModal";
 import { appToast } from "../components/ui";
 import {
@@ -28,6 +33,10 @@ import {
   Building2,
   X,
   FolderKanban,
+  Scale,
+  FileText,
+  GitCompare,
+  ArrowUpLeft,
 } from "lucide-react";
 
 const findParentIdByCode = (code: string, codeToIdMap: Record<string, string>) => {
@@ -132,7 +141,7 @@ const repairCbsNodes = (allNodes: CbsNode[]): CbsNode[] => {
         (s, ch) => s + getRolledBudget(ch.id, new Set(visited)),
         0,
       );
-      return childrenSum > 0 ? childrenSum : Number(node.budget || 0);
+      return childrenSum;
     };
     const getRolledWeight = (nodeId: string, visited = new Set<string>()): number => {
       if (visited.has(nodeId)) return 0;
@@ -145,9 +154,7 @@ const repairCbsNodes = (allNodes: CbsNode[]): CbsNode[] => {
         (s, ch) => s + getRolledWeight(ch.id, new Set(visited)),
         0,
       );
-      return childrenSum > 0
-        ? Number(childrenSum.toFixed(2))
-        : Number(node.weightPercent || 0);
+      return Number(childrenSum.toFixed(2));
     };
 
     projRepaired.forEach((node) => {
@@ -185,7 +192,7 @@ interface CbsManagementProps {
 
 export default function CbsManagement({
   selectedProjectId,
-  onNavigateTab: _onNavigateTab,
+  onNavigateTab,
 }: CbsManagementProps) {
   const currentUser = useMemo(() => SystemAdminService.getCurrentUser(), []);
   const actorDisplayName = currentUser
@@ -253,25 +260,65 @@ export default function CbsManagement({
   const projectTitle = activeProjectObj?.title || "ساختار شکست مبنا (CBS)";
   const activeCurrency = activeProjectObj?.currency || "ریال";
 
-  const isSystemAdminUser = currentUser?.role === "SYSTEM_ADMIN" || currentUser?.username === "admin";
+  const isSystemAdminUser = currentUser?.role === "SYSTEM_ADMIN";
   const hasProjectAccess = useMemo(() => {
+    if (!currentUser) return false;
     if (!activeProjectObj) return true;
     return SystemAdminService.canUserAccessProject(activeProjectObj.id, currentUser);
   }, [activeProjectObj, currentUser]);
 
-  const isProjectLocked = Boolean(
+  const isContractArchived = Boolean(activeProjectObj?.status === "ARCHIVED");
+  const isContractPendingOrRejected = Boolean(
     activeProjectObj &&
-      (activeProjectObj.status === "ARCHIVED" ||
-        activeProjectObj.approvalStatus === "PENDING_APPROVAL" ||
+      (activeProjectObj.approvalStatus === "PENDING_APPROVAL" ||
         activeProjectObj.approvalStatus === "REJECTED"),
   );
+  const isContractApprovedLocked = Boolean(
+    activeProjectObj && !isContractArchived && !isContractPendingOrRejected,
+  );
 
+  const isOwnerEmployerContractManager = useMemo(() => {
+    if (!currentUser || !activeProjectObj) return false;
+    const role = String(currentUser.role || "").toUpperCase();
+    const orgId = String((currentUser as any).organizationId || "").trim();
+    const orgType = String((currentUser as any).organizationType || "").toUpperCase();
+    const isEmployerSide =
+      orgType === "EMPLOYER" ||
+      role.includes("EMPLOYER") ||
+      (orgId !== "" && orgId === String(activeProjectObj.employerOrgId || "").trim());
+    const hasEditPerm = SystemAdminService.checkPermission(
+      currentUser.id,
+      "project-definition",
+      "edit",
+    );
+    const ownsProject =
+      (orgId !== "" &&
+        (orgId === String(activeProjectObj.employerOrgId || "").trim() ||
+          orgId === String((activeProjectObj as any).createdByOrgId || "").trim())) ||
+      (Boolean(currentUser.username) &&
+        String(currentUser.username).trim() ===
+          String((activeProjectObj as any).createdByUsername || "").trim());
+    return isEmployerSide && hasEditPerm && ownsProject;
+  }, [currentUser, activeProjectObj]);
+
+  // Aligned with server.ts mergeNonAdminCbsNodes:
+  // - ARCHIVED: strictly immutable for non-admin
+  // - APPROVED: baseline is frozen/locked (modifications only via Variation Orders; only SYSTEM_ADMIN can force-sync)
+  // - PENDING_APPROVAL / REJECTED: owner Employer Contract Manager may sync draft nodes
   const canSyncOrModifyCbs = useMemo(() => {
     if (!currentUser || !hasProjectAccess) return false;
     if (isSystemAdminUser) return true;
-    if (isProjectLocked) return false;
-    return SystemAdminService.checkPermission(currentUser.id, "project-definition", "edit");
-  }, [currentUser, hasProjectAccess, isSystemAdminUser, isProjectLocked]);
+    if (isContractArchived || isContractApprovedLocked) return false;
+    return isContractPendingOrRejected && isOwnerEmployerContractManager;
+  }, [
+    currentUser,
+    hasProjectAccess,
+    isSystemAdminUser,
+    isContractArchived,
+    isContractApprovedLocked,
+    isContractPendingOrRejected,
+    isOwnerEmployerContractManager,
+  ]);
 
   const formatAmount = (val: number) => Math.round(val || 0).toLocaleString("fa-IR");
 
@@ -328,6 +375,8 @@ export default function CbsManagement({
     };
     window.addEventListener("project-changed", handleProjectChanged);
     window.addEventListener("storage", handleExternalSync);
+    window.addEventListener("projects-updated", handleExternalSync);
+    window.addEventListener("variations-updated", handleExternalSync);
     window.addEventListener("wbs-updated", handleExternalSync);
     window.addEventListener("cbs-nodes-updated", handleExternalSync);
     window.addEventListener("cbs-contracts-updated", handleExternalSync);
@@ -335,6 +384,8 @@ export default function CbsManagement({
     return () => {
       window.removeEventListener("project-changed", handleProjectChanged);
       window.removeEventListener("storage", handleExternalSync);
+      window.removeEventListener("projects-updated", handleExternalSync);
+      window.removeEventListener("variations-updated", handleExternalSync);
       window.removeEventListener("wbs-updated", handleExternalSync);
       window.removeEventListener("cbs-nodes-updated", handleExternalSync);
       window.removeEventListener("cbs-contracts-updated", handleExternalSync);
@@ -376,6 +427,11 @@ export default function CbsManagement({
         actorName: actorDisplayName,
       });
       const repaired = repairCbsNodes(merged);
+      syncCbsNodesToProjectAndPlanning(projId, repaired, {
+        updateContractAmount: false,
+        normalizeWeights: true,
+        recordRevision: false,
+      });
       setNodes((prev) => (JSON.stringify(prev) === JSON.stringify(repaired) ? prev : repaired));
     },
     [activeProjectObj, hasProjectAccess, canSyncOrModifyCbs, nodes, projId, actorDisplayName],
@@ -384,70 +440,6 @@ export default function CbsManagement({
   useEffect(() => {
     syncFromContractManagement(false);
   }, [projId, activeProjectObj?.id, canSyncOrModifyCbs]);
-
-  const syncCbsNodesToProjectAndPlanning = (
-    targetProjId: string,
-    updatedAllNodes: CbsNode[],
-  ) => {
-    try {
-      const rolledAll = sharedSyncCbsNodesToProjectAndPlanning(targetProjId, updatedAllNodes);
-      const projNodes = rolledAll
-        .filter((n: any) => String(n.projectId).trim() === String(targetProjId).trim())
-        .sort((a: any, b: any) =>
-          (a.code || "").localeCompare(b.code || "", undefined, {
-            numeric: true,
-            sensitivity: "base",
-          }),
-        );
-
-      if (projNodes.length === 0) return;
-
-      try {
-        const storedProjs = JSON.parse(localStorage.getItem("hamyar_projects") || "[]");
-        if (Array.isArray(storedProjs)) setProjectsList(storedProjs);
-      } catch {}
-
-      const leafNodes = projNodes.filter(
-        (n: any) => !projNodes.some((ch: any) => ch.parentId === n.id),
-      );
-      const storedEst = JSON.parse(localStorage.getItem("hamyar_estimates") || "[]");
-      const existingProjEstMap = new Map<string, any>();
-      if (Array.isArray(storedEst)) {
-        storedEst.forEach((e: any) => {
-          if (String(e.projectId || "").trim() === String(targetProjId).trim()) {
-            existingProjEstMap.set(String(e.code || e.itemCode || "").trim(), e);
-          }
-        });
-      }
-      const otherEst = Array.isArray(storedEst)
-        ? storedEst.filter(
-            (e: any) => String(e.projectId || "").trim() !== String(targetProjId).trim(),
-          )
-        : [];
-      const syncedEst = leafNodes.map((n: any, i: number) => {
-        const prev = existingProjEstMap.get(String(n.code || "").trim());
-        const qty = Number(n.quantity || 1);
-        return {
-          id: prev?.id || `est_sync_${targetProjId}_${i}_${n.code}`,
-          projectId: targetProjId,
-          code: n.code,
-          itemCode: n.code,
-          description: n.title,
-          unit: n.unit || "پروژه",
-          quantity: qty,
-          originalContractQty:
-            prev?.originalContractQty !== undefined ? prev.originalContractQty : qty,
-          isContractBaseline: prev?.isContractBaseline !== undefined ? prev.isContractBaseline : true,
-          unitPrice: Number(n.unitPrice || n.budget || 0),
-          total: Number(n.budget || 0),
-          weightPercent: Number(n.weightPercent || 0),
-          status: "APPROVED_BY_EMPLOYER",
-          isFinalFrozen: true,
-        };
-      });
-      localStorage.setItem("hamyar_estimates", JSON.stringify([...syncedEst, ...otherEst]));
-    } catch {}
-  };
 
   useEffect(() => {
     if (!canSyncOrModifyCbs) return;
@@ -521,25 +513,53 @@ export default function CbsManagement({
     [],
   );
 
-  const getRealizedProgressPercent = useCallback(
-    (nodeId: string, allNodes: CbsNode[], visited = new Set<string>()): number => {
+  const isApprovedCbsStatement = useCallback((s: any): boolean => {
+    if (!s || s.isArchived === true || s.isSuperseded === true) return false;
+    if (s.isFinalFrozen === true) return true;
+    const st = String(s.status || "").trim().toUpperCase();
+    return (
+      st === WorkflowStatus.APPROVED_BY_EMPLOYER ||
+      st === WorkflowStatus.APPROVED_FINAL ||
+      st === "APPROVED_BY_EMPLOYER" ||
+      st === "APPROVED_FINAL" ||
+      st === "FINAL_APPROVED" ||
+      st === "APPROVED" ||
+      st === "PAID"
+    );
+  }, []);
+
+  const isInProgressCbsStatement = useCallback(
+    (s: any): boolean => {
+      if (!s || s.isArchived === true || s.isSuperseded === true) return false;
+      if (isApprovedCbsStatement(s)) return false;
+      const st = String(s.status || "").trim().toUpperCase();
+      return (
+        st !== WorkflowStatus.DRAFT &&
+        st !== "DRAFT" &&
+        st !== WorkflowStatus.REJECTED &&
+        st !== "REJECTED" &&
+        st !== "CANCELLED"
+      );
+    },
+    [isApprovedCbsStatement],
+  );
+
+  const computeProgressFromStatements = useCallback(
+    (
+      nodeId: string,
+      allNodes: CbsNode[],
+      targetStatements: any[],
+      visited = new Set<string>(),
+    ): number => {
       if (visited.has(nodeId)) return 0;
       visited.add(nodeId);
       const node = allNodes.find((n) => n.id === nodeId);
-      if (!node) return 0;
-
-      const projStmts = cbsStatementsList.filter(
-        (s: any) =>
-          String(s.projectId).trim() === String(projId).trim() &&
-          s.status !== "DRAFT" &&
-          s.status !== "REJECTED",
-      );
-      if (projStmts.length === 0) return 0;
+      if (!node || targetStatements.length === 0) return 0;
 
       const children = allNodes.filter((n) => n.parentId === nodeId);
       if (children.length === 0) {
         let cumPct = 0;
-        projStmts.forEach((s: any) => {
+        targetStatements.forEach((s: any) => {
           const v = (s.values || []).find(
             (val: any) => val.cbsId === nodeId || val.cbsNodeId === nodeId,
           );
@@ -551,13 +571,51 @@ export default function CbsManagement({
       const parentBgt = getAggregatedBudget(nodeId, allNodes);
       if (parentBgt <= 0) return 0;
       const childrenEarned = children.reduce((sum, ch) => {
-        const chPct = getRealizedProgressPercent(ch.id, allNodes, new Set(visited));
+        const chPct = computeProgressFromStatements(
+          ch.id,
+          allNodes,
+          targetStatements,
+          new Set(visited),
+        );
         const chBgt = getAggregatedBudget(ch.id, allNodes);
         return sum + (chPct / 100) * chBgt;
       }, 0);
       return Math.min(100, Math.max(0, (childrenEarned / parentBgt) * 100));
     },
-    [cbsStatementsList, projId, getAggregatedBudget],
+    [getAggregatedBudget],
+  );
+
+  const approvedProjectStatements = useMemo(
+    () =>
+      cbsStatementsList.filter(
+        (s: any) =>
+          String(s.projectId).trim() === String(projId).trim() &&
+          isApprovedCbsStatement(s),
+      ),
+    [cbsStatementsList, projId, isApprovedCbsStatement],
+  );
+
+  const inProgressProjectStatements = useMemo(
+    () =>
+      cbsStatementsList.filter(
+        (s: any) =>
+          String(s.projectId).trim() === String(projId).trim() &&
+          isInProgressCbsStatement(s),
+      ),
+    [cbsStatementsList, projId, isInProgressCbsStatement],
+  );
+
+  // Strictly approved/frozen statements drive realized EV, ETC, and milestone completion
+  const getRealizedProgressPercent = useCallback(
+    (nodeId: string, allNodes: CbsNode[], visited = new Set<string>()): number =>
+      computeProgressFromStatements(nodeId, allNodes, approvedProjectStatements, visited),
+    [computeProgressFromStatements, approvedProjectStatements],
+  );
+
+  const getInProgressPercent = useCallback(
+    (nodeId: string, allNodes: CbsNode[], visited = new Set<string>()): number =>
+      computeProgressFromStatements(nodeId, allNodes, inProgressProjectStatements, visited),
+    [computeProgressFromStatements, inProgressProjectStatements],
   );
 
   // Project-isolated sorted nodes + ancestry map
@@ -591,6 +649,73 @@ export default function CbsManagement({
     [currentProjectNodes],
   );
 
+  const hasHierarchicalStructure = useMemo(
+    () => currentProjectNodes.some((n) => Boolean(n.parentId)),
+    [currentProjectNodes],
+  );
+
+  useEffect(() => {
+    setGroupByRootChapter(hasHierarchicalStructure);
+    setCollapsedRootChapters({});
+    if (!hasHierarchicalStructure && nodeScopeFilter === "HEADERS") {
+      setNodeScopeFilter("ALL");
+    }
+  }, [projId, hasHierarchicalStructure]);
+
+  const effectiveGroupByRootChapter = groupByRootChapter && hasHierarchicalStructure;
+
+  const isLumpSumContract = activeProjectObj?.contractType === "LUMP_SUM";
+  const isCostPlusContract = activeProjectObj?.contractType === "COST_PLUS";
+
+  const contractUiMeta = useMemo(() => {
+    if (isLumpSumContract) {
+      return {
+        searchPlaceholder: "جستجوی کد، کد WBS، عنوان مرحله پرداخت یا شرط آزادسازی...",
+        allScopeLabel: "کل مراحل",
+        leavesScopeLabel: "مراحل پرداخت",
+        codeColHeader: "کد و WBS",
+        titleColHeader: "شرح مرحله پرداخت، تاریخ هدف و شرط آزادسازی",
+        weightColHeader: "وزن مرحله (٪)",
+        unitPriceColHeader: "بهای واحد / تغییرات",
+        budgetColHeader: `مبلغ مقطوع مرحله (${activeCurrency})`,
+        evColHeader: "آزادسازی مصوب و مانده (EV / ETC)",
+        footerTitle: "جمع کل مراحل پرداخت نمایش داده شده",
+        footerBudgetLabel: "جمع مبلغ مقطوع مراحل",
+        countSummaryLabel: "تعداد کل مراحل پرداخت:",
+      };
+    }
+    if (isCostPlusContract) {
+      return {
+        searchPlaceholder: "جستجوی کد، عنوان بخش هزینه یا دسته هزینه...",
+        allScopeLabel: "کل بخش‌ها",
+        leavesScopeLabel: "بخش‌های هزینه",
+        codeColHeader: "کد و سطح هزینه",
+        titleColHeader: "شرح بخش هزینه، دسته و نرخ حق‌الزحمه",
+        weightColHeader: "سهم وزنی (٪)",
+        unitPriceColHeader: "کارمزد / تغییرات",
+        budgetColHeader: `هزینه مستقیم هدف (${activeCurrency})`,
+        evColHeader: "هزینه تاییدشده و مانده (EV / ETC)",
+        footerTitle: "جمع کل بخش‌های هزینه نمایش داده شده",
+        footerBudgetLabel: "جمع هزینه مستقیم هدف",
+        countSummaryLabel: "تعداد کل بخش‌های هزینه:",
+      };
+    }
+    return {
+      searchPlaceholder: "جستجوی کد ساختار، عنوان بسته کاری یا واحد...",
+      allScopeLabel: "کل ساختار",
+      leavesScopeLabel: "بسته‌های اجرایی",
+      codeColHeader: "کد و سطح ساختار",
+      titleColHeader: "شرح بسته کاری و مشخصات قراردادی",
+      weightColHeader: "ضریب وزن (٪)",
+      unitPriceColHeader: "بهای واحد / تغییرات",
+      budgetColHeader: `برآورد مبنا (${activeCurrency})`,
+      evColHeader: "کارکرد محقق‌شده و مانده (EV / ETC)",
+      footerTitle: "جمع کل ساختار شکست نمایش داده شده",
+      footerBudgetLabel: "جمع کل برآورد مبنا",
+      countSummaryLabel: "تعداد کل ردیف‌های ساختار مبنا:",
+    };
+  }, [isLumpSumContract, isCostPlusContract, activeCurrency]);
+
   const getRootAncestorId = useCallback(
     (node: CbsNode): string => {
       let curr: CbsNode | undefined = node;
@@ -606,7 +731,7 @@ export default function CbsManagement({
     [currentProjectNodes],
   );
 
-  // Approved Variations Analytics for this CBS project (only final-frozen / fully approved VOs)
+  // Approved Variations Analytics for this CBS / LUMP_SUM / COST_PLUS project (only final-frozen / fully approved VOs)
   const approvedVariationsStats = useMemo(() => {
     const approvedVos = variationsList.filter((v) => {
       if (String(v.projectId).trim() !== String(projId).trim()) return false;
@@ -622,22 +747,77 @@ export default function CbsManagement({
       );
     });
 
+    const contractType = String(activeProjectObj?.contractType || "").toUpperCase();
+    const isLumpSumProj = contractType === "LUMP_SUM";
+    const isCostPlusProj = contractType === "COST_PLUS";
+    const lumpSumVarCoeff = isLumpSumProj
+      ? resolveLumpSumVariationEffectiveCoeff(activeProjectObj)
+      : 1;
+
+    const nodeByNormCode = new Map<string, CbsNode>();
+    currentProjectNodes.forEach((n) => {
+      const nc = normalizeCbsCode(n.code);
+      if (nc && !nodeByNormCode.has(nc)) nodeByNormCode.set(nc, n);
+    });
+    const mappingByNormCode = new Map<string, any>();
+    (activeProjectObj?.cbsMapping || []).forEach((m: any) => {
+      const nc = normalizeCbsCode(m.cbsCode);
+      if (nc && !mappingByNormCode.has(nc)) mappingByNormCode.set(nc, m);
+    });
+
     let netDelta = 0;
     const perCodeDelta = new Map<string, number>();
 
     approvedVos.forEach((vo) => {
-      (vo.items || []).forEach((item) => {
+      const items = Array.isArray(vo.items) ? vo.items : [];
+      items.forEach((item: any) => {
+        const cleanC = String(item.code || "").trim();
+        const normC = normalizeCbsCode(cleanC);
         const origQty = Number(item.originalQty || 0);
         const effQty = Number(
           item.employerQty ?? item.consultantQty ?? item.contractorQty ?? origQty,
         );
         const unitPrice = Number(item.unitPrice || 0);
-        const coeff = Number((item as any).independentCoefficient || 1);
-        const delta = Math.round((effQty - origQty) * unitPrice * coeff);
-        netDelta += delta;
-        const cleanC = String(item.code || "").trim();
+        const isLumpRow = Boolean(item.isLumpSumRow) || unitPrice <= 0;
+        const explicitFinalAmt =
+          item.employerAmount ?? item.consultantAmount ?? item.contractorAmount;
+        const rawCoeff = Number(item.independentCoefficient || 0);
+        const effCoeff =
+          rawCoeff > 0 && rawCoeff !== 1
+            ? rawCoeff
+            : isLumpSumProj
+              ? lumpSumVarCoeff
+              : 1;
+
+        let directDelta = 0;
+        if (isLumpRow && explicitFinalAmt !== undefined && Number.isFinite(Number(explicitFinalAmt))) {
+          const origAmt =
+            item.originalAmount !== undefined && Number.isFinite(Number(item.originalAmount))
+              ? Number(item.originalAmount)
+              : Number(nodeByNormCode.get(normC)?.budget || 0);
+          directDelta = Math.round((Number(explicitFinalAmt) - origAmt) * effCoeff);
+        } else {
+          directDelta = Math.round((effQty - origQty) * unitPrice * effCoeff);
+        }
+
+        let effectiveContractDelta = directDelta;
+        if (isCostPlusProj && directDelta !== 0) {
+          const matchedNode = nodeByNormCode.get(normC);
+          const matchedMap = mappingByNormCode.get(normC);
+          const feeInfo = resolveCostPlusNodeFeeInfo(
+            matchedNode || item,
+            activeProjectObj,
+            matchedMap,
+            Math.abs(directDelta),
+          );
+          if (!feeInfo.isFeeExempt && feeInfo.feePercent > 0) {
+            effectiveContractDelta = Math.round(directDelta * (1 + feeInfo.feePercent / 100));
+          }
+        }
+
+        netDelta += effectiveContractDelta;
         if (cleanC) {
-          perCodeDelta.set(cleanC, (perCodeDelta.get(cleanC) || 0) + delta);
+          perCodeDelta.set(cleanC, (perCodeDelta.get(cleanC) || 0) + directDelta);
         }
       });
     });
@@ -647,7 +827,7 @@ export default function CbsManagement({
       netDelta,
       perCodeDelta,
     };
-  }, [variationsList, projId]);
+  }, [variationsList, projId, activeProjectObj, currentProjectNodes]);
 
   // Comprehensive Estimate-Parity Analytics
   const cbsAnalytics = useMemo(() => {
@@ -676,6 +856,14 @@ export default function CbsManagement({
       return sum + (bgt * pct) / 100;
     }, 0);
 
+    const inProgressEarnedValue = rootNodes.reduce((sum, n) => {
+      const bgt = getAggregatedBudget(n.id, currentProjectNodes);
+      const pct = getInProgressPercent(n.id, currentProjectNodes);
+      return sum + (bgt * pct) / 100;
+    }, 0);
+    const inProgressPct =
+      totalBudgetCalculated > 0 ? (inProgressEarnedValue / totalBudgetCalculated) * 100 : 0;
+
     const totalEtc = Math.max(0, totalBudgetCalculated - totalEarnedValue);
     const overallRealizedPct =
       totalBudgetCalculated > 0 ? (totalEarnedValue / totalBudgetCalculated) * 100 : 0;
@@ -695,9 +883,25 @@ export default function CbsManagement({
         ? Math.max(0, initialContractBudget + effectiveApprovedDelta)
         : totalBudgetCalculated;
 
-    const budgetDiff = totalBudgetCalculated - currentContractBudget;
+    const isCostPlus = activeProjectObj?.contractType === "COST_PLUS";
+    const costPlusSummary = isCostPlus
+      ? computeCostPlusBaselineSummary(
+          leafNodes,
+          activeProjectObj,
+          undefined,
+          (n) => getAggregatedBudget(n.id, currentProjectNodes),
+        )
+      : null;
+
+    // For COST_PLUS, compare Direct + Management Fee against Contract Ceiling (which is fee-inclusive)
+    const effectiveBaselineForContractMatch =
+      isCostPlus && costPlusSummary ? costPlusSummary.totalCommitmentWithFee : totalBudgetCalculated;
+
+    const budgetDiff = effectiveBaselineForContractMatch - currentContractBudget;
     const budgetMatchPct =
-      currentContractBudget > 0 ? (totalBudgetCalculated / currentContractBudget) * 100 : 0;
+      currentContractBudget > 0
+        ? (effectiveBaselineForContractMatch / currentContractBudget) * 100
+        : 0;
 
     const activeOrFrozenCount = currentProjectNodes.filter(
       (n) => n.status === "ACTIVE" || n.status === "FROZEN",
@@ -713,7 +917,7 @@ export default function CbsManagement({
     const baseFeePercent = Number(
       (activeProjectObj as any)?.costPlusTerms?.baseManagementFeePercent ??
         (activeProjectObj as any)?.costPlusTerms?.managementFeePercent ??
-        12,
+        0,
     );
 
     const rootGroupsMeta = rootNodes.map((rn) => {
@@ -735,7 +939,11 @@ export default function CbsManagement({
       maxDepth,
       totalWeightCoefficients,
       totalBudgetCalculated,
+      effectiveBaselineForContractMatch,
+      costPlusSummary,
       totalEarnedValue,
+      inProgressEarnedValue,
+      inProgressPct,
       totalEtc,
       overallRealizedPct,
       initialContractBudget,
@@ -756,6 +964,7 @@ export default function CbsManagement({
     approvedVariationsStats.netDelta,
     getAggregatedBudget,
     getRealizedProgressPercent,
+    getInProgressPercent,
     getRootAncestorId,
   ]);
 
@@ -765,13 +974,27 @@ export default function CbsManagement({
     return currentProjectNodes.filter((node) => {
       const hasChildren = (childrenMap.get(node.id)?.length || 0) > 0;
       const evPct = getRealizedProgressPercent(node.id, currentProjectNodes);
+      const normCode = normalizeCbsCode(node.code);
+      const mapRow =
+        (activeProjectObj?.cbsMapping || []).find((m: any) => normalizeCbsCode(m.cbsCode) === normCode) ||
+        (activeProjectObj?.wbsScheduleMapping || []).find((w: any) => normalizeCbsCode(w.cbsCode) === normCode);
 
       const queryMatch =
         !q ||
         (node.title || "").toLowerCase().includes(q) ||
         (node.code || "").toLowerCase().includes(q) ||
         (node.unit || "").toLowerCase().includes(q) ||
-        (node.description || "").toLowerCase().includes(q);
+        (node.description || "").toLowerCase().includes(q) ||
+        String((node as any).wbsCode || mapRow?.wbsCode || "").toLowerCase().includes(q) ||
+        String((node as any).targetDate || mapRow?.targetDate || mapRow?.baselineEndDate || "")
+          .toLowerCase()
+          .includes(q) ||
+        String((node as any).milestoneCondition || mapRow?.milestoneCondition || "")
+          .toLowerCase()
+          .includes(q) ||
+        String((node as any).costCategory || mapRow?.costCategory || "")
+          .toLowerCase()
+          .includes(q);
 
       const scopeMatch =
         nodeScopeFilter === "ALL" ||
@@ -790,6 +1013,7 @@ export default function CbsManagement({
   }, [
     currentProjectNodes,
     childrenMap,
+    activeProjectObj,
     searchQuery,
     nodeScopeFilter,
     statusFilter,
@@ -813,8 +1037,51 @@ export default function CbsManagement({
     }, 0);
     const etcSum = Math.max(0, budgetSum - evSum);
     const avgPct = budgetSum > 0 ? (evSum / budgetSum) * 100 : 0;
-    return { budgetSum, weightSum, evSum, etcSum, avgPct };
-  }, [filteredNodes, currentProjectNodes, getAggregatedBudget, getRealizedProgressPercent]);
+
+    let costPlusFeeSum = 0;
+    if (isCostPlusContract) {
+      const collectSubtreeLeaves = (node: CbsNode, visited = new Set<string>()): CbsNode[] => {
+        if (visited.has(node.id)) return [];
+        visited.add(node.id);
+        const ch = childrenMap.get(node.id) || [];
+        if (ch.length === 0) return [node];
+        return ch.flatMap((c) => collectSubtreeLeaves(c, new Set(visited)));
+      };
+      const seenLeaves = new Set<string>();
+      topVisible.forEach((topNode) => {
+        collectSubtreeLeaves(topNode).forEach((leaf) => {
+          if (seenLeaves.has(leaf.id)) return;
+          seenLeaves.add(leaf.id);
+          const b = getAggregatedBudget(leaf.id, currentProjectNodes);
+          const normCode = normalizeCbsCode(leaf.code);
+          const mapRow = (activeProjectObj?.cbsMapping || []).find(
+            (m: any) => normalizeCbsCode(m.cbsCode) === normCode,
+          );
+          const cpInfo = resolveCostPlusNodeFeeInfo(leaf, activeProjectObj, mapRow, b);
+          costPlusFeeSum += cpInfo.feeAmount;
+        });
+      });
+    }
+    const costPlusEffectiveFeePct = budgetSum > 0 ? (costPlusFeeSum / budgetSum) * 100 : 0;
+
+    return {
+      budgetSum,
+      weightSum,
+      evSum,
+      etcSum,
+      avgPct,
+      costPlusFeeSum,
+      costPlusEffectiveFeePct,
+    };
+  }, [
+    filteredNodes,
+    currentProjectNodes,
+    childrenMap,
+    isCostPlusContract,
+    activeProjectObj,
+    getAggregatedBudget,
+    getRealizedProgressPercent,
+  ]);
 
   // Toggle expand/collapse all Root Chapters
   const expandAllChapters = () => setCollapsedRootChapters({});
@@ -828,17 +1095,22 @@ export default function CbsManagement({
 
   // Excel Export (preserved + enhanced)
   const handleExportCbsExcel = () => {
+    if (!hasProjectAccess) {
+      showToast("شما مجوز دریافت خروجی از این قرارداد را ندارید.", "error");
+      return;
+    }
     if (currentProjectNodes.length === 0) {
       showToast("هیچ داده‌ای برای خروجی اکسل وجود ندارد.", "error");
       return;
     }
 
-    const contractTypeLabel =
-      activeProjectObj?.contractType === "LUMP_SUM"
-        ? "قرارداد سرجمع (Lump Sum)"
-        : activeProjectObj?.contractType === "COST_PLUS"
-          ? "قرارداد مدیریت پیمان (Cost Plus)"
-          : "ساختار شکست هزینه (CBS)";
+    const isLumpSumProj = activeProjectObj?.contractType === "LUMP_SUM";
+    const isCostPlusProj = activeProjectObj?.contractType === "COST_PLUS";
+    const contractTypeLabel = isLumpSumProj
+      ? "قرارداد سرجمع (Lump Sum)"
+      : isCostPlusProj
+        ? "قرارداد مدیریت پیمان (Cost Plus)"
+        : "ساختار شکست هزینه (CBS)";
 
     const rows = currentProjectNodes.map((n, index) => {
       const hasChildren = (childrenMap.get(n.id)?.length || 0) > 0;
@@ -846,6 +1118,13 @@ export default function CbsManagement({
       const realizedPct = getRealizedProgressPercent(n.id, currentProjectNodes);
       const evAmount = Math.round((realizedPct / 100) * aggBudget);
       const etcAmount = Math.max(0, Math.round(aggBudget - evAmount));
+      const normCode = normalizeCbsCode(n.code);
+      const mapRow =
+        (activeProjectObj?.cbsMapping || []).find((m: any) => normalizeCbsCode(m.cbsCode) === normCode) ||
+        (activeProjectObj?.wbsScheduleMapping || []).find((m: any) => normalizeCbsCode(m.cbsCode) === normCode);
+      const cpInfo = isCostPlusProj ? resolveCostPlusNodeFeeInfo(n, activeProjectObj, mapRow, aggBudget) : null;
+      const wbsCodeVal = (n as any).wbsCode || mapRow?.wbsCode || "-";
+      const targetDateVal = (n as any).targetDate || mapRow?.targetDate || mapRow?.baselineEndDate || "-";
       const statusLabel =
         n.status === "ACTIVE"
           ? "فعال"
@@ -857,21 +1136,47 @@ export default function CbsManagement({
 
       return {
         ردیف: index + 1,
-        "کد ساختار": n.code,
+        "کد ساختار": sanitizeExcelCell(n.code),
+        ...(isLumpSumProj
+          ? {
+              "کد WBS": sanitizeExcelCell(wbsCodeVal),
+              "تاریخ هدف": sanitizeExcelCell(targetDateVal),
+            }
+          : {}),
         سطح: n.level,
         "نوع گره": hasChildren ? "سرفصل تجمیعی" : "ردیف اجرایی (برگ)",
-        "عنوان فعالیت / بسته کاری": `${"   ".repeat(Math.min(4, n.level || 0))}${n.title}`,
-        واحد: n.unit || "-",
+        "منبع ردیف":
+          (n as any).isContractBaseline === false || (n as any).addedViaVariationId
+            ? "ردیف جدید (تغییر مقادیر)"
+            : (n as any).lastVariationId
+              ? "خط مبنا (اصلاح‌شده طی تغییر مقادیر)"
+              : "خط مبنای اولیه پیمان",
+        "عنوان فعالیت / بسته کاری": sanitizeExcelCell(`${"   ".repeat(Math.min(4, n.level || 0))}${n.title}`),
+        ...(isCostPlusProj
+          ? {
+              "دسته هزینه": sanitizeExcelCell(cpInfo?.costCategory || "-"),
+            }
+          : {}),
+        واحد: sanitizeExcelCell(n.unit || "-"),
         مقدار: Number(n.quantity || 0),
         [`بهای واحد (${activeCurrency})`]: Number(n.unitPrice || 0),
         "سهم وزنی (٪)": Number((n.weightPercent || 0).toFixed(3)),
-        [`بودجه مصوب BAC (${activeCurrency})`]: Math.round(aggBudget),
-        "پیشرفت محقق‌شده (٪)": Number(realizedPct.toFixed(2)),
-        [`ارزش کسب‌شده EV (${activeCurrency})`]: evAmount,
+        [`${isCostPlusProj ? "هزینه مستقیم هدف" : "بودجه مصوب BAC"} (${activeCurrency})`]: Math.round(aggBudget),
+        "پیشرفت مصوب (٪)": Number(realizedPct.toFixed(2)),
+        [`ارزش کسب‌شده مصوب EV (${activeCurrency})`]: evAmount,
         [`باقیمانده ETC (${activeCurrency})`]: etcAmount,
-        "شرط آزادسازی / شرح مرحله": (n as any).milestoneCondition || "-",
-        "حق‌الزحمه مدیریت پیمان (٪)":
-          (n as any).costPlusFeePercent !== undefined ? Number((n as any).costPlusFeePercent) : "-",
+        "شرط آزادسازی / شرح مرحله": sanitizeExcelCell((n as any).milestoneCondition || mapRow?.milestoneCondition || "-"),
+        "حق‌الزحمه مدیریت پیمان (٪)": cpInfo
+          ? cpInfo.isFeeExempt
+            ? "معاف (0%)"
+            : cpInfo.feePercent
+          : "-",
+        ...(isCostPlusProj && cpInfo
+          ? {
+              [`مبلغ کارمزد (${activeCurrency})`]: cpInfo.feeAmount,
+              [`جمع با کارمزد (${activeCurrency})`]: cpInfo.totalWithFee,
+            }
+          : {}),
         وضعیت: statusLabel,
       };
     });
@@ -879,22 +1184,40 @@ export default function CbsManagement({
     const wb = XLSX.utils.book_new();
     const ws = XLSX.utils.json_to_sheet(rows);
     ws["!cols"] = [
-      { wch: 7 }, { wch: 14 }, { wch: 8 }, { wch: 18 }, { wch: 42 },
+      { wch: 7 }, { wch: 14 },
+      ...(isLumpSumProj ? [{ wch: 14 }, { wch: 14 }] : []),
+      { wch: 8 }, { wch: 18 }, { wch: 42 },
+      ...(isCostPlusProj ? [{ wch: 20 }] : []),
       { wch: 12 }, { wch: 10 }, { wch: 16 }, { wch: 12 }, { wch: 20 },
-      { wch: 16 }, { wch: 20 }, { wch: 20 }, { wch: 30 }, { wch: 18 }, { wch: 14 },
+      { wch: 16 }, { wch: 20 }, { wch: 20 }, { wch: 30 }, { wch: 18 },
+      ...(isCostPlusProj ? [{ wch: 18 }, { wch: 20 }] : []),
+      { wch: 14 },
     ];
     XLSX.utils.book_append_sheet(wb, ws, "ساختار شکست مبنا");
 
-    const metaSheet = XLSX.utils.json_to_sheet([
-      { "عنوان فیلد": "نام پروژه / پیمان", مقدار: projectTitle },
-      { "عنوان فیلد": "شماره قرارداد", مقدار: activeProjectObj?.contractNumber || "---" },
+    const metaRows: { "عنوان فیلد": string; مقدار: string | number }[] = [
+      { "عنوان فیلد": "نام پروژه / پیمان", مقدار: sanitizeExcelCell(projectTitle) },
+      { "عنوان فیلد": "شماره قرارداد", مقدار: sanitizeExcelCell(activeProjectObj?.contractNumber || "---") },
       { "عنوان فیلد": "نوع قرارداد", مقدار: contractTypeLabel },
-      { "عنوان فیلد": "واحد پول", مقدار: activeCurrency },
-      { "عنوان فیلد": "جمع برآورد ساختار شکست", مقدار: Math.round(cbsAnalytics.totalBudgetCalculated) },
-      { "عنوان فیلد": "ارزش کسب‌شده محقق (EV)", مقدار: Math.round(cbsAnalytics.totalEarnedValue) },
+      { "عنوان فیلد": "واحد پول", مقدار: sanitizeExcelCell(activeCurrency) },
+      ...(isCostPlusProj && cbsAnalytics.costPlusSummary
+        ? [
+            { "عنوان فیلد": "جمع هزینه‌های مستقیم هدف", مقدار: Math.round(cbsAnalytics.costPlusSummary.directCostTotal) },
+            { "عنوان فیلد": "حق‌الزحمه مدیریت پیمان", مقدار: Math.round(cbsAnalytics.costPlusSummary.totalManagementFee) },
+            { "عنوان فیلد": "جمع کل تعهد پیمان (مستقیم + کارمزد)", مقدار: Math.round(cbsAnalytics.costPlusSummary.totalCommitmentWithFee) },
+            ...(cbsAnalytics.costPlusSummary.gmpCeiling > 0
+              ? [
+                  { "عنوان فیلد": "سقف تضمینی GMP", مقدار: Math.round(cbsAnalytics.costPlusSummary.gmpCeiling) },
+                  { "عنوان فیلد": "حاشیه امن تا GMP", مقدار: Math.round(cbsAnalytics.costPlusSummary.gmpHeadroom) },
+                ]
+              : []),
+          ]
+        : [{ "عنوان فیلد": "جمع برآورد ساختار شکست", مقدار: Math.round(cbsAnalytics.totalBudgetCalculated) }]),
+      { "عنوان فیلد": "ارزش کسب‌شده مصوب (EV)", مقدار: Math.round(cbsAnalytics.totalEarnedValue) },
       { "عنوان فیلد": "تاریخ خروجی", مقدار: new Date().toLocaleDateString("fa-IR") },
-    ]);
-    metaSheet["!cols"] = [{ wch: 26 }, { wch: 40 }];
+    ];
+    const metaSheet = XLSX.utils.json_to_sheet(metaRows);
+    metaSheet["!cols"] = [{ wch: 30 }, { wch: 40 }];
     XLSX.utils.book_append_sheet(wb, metaSheet, "شناسنامه پیمان");
 
     const safeName = String(activeProjectObj?.contractNumber || projId).replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -932,14 +1255,22 @@ export default function CbsManagement({
     const earnedVal = Math.round((aggBudget * realizedPct) / 100);
     const etcVal = Math.max(0, Math.round(aggBudget - earnedVal));
     const varDelta = approvedVariationsStats.perCodeDelta.get(String(node.code || "").trim()) || 0;
-    const wbsRow = (activeProjectObj?.wbsScheduleMapping || []).find(
-      (w: any) => String(w.cbsCode).trim() === String(node.code).trim(),
+    const normCode = normalizeCbsCode(node.code);
+    const cbsMapRow = (activeProjectObj?.cbsMapping || []).find(
+      (m: any) => normalizeCbsCode(m.cbsCode) === normCode,
     );
+    const wbsRow =
+      cbsMapRow ||
+      (activeProjectObj?.wbsScheduleMapping || []).find(
+        (w: any) => normalizeCbsCode(w.cbsCode) === normCode,
+      );
     const milestoneCond = (node as any).milestoneCondition || wbsRow?.milestoneCondition;
-    const costPlusFee =
-      (node as any).costPlusFeePercent ??
-      wbsRow?.costPlusFeePercent ??
-      cbsAnalytics.baseFeePercent;
+    const nodeWbsCode = (node as any).wbsCode || wbsRow?.wbsCode;
+    const nodeTargetDate = (node as any).targetDate || wbsRow?.targetDate || wbsRow?.baselineEndDate;
+    const costPlusFeeInfo =
+      activeProjectObj?.contractType === "COST_PLUS"
+        ? resolveCostPlusNodeFeeInfo(node, activeProjectObj, wbsRow, aggBudget)
+        : null;
 
     const statusLabel =
       node.status === "ACTIVE"
@@ -959,7 +1290,9 @@ export default function CbsManagement({
             ? "bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800/60"
             : "bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800/60";
 
-    const indentPx = groupByRootChapter ? Math.max(0, (node.level - 1) * 18) : node.level * 16;
+    const indentPx = effectiveGroupByRootChapter
+      ? Math.max(0, (node.level - 1) * 18)
+      : node.level * 16;
 
     return (
       <tr
@@ -982,10 +1315,18 @@ export default function CbsManagement({
             <span className="font-mono tabular-nums font-black text-stone-900 dark:text-white bg-stone-100 dark:bg-slate-800 px-2.5 py-1 rounded-lg border border-stone-200/80 dark:border-slate-700 text-xs tracking-wider">
               {node.code}
             </span>
-            <div className="flex items-center gap-1.5 text-[10px] font-medium text-stone-500 dark:text-slate-400">
-              <span>سطح {(node.level + 1).toLocaleString("fa-IR")}</span>
-              <span aria-hidden="true">·</span>
-              <span>{hasChildren ? "سرفصل تجمیعی" : "بسته مبنای پرداخت"}</span>
+            <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-medium text-stone-500 dark:text-slate-400">
+              {activeProjectObj?.contractType === "LUMP_SUM" && nodeWbsCode ? (
+                <span className="font-mono text-amber-700 dark:text-amber-400 font-bold">
+                  WBS: {nodeWbsCode}
+                </span>
+              ) : (
+                <>
+                  <span>سطح {(node.level + 1).toLocaleString("fa-IR")}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{hasChildren ? "سرفصل تجمیعی" : "بسته مبنای پرداخت"}</span>
+                </>
+              )}
             </div>
           </div>
         </td>
@@ -993,33 +1334,66 @@ export default function CbsManagement({
         {/* 3. Title, Description & Contract-Type Metadata */}
         <td className="py-3 px-4 border-l border-[#ece5d8]/50 dark:border-slate-800">
           <div style={{ paddingRight: `${indentPx}px` }}>
-            <p
-              className={`text-xs leading-relaxed ${
-                hasChildren
-                  ? "font-black text-stone-900 dark:text-white"
-                  : "font-bold text-stone-800 dark:text-slate-200"
-              }`}
-            >
-              {node.title}
-            </p>
-            <div className="flex flex-wrap items-center gap-2 mt-1 text-[10px] text-stone-500 dark:text-slate-400">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <p
+                className={`text-xs leading-relaxed ${
+                  hasChildren
+                    ? "font-black text-stone-900 dark:text-white"
+                    : "font-bold text-stone-800 dark:text-slate-200"
+                }`}
+              >
+                {node.title}
+              </p>
+              {!hasChildren &&
+                ((node as any).isContractBaseline === false || (node as any).addedViaVariationId) && (
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-[9px] font-black">
+                    ردیف الحاقی (تغییر مقادیر)
+                  </span>
+                )}
+              {!hasChildren &&
+                (node as any).isContractBaseline !== false &&
+                !(node as any).addedViaVariationId &&
+                (node as any).lastVariationId && (
+                  <span className="px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 text-[9px] font-black">
+                    اصلاح‌شده (تغییر مقادیر)
+                  </span>
+                )}
+            </div>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[10px] text-stone-500 dark:text-slate-400">
               {node.description && node.description !== node.title && (
                 <span className="truncate max-w-[280px]">{node.description}</span>
               )}
-              {activeProjectObj?.contractType === "LUMP_SUM" && milestoneCond && (
+              {activeProjectObj?.contractType === "LUMP_SUM" && (
                 <>
-                  {node.description && node.description !== node.title && <span aria-hidden="true">·</span>}
-                  <span className="text-amber-700 dark:text-amber-400 font-bold">
-                    شرط آزادسازی: {milestoneCond}
-                  </span>
+                  {nodeTargetDate && (
+                    <span className="font-mono tabular-nums text-stone-600 dark:text-slate-300 font-bold">
+                      تاریخ هدف: {nodeTargetDate}
+                    </span>
+                  )}
+                  {milestoneCond && (
+                    <span className="text-amber-700 dark:text-amber-400 font-bold">
+                      {nodeTargetDate ? "· " : ""}شرط آزادسازی: {milestoneCond}
+                    </span>
+                  )}
                 </>
               )}
-              {activeProjectObj?.contractType === "COST_PLUS" && (
+              {activeProjectObj?.contractType === "COST_PLUS" && costPlusFeeInfo && (
                 <>
-                  {node.description && node.description !== node.title && <span aria-hidden="true">·</span>}
-                  <span className="text-indigo-700 dark:text-indigo-400 font-bold font-mono tabular-nums">
-                    حق‌الزحمه: {costPlusFee}٪
-                  </span>
+                  {costPlusFeeInfo.costCategory && (
+                    <span className="text-stone-600 dark:text-slate-300 font-bold">
+                      دسته: {costPlusFeeInfo.costCategory}
+                    </span>
+                  )}
+                  {costPlusFeeInfo.isFeeExempt ? (
+                    <span className="text-sky-700 dark:text-sky-400 font-bold">
+                      {costPlusFeeInfo.costCategory ? "· " : ""}معاف از کارمزد (۰٪)
+                    </span>
+                  ) : (
+                    <span className="text-indigo-700 dark:text-indigo-400 font-bold font-mono tabular-nums">
+                      {costPlusFeeInfo.costCategory ? "· " : ""}حق‌الزحمه: {costPlusFeeInfo.feePercent}٪ (+{formatAmount(costPlusFeeInfo.feeAmount)}) · جمع:{" "}
+                      {formatAmount(costPlusFeeInfo.totalWithFee)} {activeCurrency}
+                    </span>
+                  )}
                 </>
               )}
             </div>
@@ -1051,11 +1425,32 @@ export default function CbsManagement({
           </div>
         </td>
 
-        {/* 6. Unit Price */}
+        {/* 6. Unit Price / Cost-Plus Management Fee */}
         <td className="py-3 px-4 text-left border-l border-[#ece5d8]/50 dark:border-slate-800">
-          <div className="font-mono tabular-nums font-bold text-stone-700 dark:text-slate-300 text-xs">
-            {hasChildren ? "—" : formatAmount(Number(node.unitPrice || aggBudget))}
-          </div>
+          {isCostPlusContract && costPlusFeeInfo && !hasChildren ? (
+            <>
+              <div
+                className={`font-mono tabular-nums font-bold text-xs ${
+                  costPlusFeeInfo.isFeeExempt
+                    ? "text-sky-700 dark:text-sky-400"
+                    : "text-indigo-700 dark:text-indigo-400"
+                }`}
+              >
+                {costPlusFeeInfo.isFeeExempt
+                  ? "معاف (۰٪)"
+                  : `+${formatAmount(costPlusFeeInfo.feeAmount)}`}
+              </div>
+              {!costPlusFeeInfo.isFeeExempt && (
+                <div className="text-[10px] font-mono tabular-nums font-bold text-stone-400 dark:text-slate-500 mt-0.5">
+                  نرخ کارمزد: {costPlusFeeInfo.feePercent}٪
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="font-mono tabular-nums font-bold text-stone-700 dark:text-slate-300 text-xs">
+              {hasChildren ? "—" : formatAmount(Number(node.unitPrice || aggBudget))}
+            </div>
+          )}
           {!hasChildren && varDelta !== 0 && (
             <div
               className={`text-[10px] font-mono tabular-nums font-bold mt-0.5 ${
@@ -1068,14 +1463,20 @@ export default function CbsManagement({
           )}
         </td>
 
-        {/* 7. Baseline Budget (BAC) */}
+        {/* 7. Baseline Budget (BAC) / Target Direct Cost */}
         <td className="py-3 px-4 text-left border-l border-[#ece5d8]/50 dark:border-slate-800 bg-[#faf8f4]/40 dark:bg-slate-800/20">
           <div className="font-mono tabular-nums font-black text-stone-950 dark:text-white text-sm">
             {formatAmount(aggBudget)}
           </div>
-          <div className="text-[9px] font-bold text-stone-400 dark:text-slate-500 mt-0.5">
-            {activeCurrency}
-          </div>
+          {isCostPlusContract && costPlusFeeInfo && !hasChildren && !costPlusFeeInfo.isFeeExempt ? (
+            <div className="text-[9.5px] font-mono tabular-nums font-bold text-indigo-700 dark:text-indigo-400 mt-0.5">
+              با کارمزد: {formatAmount(costPlusFeeInfo.totalWithFee)}
+            </div>
+          ) : (
+            <div className="text-[9px] font-bold text-stone-400 dark:text-slate-500 mt-0.5">
+              {activeCurrency}
+            </div>
+          )}
         </td>
 
         {/* 8. Realized Earned Value (EV) & Remaining (ETC) */}
@@ -1180,7 +1581,12 @@ export default function CbsManagement({
               className="bg-transparent text-xs font-black text-stone-900 dark:text-white outline-none cursor-pointer"
             >
               {projectsList
-                .filter((p) => ["CBS", "LUMP_SUM", "COST_PLUS"].includes(String(p.contractType || "").toUpperCase()))
+                .filter(
+                  (p) =>
+                    ["CBS", "LUMP_SUM", "COST_PLUS"].includes(
+                      String(p.contractType || "").toUpperCase(),
+                    ) && SystemAdminService.canUserAccessProject(p.id, currentUser),
+                )
                 .map((p) => (
                   <option key={p.id} value={p.id} className="bg-white dark:bg-slate-900 text-stone-900 dark:text-white">
                     {p.title} ({p.contractNumber || "پروژه"})
@@ -1191,13 +1597,29 @@ export default function CbsManagement({
         </div>
       )}
 
+      {!hasProjectAccess ? (
+        <div className="bg-white dark:bg-slate-900 p-10 rounded-3xl border border-rose-200/80 dark:border-rose-900/60 shadow-xs text-center space-y-3">
+          <div className="w-14 h-14 mx-auto rounded-2xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 flex items-center justify-center border border-rose-200/70 dark:border-rose-800/60">
+            <Lock size={26} />
+          </div>
+          <h3 className="text-base font-black text-stone-900 dark:text-white">
+            دسترسی به ساختار مبنای این قرارداد مجاز نیست
+          </h3>
+          <p className="text-xs font-bold text-stone-500 dark:text-slate-400 max-w-md mx-auto leading-relaxed">
+            حساب کاربری شما مجوز مشاهده یا دریافت خروجی از برآورد و ساختار مبنای قرارداد انتخاب‌شده را ندارد.
+          </p>
+        </div>
+      ) : (
+      <>
       {/* Row 1: Standard 4-Card Estimate KPI Strip (Matching Unit-Price Estimate) */}
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 no-print">
         {/* Card 1: Total Baseline Budget (BAC) */}
         <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-stone-200/80 dark:border-slate-800 shadow-xs flex flex-col justify-between">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold text-stone-500 dark:text-slate-400">
-              جمع کل برآورد ساختار مبنا
+              {activeProjectObj?.contractType === "COST_PLUS"
+                ? "جمع کل تعهد مبنا (مستقیم + کارمزد)"
+                : "جمع کل برآورد ساختار مبنا"}
             </span>
             <div className="w-9 h-9 rounded-xl bg-stone-100 dark:bg-slate-800 text-stone-700 dark:text-slate-300 flex items-center justify-center">
               <Calculator size={18} />
@@ -1205,18 +1627,34 @@ export default function CbsManagement({
           </div>
           <div className="mt-3">
             <div className="text-xl font-black text-stone-900 dark:text-white font-mono tabular-nums tracking-tight">
-              {formatAmount(cbsAnalytics.totalBudgetCalculated)}{" "}
+              {formatAmount(
+                activeProjectObj?.contractType === "COST_PLUS" && cbsAnalytics.costPlusSummary
+                  ? cbsAnalytics.costPlusSummary.totalCommitmentWithFee
+                  : cbsAnalytics.totalBudgetCalculated,
+              )}{" "}
               <span className="text-[11px] font-bold text-stone-400 font-sans">
                 {activeCurrency}
               </span>
             </div>
-            <div className="flex items-center gap-2 mt-2 text-[11px] font-medium text-stone-500 dark:text-slate-400 tabular-nums">
-              <span>{cbsAnalytics.leafCount.toLocaleString("fa-IR")} بسته مبنا</span>
-              <span aria-hidden="true">·</span>
-              <span>{rootNodes.length.toLocaleString("fa-IR")} سرفصل کلان</span>
-              <span aria-hidden="true">·</span>
-              <span>{cbsAnalytics.maxDepth.toLocaleString("fa-IR")} سطح</span>
-            </div>
+            {activeProjectObj?.contractType === "COST_PLUS" && cbsAnalytics.costPlusSummary ? (
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-2 text-[10.5px] font-medium text-stone-500 dark:text-slate-400 tabular-nums">
+                <span>
+                  مستقیم: <strong className="font-mono text-stone-700 dark:text-slate-200">{formatAmount(cbsAnalytics.costPlusSummary.directCostTotal)}</strong>
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  کارمزد: <strong className="font-mono text-indigo-700 dark:text-indigo-400">+{formatAmount(cbsAnalytics.costPlusSummary.totalManagementFee)}</strong>
+                </span>
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 mt-2 text-[11px] font-medium text-stone-500 dark:text-slate-400 tabular-nums">
+                <span>{cbsAnalytics.leafCount.toLocaleString("fa-IR")} بسته مبنا</span>
+                <span aria-hidden="true">·</span>
+                <span>{rootNodes.length.toLocaleString("fa-IR")} سرفصل کلان</span>
+                <span aria-hidden="true">·</span>
+                <span>{cbsAnalytics.maxDepth.toLocaleString("fa-IR")} سطح</span>
+              </div>
+            )}
           </div>
         </div>
 
@@ -1224,7 +1662,7 @@ export default function CbsManagement({
         <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-stone-200/80 dark:border-slate-800 shadow-xs flex flex-col justify-between">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold text-stone-500 dark:text-slate-400">
-              کارکرد محقق‌شده تا امروز (EV)
+              کارکرد مصوب نهایی (EV)
             </span>
             <div className="w-9 h-9 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
               <TrendingUp size={18} />
@@ -1244,9 +1682,14 @@ export default function CbsManagement({
               />
             </div>
             <div className="flex items-center justify-between mt-1.5 text-[10px] font-medium text-stone-500 dark:text-slate-400 tabular-nums">
-              <span>پیشرفت وزنی: {cbsAnalytics.overallRealizedPct.toFixed(1)}٪</span>
+              <span>پیشرفت مصوب: {cbsAnalytics.overallRealizedPct.toFixed(1)}٪</span>
               <span>مانده (ETC): {formatAmount(cbsAnalytics.totalEtc)}</span>
             </div>
+            {cbsAnalytics.inProgressEarnedValue > 0 && (
+              <div className="mt-1 text-[10px] font-bold text-amber-700 dark:text-amber-400 tabular-nums">
+                در جریان بررسی: {formatAmount(cbsAnalytics.inProgressEarnedValue)} ({cbsAnalytics.inProgressPct.toFixed(1)}٪)
+              </div>
+            )}
           </div>
         </div>
 
@@ -1254,7 +1697,11 @@ export default function CbsManagement({
         <div className="bg-white dark:bg-slate-900 p-5 rounded-2xl border border-stone-200/80 dark:border-slate-800 shadow-xs flex flex-col justify-between">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold text-stone-500 dark:text-slate-400">
-              تطابق با مبلغ روزآمد پیمان و تغییرات
+              {activeProjectObj?.contractType === "COST_PLUS" &&
+              cbsAnalytics.costPlusSummary &&
+              cbsAnalytics.costPlusSummary.gmpCeiling > 0
+                ? "تراز پیمان و سقف تضمینی (GMP)"
+                : "تطابق با مبلغ روزآمد پیمان و تغییرات"}
             </span>
             <span
               className={`text-[11px] font-bold tabular-nums ${
@@ -1315,6 +1762,17 @@ export default function CbsManagement({
                 {formatAmount(cbsAnalytics.budgetDiff)}
               </span>
             </div>
+            {activeProjectObj?.contractType === "COST_PLUS" &&
+              cbsAnalytics.costPlusSummary &&
+              cbsAnalytics.costPlusSummary.gmpCeiling > 0 && (
+                <div className="flex items-center justify-between mt-1 text-[10px] text-indigo-700 dark:text-indigo-400 font-bold tabular-nums">
+                  <span>سقف GMP ({cbsAnalytics.costPlusSummary.gmpUtilizationPct.toFixed(1)}٪):</span>
+                  <span className="font-mono">
+                    {formatAmount(cbsAnalytics.costPlusSummary.gmpCeiling)} (حاشیه:{" "}
+                    {formatAmount(cbsAnalytics.costPlusSummary.gmpHeadroom)})
+                  </span>
+                </div>
+              )}
           </div>
         </div>
 
@@ -1336,13 +1794,23 @@ export default function CbsManagement({
           </div>
           <div className="mt-2.5 grid grid-cols-3 gap-2 text-center">
             <div className="p-2 rounded-xl bg-stone-50 dark:bg-slate-800/60 border border-stone-200/60 dark:border-slate-700/60">
-              <span className="block text-[10px] text-stone-500 dark:text-slate-400">سرفصل‌ها</span>
+              <span className="block text-[10px] text-stone-500 dark:text-slate-400">
+                {activeProjectObj?.contractType === "COST_PLUS" ? "معاف از کارمزد" : "سرفصل‌ها"}
+              </span>
               <span className="text-xs font-black text-stone-900 dark:text-white font-mono tabular-nums">
-                {cbsAnalytics.parentNodesCount.toLocaleString("fa-IR")} گره
+                {activeProjectObj?.contractType === "COST_PLUS" && cbsAnalytics.costPlusSummary
+                  ? `${cbsAnalytics.costPlusSummary.exemptNodesCount.toLocaleString("fa-IR")} بخش`
+                  : `${cbsAnalytics.parentNodesCount.toLocaleString("fa-IR")} گره`}
               </span>
             </div>
             <div className="p-2 rounded-xl bg-amber-50/60 dark:bg-amber-950/30 border border-amber-200/60 dark:border-amber-800/50">
-              <span className="block text-[10px] text-amber-700 dark:text-amber-400">بسته‌های اجرایی</span>
+              <span className="block text-[10px] text-amber-700 dark:text-amber-400">
+                {activeProjectObj?.contractType === "LUMP_SUM"
+                  ? "مراحل پرداخت"
+                  : activeProjectObj?.contractType === "COST_PLUS"
+                    ? "بخش‌های هزینه"
+                    : "بسته‌های اجرایی"}
+              </span>
               <span className="text-xs font-black text-amber-900 dark:text-amber-300 font-mono tabular-nums">
                 {cbsAnalytics.leafCount.toLocaleString("fa-IR")} ردیف
               </span>
@@ -1350,16 +1818,16 @@ export default function CbsManagement({
             <div className="p-2 rounded-xl bg-emerald-50/60 dark:bg-emerald-950/30 border border-emerald-200/60 dark:border-emerald-800/50">
               {activeProjectObj?.contractType === "LUMP_SUM" ? (
                 <>
-                  <span className="block text-[10px] text-emerald-700 dark:text-emerald-400">مراحل تکمیل</span>
+                  <span className="block text-[10px] text-emerald-700 dark:text-emerald-400">مراحل مصوب</span>
                   <span className="text-xs font-black text-emerald-900 dark:text-emerald-300 font-mono tabular-nums">
                     {cbsAnalytics.completedMilestonesCount.toLocaleString("fa-IR")} مرحله
                   </span>
                 </>
-              ) : activeProjectObj?.contractType === "COST_PLUS" ? (
+              ) : activeProjectObj?.contractType === "COST_PLUS" && cbsAnalytics.costPlusSummary ? (
                 <>
-                  <span className="block text-[10px] text-emerald-700 dark:text-emerald-400">حق‌الزحمه پایه</span>
+                  <span className="block text-[10px] text-emerald-700 dark:text-emerald-400">نرخ مؤثر کارمزد</span>
                   <span className="text-xs font-black text-emerald-900 dark:text-emerald-300 font-mono tabular-nums">
-                    {cbsAnalytics.baseFeePercent}٪
+                    {cbsAnalytics.costPlusSummary.effectiveFeePercent.toFixed(2)}٪
                   </span>
                 </>
               ) : (
@@ -1375,6 +1843,136 @@ export default function CbsManagement({
         </div>
       </div>
 
+      {/* Row 1.5: Contractual & Legal Governance Terms Strip (LUMP_SUM / COST_PLUS) */}
+      {(isLumpSumContract || isCostPlusContract) && activeProjectObj && (
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-stone-200/80 dark:border-slate-800 px-5 py-3.5 shadow-2xs no-print">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-xs font-black text-stone-800 dark:text-slate-200">
+              <div className="w-7 h-7 rounded-lg bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-400 border border-amber-200/70 dark:border-amber-800/50 flex items-center justify-center shrink-0">
+                <Scale size={14} />
+              </div>
+              <span>
+                {isLumpSumContract
+                  ? "شرایط حقوقی و قراردادی سرجمع (Lump Sum)"
+                  : "ضوابط حقوقی و مالی مدیریت پیمان (Cost Plus)"}
+              </span>
+            </div>
+
+            {isLumpSumContract && (() => {
+              const ls = activeProjectObj.lumpSumTerms;
+              const basisLabel =
+                ls?.variationValuationBasis === "CONTRACT_BREAKDOWN"
+                  ? "آنالیز و تفکیک پیمان"
+                  : ls?.variationValuationBasis === "AGREED_INVOICE"
+                    ? "توافق‌نامه و فاکتور"
+                    : "فهرست‌بهای مبنا";
+              const adjLabel =
+                ls?.adjustmentType === "INDEX_BASED"
+                  ? "تعدیل شاخصی"
+                  : ls?.adjustmentType === "FORMULA_BASED"
+                    ? "تعدیل فرمولی"
+                    : "مقطوع (بدون تعدیل)";
+              return (
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] font-bold text-stone-600 dark:text-slate-300">
+                  <span>
+                    مبنای تغییرات:{" "}
+                    <strong className="text-stone-900 dark:text-white">
+                      {basisLabel}
+                      {ls?.variationReferencePriceList ? ` (${ls.variationReferencePriceList})` : ""}
+                    </strong>
+                  </span>
+                  <span className="text-stone-300 dark:text-slate-700" aria-hidden="true">|</span>
+                  <span className="font-mono tabular-nums">
+                    سقف تغییرات:{" "}
+                    <strong className="text-amber-700 dark:text-amber-400">
+                      ±{Number(ls?.maxVariationCeilingPercent ?? 10)}٪
+                    </strong>
+                  </span>
+                  <span className="text-stone-300 dark:text-slate-700" aria-hidden="true">|</span>
+                  <span className="font-mono tabular-nums">
+                    ضریب تغییرات:{" "}
+                    <strong className="text-stone-900 dark:text-white">
+                      {Number(ls?.variationCoefficient ?? 1)} ({Number(ls?.variationPlusMinusPercent ?? 0)}٪)
+                    </strong>
+                  </span>
+                  <span className="text-stone-300 dark:text-slate-700" aria-hidden="true">|</span>
+                  <span>
+                    تعدیل: <strong className="text-stone-900 dark:text-white">{adjLabel}</strong>
+                  </span>
+                </div>
+              );
+            })()}
+
+            {isCostPlusContract && (() => {
+              const cp = activeProjectObj.costPlusTerms;
+              const feeModelDesc =
+                cp?.feeModel === "TIERED_BY_CATEGORY"
+                  ? `طبقه‌بندی‌شده (مصالح ${cp.materialsFeePercent ?? 0}٪ · دستمزد ${cp.laborSubcontractorFeePercent ?? 0}٪ · ماشین‌آلات ${cp.machineryEquipmentFeePercent ?? 0}٪)`
+                  : cp?.feeModel === "FIXED_FEE_PLUS_PERCENT"
+                    ? `ثابت ماهانه ${formatAmount(Number(cp.fixedMonthlyFeeAmount || 0))} ${activeCurrency} + ${cp.baseManagementFeePercent ?? cbsAnalytics.baseFeePercent}٪`
+                    : `درصدی یکنواخت (${cp?.baseManagementFeePercent ?? cbsAnalytics.baseFeePercent}٪)`;
+              return (
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] font-bold text-stone-600 dark:text-slate-300">
+                  <span>
+                    مدل حق‌الزحمه:{" "}
+                    <strong className="text-indigo-700 dark:text-indigo-400">{feeModelDesc}</strong>
+                  </span>
+                  {Number(cp?.revolvingFundAmount || 0) > 0 && (
+                    <>
+                      <span className="text-stone-300 dark:text-slate-700" aria-hidden="true">|</span>
+                      <span className="font-mono tabular-nums">
+                        تنخواه گردان:{" "}
+                        <strong className="text-stone-900 dark:text-white">
+                          {formatAmount(Number(cp?.revolvingFundAmount || 0))} {activeCurrency} (شارژ در {Number(cp?.revolvingFundReplenishPercent ?? 70)}٪)
+                        </strong>
+                      </span>
+                    </>
+                  )}
+                  <span className="text-stone-300 dark:text-slate-700" aria-hidden="true">|</span>
+                  <span>
+                    مبنای کسور:{" "}
+                    <strong className="text-stone-900 dark:text-white">
+                      {cp?.deductionsOnFeeOnly ? "صرفاً بر حق‌الزحمه" : "کل صورت‌هزینه و حق‌الزحمه"}
+                    </strong>
+                  </span>
+                </div>
+              );
+            })()}
+          </div>
+
+          {isLumpSumContract && activeProjectObj.lumpSumTerms?.milestonePaymentPolicy && (
+            <div className="mt-2 pt-2 border-t border-stone-100 dark:border-slate-800 text-[11px] font-bold text-stone-500 dark:text-slate-400">
+              ضابطه پرداخت مراحل:{" "}
+              <span className="text-stone-700 dark:text-slate-300">
+                {activeProjectObj.lumpSumTerms.milestonePaymentPolicy}
+              </span>
+            </div>
+          )}
+          {isCostPlusContract &&
+            (activeProjectObj.costPlusTerms?.reimbursableCostsPolicy ||
+              activeProjectObj.costPlusTerms?.nonReimbursableCostsPolicy) && (
+              <div className="mt-2 pt-2 border-t border-stone-100 dark:border-slate-800 flex flex-wrap gap-x-6 gap-y-1 text-[11px] font-bold text-stone-500 dark:text-slate-400">
+                {activeProjectObj.costPlusTerms?.reimbursableCostsPolicy && (
+                  <span>
+                    هزینه‌های قابل بازپرداخت:{" "}
+                    <span className="text-emerald-700 dark:text-emerald-400">
+                      {activeProjectObj.costPlusTerms.reimbursableCostsPolicy}
+                    </span>
+                  </span>
+                )}
+                {activeProjectObj.costPlusTerms?.nonReimbursableCostsPolicy && (
+                  <span>
+                    غیرقابل بازپرداخت:{" "}
+                    <span className="text-rose-700 dark:text-rose-400">
+                      {activeProjectObj.costPlusTerms.nonReimbursableCostsPolicy}
+                    </span>
+                  </span>
+                )}
+              </div>
+            )}
+        </div>
+      )}
+
       {/* Row 2: Main Estimate-Style Table Workspace */}
       <div className="bg-white dark:bg-slate-900 rounded-3xl border border-stone-200/90 dark:border-slate-800 shadow-xs overflow-hidden min-h-[550px] flex flex-col no-print">
         {/* Primary Toolbar (matching Unit-Price Estimate) */}
@@ -1387,7 +1985,7 @@ export default function CbsManagement({
               />
               <input
                 type="text"
-                placeholder="جستجوی کد ساختار، عنوان بسته کاری یا واحد..."
+                placeholder={contractUiMeta.searchPlaceholder}
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 className="w-full bg-white dark:bg-slate-800 pr-11 pl-4 py-2.5 rounded-xl text-xs font-bold outline-none border border-stone-200 dark:border-slate-700 focus:border-stone-500 text-stone-800 dark:text-white transition-all shadow-2xs"
@@ -1399,9 +1997,9 @@ export default function CbsManagement({
                 <FolderKanban size={13} /> نمایش:
               </span>
               {[
-                { id: "ALL", label: "کل ساختار" },
-                { id: "HEADERS", label: "سرفصل‌ها" },
-                { id: "LEAVES", label: "بسته‌های اجرایی" },
+                { id: "ALL", label: contractUiMeta.allScopeLabel },
+                ...(hasHierarchicalStructure ? [{ id: "HEADERS", label: "سرفصل‌ها" }] : []),
+                { id: "LEAVES", label: contractUiMeta.leavesScopeLabel },
                 { id: "WITH_EV", label: "دارای کارکرد" },
               ].map((t) => (
                 <button
@@ -1442,7 +2040,10 @@ export default function CbsManagement({
         {/* Secondary Filter & Root-Chapter Grouping Bar (matching Unit-Price Estimate) */}
         <div className="px-5 py-3 bg-stone-50/70 dark:bg-slate-800/40 border-b border-stone-200/80 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
           <div className="text-[11px] font-bold text-stone-500 dark:text-slate-400">
-            تعداد کل ردیف‌های ساختار مبنا: <strong className="text-stone-800 dark:text-slate-200 font-mono tabular-nums">{currentProjectNodes.length.toLocaleString("fa-IR")}</strong>
+            {contractUiMeta.countSummaryLabel}{" "}
+            <strong className="text-stone-800 dark:text-slate-200 font-mono tabular-nums">
+              {currentProjectNodes.length.toLocaleString("fa-IR")}
+            </strong>
           </div>
 
           {/* Right Controls: Status Filter + Grouping Toggle + Expand/Collapse */}
@@ -1460,20 +2061,22 @@ export default function CbsManagement({
               <option value="DEACTIVATED">غیرفعال</option>
             </select>
 
-            <button
-              type="button"
-              onClick={() => setGroupByRootChapter((prev) => !prev)}
-              className={`px-3 py-1.5 rounded-xl text-[11px] font-bold border transition-all flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
-                groupByRootChapter
-                  ? "bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-300 border-amber-300 dark:border-amber-800"
-                  : "bg-white dark:bg-slate-800 text-stone-600 dark:text-slate-300 border-stone-200 dark:border-slate-700"
-              }`}
-            >
-              <Layers size={14} />
-              <span>{groupByRootChapter ? "گروه‌بندی سرفصلی: فعال" : "نمایش مسطح یکپارچه"}</span>
-            </button>
+            {hasHierarchicalStructure && (
+              <button
+                type="button"
+                onClick={() => setGroupByRootChapter((prev) => !prev)}
+                className={`px-3 py-1.5 rounded-xl text-[11px] font-bold border transition-all flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                  effectiveGroupByRootChapter
+                    ? "bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-300 border-amber-300 dark:border-amber-800"
+                    : "bg-white dark:bg-slate-800 text-stone-600 dark:text-slate-300 border-stone-200 dark:border-slate-700"
+                }`}
+              >
+                <Layers size={14} />
+                <span>{effectiveGroupByRootChapter ? "گروه‌بندی سرفصلی: فعال" : "نمایش مسطح یکپارچه"}</span>
+              </button>
+            )}
 
-            {groupByRootChapter && rootNodes.length > 0 && (
+            {effectiveGroupByRootChapter && rootNodes.length > 0 && (
               <div className="flex items-center gap-1">
                 <button
                   type="button"
@@ -1494,7 +2097,7 @@ export default function CbsManagement({
           </div>
         </div>
 
-        {/* Baseline Governance Notice Strip (1 concise hairline row) */}
+        {/* Baseline Governance Notice Strip + Quick Tab Navigation */}
         <div className="px-5 py-2.5 bg-[#faf8f4] dark:bg-slate-900 border-b border-stone-200/70 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-600 dark:text-slate-400">
           <div className="flex items-center gap-2">
             <Lock size={14} className="text-amber-600 shrink-0" />
@@ -1504,9 +2107,41 @@ export default function CbsManagement({
               <strong className="text-amber-700 dark:text-amber-400">تغییر مقادیر پیمان</strong> اعمال می‌شود.
             </span>
           </div>
-          <span className="text-[10px] font-mono tabular-nums text-stone-400">
-            کلیک روی هر ردیف جهت مشاهده شناسنامه کنترل هزینه و پیشرفت
-          </span>
+          {onNavigateTab ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => onNavigateTab("statements")}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-stone-200 dark:border-slate-700 text-[10.5px] font-bold text-stone-700 dark:text-slate-200 hover:border-amber-400 hover:text-amber-800 dark:hover:text-amber-300 transition-colors cursor-pointer"
+              >
+                <FileText size={12} />
+                <span>صورت‌وضعیت‌ها</span>
+                <ArrowUpLeft size={11} />
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigateTab("variation")}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-stone-200 dark:border-slate-700 text-[10.5px] font-bold text-stone-700 dark:text-slate-200 hover:border-amber-400 hover:text-amber-800 dark:hover:text-amber-300 transition-colors cursor-pointer"
+              >
+                <Scale size={12} />
+                <span>تغییر مقادیر و الحاقیه</span>
+                <ArrowUpLeft size={11} />
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigateTab("discrepancy")}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-stone-200 dark:border-slate-700 text-[10.5px] font-bold text-stone-700 dark:text-slate-200 hover:border-amber-400 hover:text-amber-800 dark:hover:text-amber-300 transition-colors cursor-pointer"
+              >
+                <GitCompare size={12} />
+                <span>تحلیل مغایرت</span>
+                <ArrowUpLeft size={11} />
+              </button>
+            </div>
+          ) : (
+            <span className="text-[10px] font-mono tabular-nums text-stone-400">
+              کلیک روی هر ردیف جهت مشاهده شناسنامه کنترل هزینه و پیشرفت
+            </span>
+          )}
         </div>
 
         {/* Main Data Table */}
@@ -1518,25 +2153,25 @@ export default function CbsManagement({
                   ردیف
                 </th>
                 <th className="py-3.5 px-4 w-36 border-l border-[#ece5d8]/60 dark:border-slate-800">
-                  کد و سطح ساختار
+                  {contractUiMeta.codeColHeader}
                 </th>
                 <th className="py-3.5 px-4 min-w-[260px] border-l border-[#ece5d8]/60 dark:border-slate-800">
-                  شرح بسته کاری و مشخصات قراردادی
+                  {contractUiMeta.titleColHeader}
                 </th>
                 <th className="py-3.5 px-3 w-28 text-center border-l border-[#ece5d8]/60 dark:border-slate-800">
                   واحد و مقدار
                 </th>
                 <th className="py-3.5 px-4 w-28 text-center border-l border-[#ece5d8]/60 dark:border-slate-800">
-                  ضریب وزن (٪)
+                  {contractUiMeta.weightColHeader}
                 </th>
                 <th className="py-3.5 px-4 w-36 text-left border-l border-[#ece5d8]/60 dark:border-slate-800">
-                  بهای واحد / تغییرات
+                  {contractUiMeta.unitPriceColHeader}
                 </th>
                 <th className="py-3.5 px-4 w-40 text-left border-l border-[#ece5d8]/60 dark:border-slate-800">
-                  برآورد مبنا ({activeCurrency})
+                  {contractUiMeta.budgetColHeader}
                 </th>
                 <th className="py-3.5 px-4 w-48 text-center border-l border-[#ece5d8]/60 dark:border-slate-800">
-                  کارکرد محقق‌شده و مانده (EV / ETC)
+                  {contractUiMeta.evColHeader}
                 </th>
                 <th className="py-3.5 px-3 w-28 text-center border-l border-[#ece5d8]/60 dark:border-slate-800">
                   وضعیت
@@ -1575,7 +2210,7 @@ export default function CbsManagement({
                     </div>
                   </td>
                 </tr>
-              ) : !groupByRootChapter ? (
+              ) : !effectiveGroupByRootChapter ? (
                 filteredNodes.map((node, idx) => renderEstimateTableRow(node, idx))
               ) : (
                 (() => {
@@ -1594,6 +2229,11 @@ export default function CbsManagement({
                       (n) => getRootAncestorId(n) === rootId && n.id !== rootId,
                     );
                     const includeRootItself = filteredNodes.some((n) => n.id === rootId);
+                    const rootHasAnyDescendants = (childrenMap.get(rootId)?.length || 0) > 0;
+                    // Prevent duplicate header + row rendering for standalone leaf root nodes
+                    if (!rootHasAnyDescendants && includeRootItself) {
+                      return renderEstimateTableRow(rootNode, runningIdx++);
+                    }
                     const isCollapsed = !hasSearchOrScope && !!collapsedRootChapters[rootId];
                     const rootBudget = getAggregatedBudget(rootId, currentProjectNodes);
                     const rootEvPct = getRealizedProgressPercent(rootId, currentProjectNodes);
@@ -1676,10 +2316,6 @@ export default function CbsManagement({
                           </td>
                         </tr>
                         {!isCollapsed &&
-                          groupItems.length === 0 &&
-                          includeRootItself &&
-                          renderEstimateTableRow(rootNode, runningIdx++)}
-                        {!isCollapsed &&
                           groupItems.map((child) => renderEstimateTableRow(child, runningIdx++))}
                       </React.Fragment>
                     );
@@ -1695,7 +2331,7 @@ export default function CbsManagement({
                     <div className="flex items-center gap-3">
                       <Sigma size={18} className="text-[#ffc745]" />
                       <span className="font-black text-xs">
-                        جمع کل ساختار شکست نمایش داده شده ({filteredNodes.length.toLocaleString("fa-IR")} ردیف)
+                        {contractUiMeta.footerTitle} ({filteredNodes.length.toLocaleString("fa-IR")} ردیف)
                       </span>
                     </div>
                   </td>
@@ -1706,13 +2342,31 @@ export default function CbsManagement({
                     </span>
                   </td>
                   <td className="py-3.5 px-4 text-left border-r border-stone-800">
-                    <span className="text-[10px] font-bold text-stone-400">واحد: {activeCurrency}</span>
+                    {isCostPlusContract ? (
+                      <>
+                        <div className="text-[9px] font-bold text-indigo-300">
+                          کارمزد ({visibleSummaryTotals.costPlusEffectiveFeePct.toFixed(2)}٪)
+                        </div>
+                        <div className="font-mono tabular-nums font-black text-indigo-200 text-xs">
+                          +{formatAmount(visibleSummaryTotals.costPlusFeeSum)}
+                        </div>
+                      </>
+                    ) : (
+                      <span className="text-[10px] font-bold text-stone-400">واحد: {activeCurrency}</span>
+                    )}
                   </td>
                   <td className="py-3.5 px-4 text-left border-r border-stone-800 bg-white/5">
-                    <div className="text-[9px] font-bold text-[#ffc745]">جمع کل برآورد مبنا</div>
+                    <div className="text-[9px] font-bold text-[#ffc745]">
+                      {contractUiMeta.footerBudgetLabel}
+                    </div>
                     <div className="font-mono tabular-nums font-black text-[#ffc745] text-sm">
                       {formatAmount(visibleSummaryTotals.budgetSum)}
                     </div>
+                    {isCostPlusContract && visibleSummaryTotals.costPlusFeeSum > 0 && (
+                      <div className="text-[9.5px] font-mono tabular-nums text-indigo-200 mt-0.5">
+                        با کارمزد: {formatAmount(visibleSummaryTotals.budgetSum + visibleSummaryTotals.costPlusFeeSum)}
+                      </div>
+                    )}
                   </td>
                   <td className="py-3.5 px-4 text-center border-r border-stone-800">
                     <div className="text-[9px] font-bold text-emerald-300">
@@ -1725,7 +2379,7 @@ export default function CbsManagement({
                   <td colSpan={2} className="py-3.5 px-4 text-center border-r border-stone-800">
                     <span className="text-[10px] font-bold text-stone-300 tabular-nums">
                       تطابق با پیمان:{" "}
-                      {cbsAnalytics.initialContractBudget > 0
+                      {cbsAnalytics.currentContractBudget > 0
                         ? `${cbsAnalytics.budgetMatchPct.toFixed(1)}٪`
                         : "—"}
                     </span>
@@ -1774,21 +2428,32 @@ export default function CbsManagement({
                 const parentNode = detailNode.parentId
                   ? currentProjectNodes.find((p) => p.id === detailNode.parentId)
                   : null;
-                const wbsRow = (activeProjectObj?.wbsScheduleMapping || []).find(
-                  (w: any) => String(w.cbsCode).trim() === String(detailNode.code).trim(),
+                const detailNormCode = normalizeCbsCode(detailNode.code);
+                const cbsMapRow = (activeProjectObj?.cbsMapping || []).find(
+                  (m: any) => normalizeCbsCode(m.cbsCode) === detailNormCode,
                 );
+                const wbsRow =
+                  cbsMapRow ||
+                  (activeProjectObj?.wbsScheduleMapping || []).find(
+                    (w: any) => normalizeCbsCode(w.cbsCode) === detailNormCode,
+                  );
                 const milestoneCond = (detailNode as any).milestoneCondition || wbsRow?.milestoneCondition;
-                const feePct =
-                  (detailNode as any).costPlusFeePercent ??
-                  wbsRow?.costPlusFeePercent ??
-                  cbsAnalytics.baseFeePercent;
+                const detailWbsCode = (detailNode as any).wbsCode || wbsRow?.wbsCode;
+                const detailTargetDate =
+                  (detailNode as any).targetDate || wbsRow?.targetDate || wbsRow?.baselineEndDate;
+                const detailFeeInfo =
+                  activeProjectObj?.contractType === "COST_PLUS"
+                    ? resolveCostPlusNodeFeeInfo(detailNode, activeProjectObj, wbsRow, aggBgt)
+                    : null;
 
                 return (
                   <>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                       <div className="p-3.5 rounded-2xl bg-[#faf8f4] dark:bg-slate-800/60 border border-[#ece5d8] dark:border-slate-700">
                         <span className="text-[10px] font-bold text-stone-500 dark:text-slate-400 block">
-                          بودجه مصوب مبنا (BAC)
+                          {activeProjectObj?.contractType === "COST_PLUS"
+                            ? "هزینه مستقیم هدف (Direct Cost)"
+                            : "بودجه مصوب مبنا (BAC)"}
                         </span>
                         <span className="text-sm font-black font-mono tabular-nums text-stone-900 dark:text-white mt-1 block">
                           {formatAmount(aggBgt)} {activeCurrency}
@@ -1796,7 +2461,7 @@ export default function CbsManagement({
                       </div>
                       <div className="p-3.5 rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-800/50">
                         <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 block">
-                          ارزش کسب‌شده (EV · {realPct.toFixed(1)}٪)
+                          ارزش کسب‌شده مصوب (EV · {realPct.toFixed(1)}٪)
                         </span>
                         <span className="text-sm font-black font-mono tabular-nums text-emerald-800 dark:text-emerald-300 mt-1 block">
                           {formatAmount(ev)} {activeCurrency}
@@ -1855,23 +2520,55 @@ export default function CbsManagement({
                     </div>
 
                     {activeProjectObj?.contractType === "LUMP_SUM" && (
-                      <div className="p-3.5 bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 rounded-2xl flex items-center justify-between text-xs font-bold">
-                        <span className="text-amber-800 dark:text-amber-300">شرط آزادسازی مرحله (Milestone):</span>
-                        <span className="font-black text-amber-950 dark:text-amber-200">
-                          {milestoneCond || "پیشرفت فیزیکی مستمر"}
-                        </span>
+                      <div className="p-3.5 bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 rounded-2xl space-y-2 text-xs font-bold">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-amber-800 dark:text-amber-300">شرط آزادسازی مرحله (Milestone):</span>
+                          <span className="font-black text-amber-950 dark:text-amber-200">
+                            {milestoneCond || "پیشرفت فیزیکی مستمر"}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-amber-200/70 dark:border-amber-800/50 text-[11px]">
+                          <span className="text-amber-800 dark:text-amber-300">
+                            کد WBS:{" "}
+                            <strong className="font-mono text-amber-950 dark:text-amber-100">
+                              {detailWbsCode || "ثبت نشده"}
+                            </strong>
+                          </span>
+                          <span className="text-amber-800 dark:text-amber-300">
+                            تاریخ هدف:{" "}
+                            <strong className="font-mono tabular-nums text-amber-950 dark:text-amber-100">
+                              {detailTargetDate || "ثبت نشده"}
+                            </strong>
+                          </span>
+                        </div>
                       </div>
                     )}
 
-                    {activeProjectObj?.contractType === "COST_PLUS" && (
-                      <div className="p-3.5 bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/60 rounded-2xl flex items-center justify-between text-xs font-bold">
-                        <span className="text-indigo-800 dark:text-indigo-300">
-                          حق‌الزحمه مدیریت پیمان و سقف کل تعهد:
-                        </span>
-                        <span className="font-mono tabular-nums font-black text-indigo-950 dark:text-indigo-200">
-                          {feePct}٪ · سقف کل:{" "}
-                          {formatAmount(Math.round(aggBgt * (1 + Number(feePct) / 100)))} {activeCurrency}
-                        </span>
+                    {activeProjectObj?.contractType === "COST_PLUS" && detailFeeInfo && (
+                      <div className="p-3.5 bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/60 rounded-2xl space-y-2 text-xs font-bold">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-indigo-800 dark:text-indigo-300">
+                            حق‌الزحمه مدیریت پیمان و سقف کل تعهد:
+                          </span>
+                          {detailFeeInfo.isFeeExempt ? (
+                            <span className="font-black text-sky-800 dark:text-sky-300">
+                              معاف از کارمزد (۰٪) · جمع تعهد: {formatAmount(detailFeeInfo.directCost)} {activeCurrency}
+                            </span>
+                          ) : (
+                            <span className="font-mono tabular-nums font-black text-indigo-950 dark:text-indigo-200">
+                              {detailFeeInfo.feePercent}٪ (+{formatAmount(detailFeeInfo.feeAmount)}) · جمع با کارمزد:{" "}
+                              {formatAmount(detailFeeInfo.totalWithFee)} {activeCurrency}
+                            </span>
+                          )}
+                        </div>
+                        {detailFeeInfo.costCategory && (
+                          <div className="flex items-center justify-between pt-2 border-t border-indigo-200/70 dark:border-indigo-800/50 text-[11px]">
+                            <span className="text-indigo-800 dark:text-indigo-300">دسته هزینه (Cost Category):</span>
+                            <span className="font-black text-indigo-950 dark:text-indigo-100">
+                              {detailFeeInfo.costCategory}
+                            </span>
+                          </div>
+                        )}
                       </div>
                     )}
 
@@ -1897,7 +2594,35 @@ export default function CbsManagement({
               })()}
             </div>
 
-            <div className="p-4 bg-[#faf8f4] dark:bg-slate-800/80 border-t border-[#ece5d8] dark:border-slate-800 flex items-center justify-end gap-2">
+            <div className="p-4 bg-[#faf8f4] dark:bg-slate-800/80 border-t border-[#ece5d8] dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              {onNavigateTab ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDetailModalNodeId(null);
+                      onNavigateTab("variation");
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/60 font-bold text-xs rounded-xl hover:bg-amber-100 transition-all cursor-pointer"
+                  >
+                    <Scale size={14} />
+                    <span>تغییر مقادیر / الحاقیه</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDetailModalNodeId(null);
+                      onNavigateTab("statements");
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white dark:bg-slate-800 text-stone-700 dark:text-slate-200 border border-stone-200 dark:border-slate-700 font-bold text-xs rounded-xl hover:bg-stone-100 transition-all cursor-pointer"
+                  >
+                    <FileText size={14} />
+                    <span>صورت‌وضعیت‌ها</span>
+                  </button>
+                </div>
+              ) : (
+                <div />
+              )}
               <button
                 type="button"
                 onClick={() => setDetailModalNodeId(null)}
@@ -1955,7 +2680,7 @@ export default function CbsManagement({
 
       {/* Official 3-Mode Baseline Estimate Print Studio */}
       <CbsEstimateOfficialPrintModal
-        isOpen={isPrintModalOpen}
+        isOpen={isPrintModalOpen && hasProjectAccess}
         onClose={() => setIsPrintModalOpen(false)}
         project={activeProjectObj}
         allNodes={currentProjectNodes as any}
@@ -1975,6 +2700,8 @@ export default function CbsManagement({
           .filter(Boolean)
           .join(" / ")}
       />
+      </>
+      )}
     </div>
   );
 }

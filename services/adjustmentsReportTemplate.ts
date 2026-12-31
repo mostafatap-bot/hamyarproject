@@ -10,14 +10,19 @@ import {
 } from '../types';
 import { WorkflowService } from './workflowService';
 import {
+  CbsAdjustmentMode,
   compareStatementsSequence,
   computeAdjustmentChapterValue,
   computeAdjustmentStatutoryEstimate,
+  computeCbsStatementPeriodBreakdown,
   evaluateMetreRowFinancials,
   isAdjustmentRecordApproved,
   isDocumentArchived,
   isMinuteAllowedInStatementStatus,
   isStatementActiveInChain,
+  normalizeCbsCodeClean,
+  resolveCbsAdjustmentConfig,
+  resolveCbsRootEffectiveAmountFromBreakdown,
 } from './financialCalculationEngine';
 import {
   OfficialEstimateReportParts,
@@ -117,7 +122,10 @@ export interface ComputedAdjustmentBreakdown {
   flatRows: ComputedAdjustmentChapterRow[];
   totalBaseWorkAmount: number;
   excludedInvoiceAmount: number;
+  excludedForeignAmount: number;
   starredTotalAmount: number;
+  adjustmentMode?: CbsAdjustmentMode | 'FEHREST_INDEX';
+  formulaFixedCoeff?: number;
   grossAdjustment: number;
   deductedProvisional: number;
   netPayableAdjustment: number;
@@ -182,6 +190,8 @@ export interface ComputedAdjustmentComparisonRow {
 
 export interface ComputedAdjustmentWorkspace {
   isCBS: boolean;
+  isLumpSum: boolean;
+  projCbsNodes: any[];
   contractBaseIndexPeriod: string;
   initialBudget: number;
   allBreakdowns: ComputedAdjustmentBreakdown[];
@@ -320,6 +330,7 @@ const calculateChapterAdjustmentValue = (
   capIdx?: number,
   starredPortionAmount?: number,
   starredBaseIndexOverride?: number,
+  adjustableFactor?: number,
 ) =>
   computeAdjustmentChapterValue({
     amount,
@@ -331,6 +342,7 @@ const calculateChapterAdjustmentValue = (
     capIdx,
     starredPortionAmount,
     starredBaseIndexOverride,
+    adjustableFactor,
   });
 
 export const computeAdjustmentWorkspace = ({
@@ -355,6 +367,7 @@ export const computeAdjustmentWorkspace = ({
     cType === 'LUMP_SUM' ||
     cType === 'COST_PLUS' ||
     cType === 'ساختار شکست' ||
+    cType === 'سرجمع' ||
     cType === 'WBS';
 
   // Combine statements prop with hamyar_cbs_statements safely
@@ -656,83 +669,26 @@ export const computeAdjustmentWorkspace = ({
       return res;
     }
 
-    // CASE 2: CBS Statement with values
+    // CASE 2: CBS / Lump-Sum Statement with values — uses authoritative engine (including cumulative maps)
     if ((stmt as any).values && Array.isArray((stmt as any).values)) {
-      const nodeMap = new Map<string, any>();
-      projCbsNodes.forEach((n) => nodeMap.set(String(n.id), n));
-
-      const netMap = new Map<string, number>();
-      const currMap = new Map<string, number>();
-      const prevMap = new Map<string, number>();
-      let totalPeriod = 0;
-
-      (stmt as any).values.forEach((v: any) => {
-        const node = nodeMap.get(String(v.cbsId));
-        if (!node) return;
-        const hasChildValues = projCbsNodes.some(
-          (child) =>
-            String(child.parentId) === String(node.id) &&
-            (stmt as any).values.some((sv: any) => String(sv.cbsId) === String(child.id)),
-        );
-        if (hasChildValues) return;
-
-        const currProg = Number(v.currentProgressPercent) || 0;
-        const prevProg = Number(v.previousProgressPercent) || 0;
-        const periodProg = Math.max(0, currProg - prevProg);
-
-        let nodeBudget = Number(node.budget) || 0;
-        if (nodeBudget === 0 && node.quantity && node.unitPrice) {
-          nodeBudget = Number(node.quantity) * Number(node.unitPrice);
-        }
-
-        let periodAmt = 0;
-        let currAmt = 0;
-        let prevAmt = 0;
-        if (periodProg > 0 && nodeBudget > 0) {
-          periodAmt = (periodProg / 100) * nodeBudget;
-          currAmt = (currProg / 100) * nodeBudget;
-          prevAmt = (prevProg / 100) * nodeBudget;
-        } else if (v.currentQuantity && v.currentQuantity > 0 && node.unitPrice) {
-          periodAmt = Number(v.currentQuantity) * Number(node.unitPrice);
-          currAmt = periodAmt;
-        } else if (currProg > 0 && nodeBudget > 0 && prevProg === 0) {
-          periodAmt = (currProg / 100) * nodeBudget;
-          currAmt = periodAmt;
-        }
-
-        if (periodAmt > 0 || currAmt > 0) {
-          totalPeriod += periodAmt;
-          let currNode: any = node;
-          const visited = new Set<string>();
-          while (currNode && !visited.has(String(currNode.id))) {
-            visited.add(String(currNode.id));
-            let cCode = currNode.code ? String(currNode.code).trim() : '';
-            if (cCode.length === 1 && !isNaN(Number(cCode))) cCode = '0' + cCode;
-            if (cCode) {
-              netMap.set(cCode, (netMap.get(cCode) || 0) + periodAmt);
-              currMap.set(cCode, (currMap.get(cCode) || 0) + currAmt);
-              prevMap.set(cCode, (prevMap.get(cCode) || 0) + prevAmt);
-            }
-            if (currNode.parentId && nodeMap.has(String(currNode.parentId))) {
-              currNode = nodeMap.get(String(currNode.parentId));
-            } else if (currNode.code && String(currNode.code).includes('.')) {
-              const pCode = String(currNode.code).split('.').slice(0, -1).join('.');
-              currNode = projCbsNodes.find((pn) => pn.code === pCode) || null;
-            } else {
-              currNode = null;
-            }
-          }
-        }
+      const defaultCbsCfg = resolveCbsAdjustmentConfig(project, undefined, { enforceContractTerms: true });
+      const cbsBd = computeCbsStatementPeriodBreakdown({
+        projectId: String(selectedProjectId || ''),
+        statement: stmt,
+        cbsNodes: projCbsNodes,
+        excludeForeignPortion: defaultCbsCfg.excludeForeignPortion,
+        foreignCurrencyPortionPercent: defaultCbsCfg.foreignCurrencyPortionPercent,
+        projectCurrency: project?.currency || 'ریال',
       });
 
       const res: StmtBreakdownCache = {
-        netMap,
-        currMap,
-        prevMap,
-        starredNetMap: new Map(),
-        excludedInvoiceAmount: 0,
-        starredAmount: 0,
-        totalNetPeriod: totalPeriod,
+        netMap: cbsBd.chapterMap,
+        currMap: cbsBd.currCumulativeMap,
+        prevMap: cbsBd.prevCumulativeMap,
+        starredNetMap: cbsBd.voChapterMap,
+        excludedInvoiceAmount: cbsBd.totalExcludedForeignWork,
+        starredAmount: cbsBd.totalVoEligibleRialWork,
+        totalNetPeriod: cbsBd.totalEligibleRialWork,
       };
       stmtBreakdownCache.set(cacheKey, res);
       return res;
@@ -749,13 +705,28 @@ export const computeAdjustmentWorkspace = ({
   ): string => {
     if (explicitTitle && explicitTitle.trim() !== '') return explicitTitle;
     if (isCBS) {
-      const matchedNode = projCbsNodes.find(
+      const normTarget = normalizeCbsCodeClean(chapterCode);
+      const exactNode = projCbsNodes.find(
         (n) =>
-          n.code === chapterCode ||
-          String(n.code || '').startsWith(chapterCode + '.') ||
-          String(n.code || '').split('.')[0] === chapterCode,
+          normalizeCbsCodeClean(n.code) === normTarget ||
+          String(n.code || '').trim() === String(chapterCode || '').trim(),
       );
-      if (matchedNode?.title) return matchedNode.title;
+      if (exactNode?.title || exactNode?.name) {
+        return String(exactNode.title || exactNode.name).trim();
+      }
+      const prefixNode = projCbsNodes.find(
+        (n) => {
+          const nc = normalizeCbsCodeClean(n.code);
+          return Boolean(
+            normTarget &&
+              (nc.startsWith(`${normTarget}.`) || nc.split('.')[0] === normTarget),
+          );
+        },
+      );
+      if (prefixNode?.title || prefixNode?.name) {
+        return String(prefixNode.title || prefixNode.name).trim();
+      }
+      return normTarget ? `بسته کاری ${normTarget}` : 'سرفصل ساختار شکست';
     }
     if (disciplineKey === 'CIVIL') {
       const matchedEst = projEstimates.filter(
@@ -822,8 +793,29 @@ export const computeAdjustmentWorkspace = ({
           totalNetPeriod: 0,
         };
 
+    const recIsCbs = Boolean(isCBS && linkedStmt && Array.isArray((linkedStmt as any).values));
+    const cbsCfg = recIsCbs
+      ? resolveCbsAdjustmentConfig(project, rec, { enforceContractTerms: true })
+      : null;
+    const cbsBd =
+      recIsCbs && linkedStmt
+        ? computeCbsStatementPeriodBreakdown({
+            projectId: String(selectedProjectId || ''),
+            statement: linkedStmt,
+            cbsNodes: projCbsNodes,
+            excludeForeignPortion: cbsCfg!.excludeForeignPortion,
+            foreignCurrencyPortionPercent: cbsCfg!.foreignCurrencyPortionPercent,
+            projectCurrency: project?.currency || 'ریال',
+          })
+        : null;
+
     const totalDays = Math.max(1, Number(rec.totalDays) || 1);
-    const coeff = Number(rec.coefficient) || 0.95;
+    const coeff =
+      rec.coefficient !== undefined && Number.isFinite(Number(rec.coefficient))
+        ? Number(rec.coefficient)
+        : cbsCfg
+          ? cbsCfg.suggestedDefaultCoeff
+          : 0.95;
     const delayType = (rec.delayType || 'ON_TIME') as
       | 'ON_TIME'
       | 'AUTHORIZED_DELAY'
@@ -848,35 +840,88 @@ export const computeAdjustmentWorkspace = ({
       let periodAdjustmentSum = 0;
 
       const rows: ComputedAdjustmentChapterRow[] = (period.indices || []).map((idx) => {
-        const { disciplineKey, chapterCode } = parseCompositeChapterKey(
-          idx.chapterCode,
-          idx.discipline,
-        );
-        const compKey = makeCompositeChapterKey(disciplineKey, chapterCode);
+        const normCbsCode = normalizeCbsCodeClean(idx.chapterCode);
+        const parsedKey = isCBS
+          ? {
+              disciplineKey: idx.discipline || 'CBS',
+              chapterCode: normCbsCode || String(idx.chapterCode || '').trim(),
+            }
+          : parseCompositeChapterKey(idx.chapterCode, idx.discipline);
+        const { disciplineKey, chapterCode } = parsedKey;
+        const compKey = isCBS
+          ? chapterCode
+          : makeCompositeChapterKey(disciplineKey, chapterCode);
         const discInfo =
           KNOWN_DISCIPLINES.find((d) => d.key === disciplineKey) || KNOWN_DISCIPLINES[0];
 
         const snapLine = frozenSnap?.chapterLines?.find(
           (l) =>
             l.periodId === period.id &&
-            (l.chapterCode === idx.chapterCode || l.chapterCode === compKey),
+            (l.chapterCode === idx.chapterCode ||
+              l.chapterCode === compKey ||
+              (isCBS && normalizeCbsCodeClean(l.chapterCode) === chapterCode)),
         );
 
         const liveAmounts = getEffectiveAmountAndCum(idx.chapterCode, disciplineKey, bd);
-        const periodAmt = snapLine ? snapLine.periodWorkAmount : liveAmounts.periodAmt;
-        const currCum = snapLine ? snapLine.currCumulativeWork : liveAmounts.currCum;
-        const prevCum = snapLine ? snapLine.prevCumulativeWork : liveAmounts.prevCum;
-        const starredAmt = snapLine ? snapLine.starredPortionAmount : liveAmounts.starredAmt;
+        const cbsLivePeriodAmt =
+          recIsCbs && cbsBd
+            ? resolveCbsRootEffectiveAmountFromBreakdown({
+                rootCode: idx.chapterCode,
+                cbsNodes: projCbsNodes,
+                projectId: String(selectedProjectId || ''),
+                amountMap: cbsBd.chapterMap,
+                selectedCodes: rec.selectedRootCodes,
+              })
+            : liveAmounts.periodAmt;
+        const cbsLiveVoAmt =
+          recIsCbs && cbsBd
+            ? resolveCbsRootEffectiveAmountFromBreakdown({
+                rootCode: idx.chapterCode,
+                cbsNodes: projCbsNodes,
+                projectId: String(selectedProjectId || ''),
+                amountMap: cbsBd.voChapterMap,
+                selectedCodes: rec.selectedRootCodes,
+              })
+            : liveAmounts.starredAmt;
+
+        const cbsLivePrevCum =
+          recIsCbs && cbsBd
+            ? resolveCbsRootEffectiveAmountFromBreakdown({
+                rootCode: idx.chapterCode,
+                cbsNodes: projCbsNodes,
+                projectId: String(selectedProjectId || ''),
+                amountMap: cbsBd.prevCumulativeMap,
+                selectedCodes: rec.selectedRootCodes,
+              })
+            : liveAmounts.prevCum;
+        const cbsLiveCurrCum =
+          recIsCbs && cbsBd
+            ? resolveCbsRootEffectiveAmountFromBreakdown({
+                rootCode: idx.chapterCode,
+                cbsNodes: projCbsNodes,
+                projectId: String(selectedProjectId || ''),
+                amountMap: cbsBd.currCumulativeMap,
+                selectedCodes: rec.selectedRootCodes,
+              })
+            : liveAmounts.currCum;
+
+        const periodAmt = snapLine ? snapLine.periodWorkAmount : cbsLivePeriodAmt;
+        const currCum = snapLine ? snapLine.currCumulativeWork : cbsLiveCurrCum;
+        const prevCum = snapLine ? snapLine.prevCumulativeWork : cbsLivePrevCum;
+        const starredAmt = snapLine ? snapLine.starredPortionAmount : cbsLiveVoAmt;
 
         const effectiveStarredBase =
           snapLine?.starredBaseIndex ??
           (idx.starredBaseIndex && idx.starredBaseIndex > 0
             ? idx.starredBaseIndex
-            : rec.starredBaseIndexOverride);
+            : recIsCbs && cbsBd
+              ? (cbsBd.voWeightedBaseIndexMap.get(normCbsCode) ?? rec.starredBaseIndexOverride)
+              : rec.starredBaseIndexOverride);
 
         const baseIdxVal = snapLine ? snapLine.baseIndex : Number(idx.baseIndex) || 0;
         const perfIdxVal = snapLine ? snapLine.performanceIndex : Number(idx.performanceIndex) || 0;
         const capIdxVal = snapLine ? snapLine.capIndex : idx.capIndex;
+        const adjFactor = snapLine?.adjustableFactor ?? (cbsCfg ? cbsCfg.adjustableFactor : 1);
 
         const calcRes = calculateChapterAdjustmentValue(
           periodAmt,
@@ -888,6 +933,7 @@ export const computeAdjustmentWorkspace = ({
           capIdxVal,
           starredAmt,
           effectiveStarredBase,
+          adjFactor,
         );
 
         const rowVal = snapLine ? snapLine.adjustmentAmount : calcRes.val;
@@ -903,7 +949,7 @@ export const computeAdjustmentWorkspace = ({
           weightedRawGrowthSum += periodShareWork * (rowEffPerf / baseIdxVal - 1);
         }
 
-        const kFactor = baseIdxVal > 0 ? (rowEffPerf / baseIdxVal - 1) * coeff : 0;
+        const kFactor = baseIdxVal > 0 ? (rowEffPerf / baseIdxVal - 1) * coeff * adjFactor : 0;
 
         return {
           periodId: period.id,
@@ -994,10 +1040,26 @@ export const computeAdjustmentWorkspace = ({
         : Math.round(totalWeightedWork),
       excludedInvoiceAmount: frozenSnap
         ? frozenSnap.excludedInvoiceAmount
-        : Math.round(bd.excludedInvoiceAmount),
+        : recIsCbs
+          ? 0
+          : Math.round(bd.excludedInvoiceAmount),
+      excludedForeignAmount: frozenSnap
+        ? Math.round(Number(frozenSnap.excludedForeignTotalAmount || 0))
+        : recIsCbs && cbsBd
+          ? Math.round(cbsBd.totalExcludedForeignWork)
+          : 0,
       starredTotalAmount: frozenSnap
         ? frozenSnap.starredTotalAmount
-        : Math.round(bd.starredAmount),
+        : recIsCbs && cbsBd
+          ? Math.round(cbsBd.totalVoEligibleRialWork)
+          : Math.round(bd.starredAmount),
+      adjustmentMode: frozenSnap?.adjustmentMode || (cbsCfg ? cbsCfg.mode : 'FEHREST_INDEX'),
+      formulaFixedCoeff:
+        frozenSnap?.formulaFixedCoeff !== undefined
+          ? frozenSnap.formulaFixedCoeff
+          : cbsCfg?.mode === 'CBS_FORMULA_EPC'
+            ? cbsCfg.fixedCoeff
+            : undefined,
       grossAdjustment,
       deductedProvisional,
       netPayableAdjustment,
@@ -1395,8 +1457,13 @@ export const computeAdjustmentWorkspace = ({
     config.includeDigitalSignatures,
   );
 
+  const isLumpSum =
+    String(project?.contractType || '').trim().toUpperCase() === 'LUMP_SUM';
+
   return {
     isCBS,
+    isLumpSum,
+    projCbsNodes,
     contractBaseIndexPeriod,
     initialBudget,
     allBreakdowns: filteredBreakdowns,
@@ -1717,7 +1784,13 @@ const renderSummaryAllHtml = (
     ${ADJUSTMENT_CUSTOM_CSS}
     ${kpiCards}
     <div class="adj-section-title">
-      <span>فهرست تراز زنجیره‌ای برگه‌های تعدیل آحاد بها (بخشنامه ۱۷۳۰۷۳/۱۰۱)</span>
+      <span>${
+        ws.isLumpSum
+          ? 'فهرست تراز زنجیره‌ای برگه‌های تعدیل قرارداد سرجمع (بخشنامه ۶۴۰۵)'
+          : ws.isCBS
+            ? 'فهرست تراز زنجیره‌ای برگه‌های تعدیل قرارداد EPC/CBS (نشریه ۵۴۹۰)'
+            : 'فهرست تراز زنجیره‌ای برگه‌های تعدیل آحاد بها (بخشنامه ۱۷۳۰۷۳/۱۰۱)'
+      }</span>
       <span>واحد مبالغ: ${escapeHtml(currency)}</span>
     </div>
     <table class="adj-table">
@@ -1798,8 +1871,18 @@ const renderSingleCalculationHtml = (
       <strong>ضریب بخشنامه:</strong> ${formatFaNumber(rec.coefficient || 0.95, 2)} &nbsp;|&nbsp;
       <strong>کل روزهای دوره کارکرد:</strong> ${(rec.totalDays || 30).toLocaleString('fa-IR')} روز &nbsp;|&nbsp;
       <strong>وضعیت مدت پیمان:</strong> ${escapeHtml(bd.delayTypeLabel)}
-      ${rec.excludeInvoiceItems !== false ? ` &nbsp;|&nbsp; <strong>اقلام فاکتوری:</strong> کسر خودکار (${formatFaCurrency(bd.excludedInvoiceAmount)} ${escapeHtml(currency)})` : ''}
-      ${hasAnyStarredOverride ? ` &nbsp;|&nbsp; <strong>شاخص مبنای اقلام ستاره‌دار (I₀*):</strong> ${rec.starredBaseIndexOverride && rec.starredBaseIndexOverride > 0 ? `${formatFaNumber(rec.starredBaseIndexOverride, 2)} (${escapeHtml(rec.starredBasePeriodTitle || 'توافقی')})` : 'اختصاصی به تفکیک هر فصل'}` : ''}
+      ${
+        ws.isCBS
+          ? `${bd.excludedForeignAmount > 0 ? ` &nbsp;|&nbsp; <strong>بخش ارزی خارج‌شده:</strong> ${formatFaCurrency(bd.excludedForeignAmount)} ${escapeHtml(currency)}` : ''}${
+              bd.adjustmentMode === 'CBS_FORMULA_EPC' && bd.formulaFixedCoeff !== undefined
+                ? ` &nbsp;|&nbsp; <strong>ضریب ثابت غیرمشمول (a):</strong> ${formatFaNumber(bd.formulaFixedCoeff * 100, 1)}٪ (ضریب تعدیل‌پذیر ۱−a: ${formatFaNumber((1 - bd.formulaFixedCoeff) * 100, 1)}٪)`
+                : ''
+            }`
+          : rec.excludeInvoiceItems !== false
+            ? ` &nbsp;|&nbsp; <strong>اقلام فاکتوری:</strong> کسر خودکار (${formatFaCurrency(bd.excludedInvoiceAmount)} ${escapeHtml(currency)})`
+            : ''
+      }
+      ${hasAnyStarredOverride ? ` &nbsp;|&nbsp; <strong>${ws.isCBS ? 'شاخص مبنای بسته‌های جدید VO (I₀*)' : 'شاخص مبنای اقلام ستاره‌دار (I₀*)'}:</strong> ${rec.starredBaseIndexOverride && rec.starredBaseIndexOverride > 0 ? `${formatFaNumber(rec.starredBaseIndexOverride, 2)} (${escapeHtml(rec.starredBasePeriodTitle || 'توافقی')})` : 'اختصاصی به تفکیک هر سرفصل'}` : ''}
       ${hasFrozenSnapshot ? ` &nbsp;|&nbsp; <strong>وضعیت اسنپ‌شات مالی:</strong> قفل‌شده و غیرقابل تغییر` : ''}
     </div>
   `;
@@ -1827,10 +1910,10 @@ const renderSingleCalculationHtml = (
                   <tr>
                     <th style="width:24px;">ردیف</th>
                     <th style="width:82px;">${ws.isCBS ? 'بخش' : 'رشته فهرست‌بها'}</th>
-                    <th>کد و عنوان فصل / سرفصل</th>
+                    <th>${ws.isCBS ? 'کد و عنوان سرفصل / مرحله' : 'کد و عنوان فصل / سرفصل'}</th>
                     ${showCumCols ? '<th>کارکرد تجمعی قبلی</th><th>کارکرد تجمعی فعلی</th>' : ''}
                     <th>خالص کارکرد دوره (ΔM)</th>
-                    ${showStarredCol ? '<th>سهم ستاره‌دار</th>' : ''}
+                    ${showStarredCol ? `<th>${ws.isCBS ? 'سهم بسته جدید VO' : 'سهم ستاره‌دار'}</th>` : ''}
                     <th style="width:52px;">شاخص مبنا (I₀)</th>
                     <th style="width:52px;">شاخص دوره (I)</th>
                     ${showCapCol ? '<th style="width:54px;">سقف مجاز</th>' : ''}
@@ -1845,7 +1928,7 @@ const renderSingleCalculationHtml = (
                         <tr>
                           <td class="num-cell">${(rIdx + 1).toLocaleString('fa-IR')}</td>
                           <td class="num-cell"><span class="pill-tag">${escapeHtml(r.disciplineTitle)}</span></td>
-                          <td class="desc-cell">فصل ${escapeHtml(r.chapterCode)} — ${escapeHtml(r.chapterTitle)}</td>
+                          <td class="desc-cell">${ws.isCBS ? 'سرفصل' : 'فصل'} ${escapeHtml(r.chapterCode)} — ${escapeHtml(r.chapterTitle)}</td>
                           ${
                             showCumCols
                               ? `<td class="num-cell">${formatFaCurrency(r.prevCumulativeWork)}</td><td class="num-cell">${formatFaCurrency(r.currCumulativeWork)}</td>`
@@ -1882,7 +1965,14 @@ const renderSingleCalculationHtml = (
           })
           .join('');
 
-  const statutory = computeAdjustmentStatutoryEstimate(bd.netPayableAdjustment, project);
+  const statutory = computeAdjustmentStatutoryEstimate(bd.netPayableAdjustment, project, {
+    chapterLines: bd.flatRows.map((r) => ({
+      chapterCode: r.chapterCode,
+      periodWorkAmount: r.periodWorkAmount,
+      adjustmentAmount: r.adjustmentAmount,
+    })),
+    cbsNodes: ws.projCbsNodes,
+  });
   const statutoryDetailsParts = [
     `حسن انجام کار (${formatFaNumber(statutory.goodPerformancePct, 1)}٪): ${formatFaCurrency(statutory.goodPerformanceDeduction)}`,
     `بیمه (${formatFaNumber(statutory.insurancePct, 1)}٪): ${formatFaCurrency(statutory.insuranceDeduction)}`,
@@ -1899,7 +1989,11 @@ const renderSingleCalculationHtml = (
       <div class="adj-settlement-title">خلاصه تسویه مالی و زنجیره تجمعی تعدیل (${escapeHtml(currency)})</div>
       <table class="adj-settlement-grid">
         <tr>
-          <td>جمع کارکرد موزون مشمول تعدیل دوره (پس از کسر ${formatFaCurrency(bd.excludedInvoiceAmount)} فاکتوری)</td>
+          <td>${
+            ws.isCBS
+              ? `جمع کارکرد ریالی مشمول تعدیل دوره${bd.excludedForeignAmount > 0 ? ` (پس از کسر ${formatFaCurrency(bd.excludedForeignAmount)} بخش ارزی)` : ''}${bd.adjustmentMode === 'CBS_FORMULA_EPC' && bd.formulaFixedCoeff !== undefined ? ` — ضریب تعدیل‌پذیر (۱−a): ${formatFaNumber((1 - bd.formulaFixedCoeff) * 100, 1)}٪` : ''}`
+              : `جمع کارکرد موزون مشمول تعدیل دوره (پس از کسر ${formatFaCurrency(bd.excludedInvoiceAmount)} فاکتوری)`
+          }</td>
           <td style="text-align:left; font-weight:700;">${formatFaCurrency(bd.totalBaseWorkAmount)} ${escapeHtml(currency)}</td>
         </tr>
         <tr>
@@ -1962,6 +2056,11 @@ const renderDisciplineChapterSummaryHtml = (
   const grandAdj = groups.reduce((s, g) => s + g.totalAdjustment, 0);
   const grandK = grandWork > 0 ? grandAdj / grandWork : 0;
 
+  const isCbs = ws.isCBS;
+  const isLumpSum = ws.isLumpSum;
+  const groupUnitLabel = isCbs ? 'بخش' : 'رشته';
+  const itemUnitLabel = isCbs ? 'سرفصل' : 'فصل';
+
   return `
     ${ADJUSTMENT_CUSTOM_CSS}
     <div class="adj-meta-banner">
@@ -1970,18 +2069,24 @@ const renderDisciplineChapterSummaryHtml = (
       <strong>تجمیع چنددوره‌ای:</strong> ${bd.periodGroups.length.toLocaleString('fa-IR')} دوره شاخص
     </div>
     <div class="adj-section-title">
-      <span>خلاصه مالی تعدیل به تفکیک رشته‌های فهرست‌بها (جمع کل رشته‌ها)</span>
+      <span>${
+        isLumpSum
+          ? 'خلاصه مالی تعدیل به تفکیک بخش‌های مراحل پرداخت سرجمع'
+          : isCbs
+            ? 'خلاصه مالی تعدیل به تفکیک بخش‌های ساختار شکست (CBS)'
+            : 'خلاصه مالی تعدیل به تفکیک رشته‌های فهرست‌بها (جمع کل رشته‌ها)'
+      }</span>
       <span>واحد مبالغ: ${escapeHtml(currency)}</span>
     </div>
     <table class="adj-table">
       <thead>
         <tr>
           <th style="width:28px;">ردیف</th>
-          <th>رشته فهرست‌بها / بخش</th>
-          <th>تعداد فصول</th>
+          <th>${isCbs ? 'بخش ساختار شکست (CBS)' : 'رشته فهرست‌بها / بخش'}</th>
+          <th>${isCbs ? 'تعداد سرفصل‌ها' : 'تعداد فصول'}</th>
           <th>کارکرد مشمول تعدیل</th>
-          <th>میانگین ضریب K رشته</th>
-          <th>مبلغ تعدیل ناخالص رشته</th>
+          <th>میانگین ضریب K ${groupUnitLabel}</th>
+          <th>مبلغ تعدیل ناخالص ${groupUnitLabel}</th>
           <th>سهم از کل تعدیل دوره</th>
         </tr>
       </thead>
@@ -2004,7 +2109,7 @@ const renderDisciplineChapterSummaryHtml = (
       </tbody>
       <tfoot>
         <tr>
-          <td colspan="3" class="desc-cell">جمع کل تمامی رشته‌ها</td>
+          <td colspan="3" class="desc-cell">${isCbs ? 'جمع کل تمامی بخش‌ها' : 'جمع کل تمامی رشته‌ها'}</td>
           <td class="num-cell">${formatFaCurrency(grandWork)}</td>
           <td class="num-cell">${formatSignedPct(grandK * 100, 2)}</td>
           <td class="num-cell ${grandAdj >= 0 ? 'pos-val' : 'neg-val'}">${formatSignedCurrency(grandAdj)}</td>
@@ -2016,20 +2121,20 @@ const renderDisciplineChapterSummaryHtml = (
       .map(
         (g) => `
           <div class="adj-period-banner">
-            <span>تفکیک فصول ${escapeHtml(g.disciplineTitle)}</span>
-            <span>جمع تعدیل رشته: ${formatSignedCurrency(g.totalAdjustment)} ${escapeHtml(currency)}</span>
+            <span>${isCbs ? 'تفکیک سرفصل‌های' : 'تفکیک فصول'} ${escapeHtml(g.disciplineTitle)}</span>
+            <span>جمع تعدیل ${groupUnitLabel}: ${formatSignedCurrency(g.totalAdjustment)} ${escapeHtml(currency)}</span>
           </div>
           <table class="adj-table">
             <thead>
               <tr>
                 <th style="width:28px;">ردیف</th>
-                <th style="width:52px;">کد فصل</th>
-                <th>عنوان فصل / سرفصل</th>
+                <th style="width:64px;">${isCbs ? 'کد سرفصل' : 'کد فصل'}</th>
+                <th>${isCbs ? 'عنوان سرفصل / مرحله' : 'عنوان فصل / سرفصل'}</th>
                 <th>کارکرد مشمول تعدیل</th>
                 <th>میانگین شاخص مبنا</th>
                 <th>میانگین شاخص موثر</th>
-                <th>ضریب موثر فصل (K)</th>
-                <th>مبلغ تعدیل فصل</th>
+                <th>ضریب موثر ${itemUnitLabel} (K)</th>
+                <th>مبلغ تعدیل ${itemUnitLabel}</th>
                 <th style="width:56px;">سهم (٪)</th>
               </tr>
             </thead>
@@ -2083,17 +2188,18 @@ const renderComparisonHtml = (
   }
 
   const cmp = ws.comparison;
+  const isCbs = ws.isCBS;
 
   const rowsHtml =
     cmp.rows.length === 0
-      ? `<tr><td colspan="11" class="num-cell" style="padding:14px;">تفاوتی میان این دو برگه تعدیل با فیلتر فعلی یافت نشد.</td></tr>`
+      ? `<tr><td colspan="12" class="num-cell" style="padding:14px;">تفاوتی میان این دو برگه تعدیل با فیلتر فعلی یافت نشد.</td></tr>`
       : cmp.rows
           .map(
             (r, idx) => `
               <tr>
                 <td class="num-cell">${(idx + 1).toLocaleString('fa-IR')}</td>
                 <td class="num-cell"><span class="pill-tag">${escapeHtml(r.disciplineTitle)}</span></td>
-                <td class="desc-cell">فصل ${escapeHtml(r.chapterCode)} — ${escapeHtml(r.chapterTitle)}</td>
+                <td class="desc-cell">${isCbs ? 'سرفصل' : 'فصل'} ${escapeHtml(r.chapterCode)} — ${escapeHtml(r.chapterTitle)}</td>
                 <td class="num-cell">${formatFaCurrency(r.baseWorkAmount)}</td>
                 <td class="num-cell">${formatFaCurrency(r.currWorkAmount)}</td>
                 <td class="num-cell">${formatFaNumber(r.baseAvgIndex, 2)}</td>
@@ -2128,7 +2234,7 @@ const renderComparisonHtml = (
       <div class="adj-kpi-card">
         <div class="adj-kpi-lbl">مابه‌التفاوت تعدیل (اختلاف کل)</div>
         <div class="adj-kpi-val ${cmp.diffTotal >= 0 ? 'pos-val' : 'neg-val'}">${formatSignedCurrency(cmp.diffTotal)} ${escapeHtml(currency)}</div>
-        <div class="adj-kpi-sub">${cmp.rows.length.toLocaleString('fa-IR')} فصل مقایسه‌شده</div>
+        <div class="adj-kpi-sub">${cmp.rows.length.toLocaleString('fa-IR')} ${isCbs ? 'سرفصل' : 'فصل'} مقایسه‌شده</div>
       </div>
       <div class="adj-kpi-card">
         <div class="adj-kpi-lbl">خالص قابل پرداخت درج‌شده</div>
@@ -2137,15 +2243,15 @@ const renderComparisonHtml = (
       </div>
     </div>
     <div class="adj-section-title">
-      <span>مقایسه فصل‌به‌فصل کارکرد، شاخص و ضریب تعدیل</span>
+      <span>${isCbs ? 'مقایسه سرفصل‌به‌سرفصل کارکرد، شاخص و ضریب تعدیل' : 'مقایسه فصل‌به‌فصل کارکرد، شاخص و ضریب تعدیل'}</span>
       <span>واحد مبالغ: ${escapeHtml(currency)}</span>
     </div>
     <table class="adj-table">
       <thead>
         <tr>
           <th style="width:26px;">ردیف</th>
-          <th style="width:76px;">رشته</th>
-          <th>فصل / سرفصل</th>
+          <th style="width:76px;">${isCbs ? 'بخش' : 'رشته'}</th>
+          <th>${isCbs ? 'سرفصل / مرحله' : 'فصل / سرفصل'}</th>
           <th>کارکرد مبنا</th>
           <th>کارکرد فعلی</th>
           <th>شاخص مبنا</th>
@@ -2162,7 +2268,7 @@ const renderComparisonHtml = (
       </tbody>
       <tfoot>
         <tr>
-          <td colspan="9" class="desc-cell">جمع کل مقایسه فصل‌به‌فصل</td>
+          <td colspan="9" class="desc-cell">${isCbs ? 'جمع کل مقایسه سرفصل‌به‌سرفصل' : 'جمع کل مقایسه فصل‌به‌فصل'}</td>
           <td class="num-cell">${formatSignedCurrency(cmp.baseTotalNet)}</td>
           <td class="num-cell">${formatSignedCurrency(cmp.currTotalNet)}</td>
           <td class="num-cell ${cmp.diffTotal >= 0 ? 'pos-val' : 'neg-val'}">${formatSignedCurrency(cmp.diffTotal)}</td>
@@ -2192,25 +2298,43 @@ export const buildOfficialAdjustmentReportParts = (
 
   switch (config.kind) {
     case 'SUMMARY_ALL': {
-      reportTitle = 'گزارش جامع و تراز تجمعی تعدیل‌های آحاد بها';
-      subTitle = ws.isCBS
-        ? 'قراردادهای ساختار شکست هزینه (CBS) — بخشنامه ۱۷۳۰۷۳/۱۰۱'
-        : 'قراردادهای فهرست‌بهایی — کنترل پیوستگی و زنجیره تعدیل دوره‌ها';
-      docCode = 'ADJ-SUM-101';
+      reportTitle = ws.isLumpSum
+        ? 'گزارش جامع و تراز تجمعی تعدیل قرارداد سرجمع'
+        : ws.isCBS
+          ? 'گزارش جامع و تراز تجمعی تعدیل قرارداد EPC/CBS'
+          : 'گزارش جامع و تراز تجمعی تعدیل‌های آحاد بها';
+      subTitle = ws.isLumpSum
+        ? 'قرارداد سرجمع (بخشنامه ۶۴۰۵) — کنترل پیوستگی و زنجیره تعدیل دوره‌ها'
+        : ws.isCBS
+          ? 'قراردادهای ساختار شکست هزینه / EPC (نشریه ۵۴۹۰) — کنترل پیوستگی و زنجیره تعدیل'
+          : 'قراردادهای فهرست‌بهایی — کنترل پیوستگی و زنجیره تعدیل دوره‌ها';
+      docCode = ws.isLumpSum ? 'ADJ-SUM-LS' : ws.isCBS ? 'ADJ-SUM-EPC' : 'ADJ-SUM-101';
       innerSectionsHtml = renderSummaryAllHtml(project, ws, config);
       break;
     }
     case 'SINGLE_CALCULATION': {
-      reportTitle = `برگه رسمی محاسبات تعدیل آحاد بها — شماره ${adjNum}`;
-      subTitle = `بخشنامه ۱۷۳۰۷۳/۱۰۱ — مرتبط با صورت‌وضعیت کارکرد شماره ${ws.targetBreakdown?.linkedStatement?.number || '---'}`;
+      reportTitle = ws.isLumpSum
+        ? `برگه رسمی محاسبات تعدیل قرارداد سرجمع — شماره ${adjNum}`
+        : ws.isCBS
+          ? `برگه رسمی محاسبات تعدیل قرارداد EPC/CBS — شماره ${adjNum}`
+          : `برگه رسمی محاسبات تعدیل آحاد بها — شماره ${adjNum}`;
+      subTitle = ws.isLumpSum
+        ? `بخشنامه ۶۴۰۵ — مرتبط با صورت‌وضعیت کارکرد شماره ${ws.targetBreakdown?.linkedStatement?.number || '---'}`
+        : ws.isCBS
+          ? `نشریه ۵۴۹۰ — مرتبط با صورت‌وضعیت کارکرد شماره ${ws.targetBreakdown?.linkedStatement?.number || '---'}`
+          : `بخشنامه ۱۷۳۰۷۳/۱۰۱ — مرتبط با صورت‌وضعیت کارکرد شماره ${ws.targetBreakdown?.linkedStatement?.number || '---'}`;
       docCode = `ADJ-CLC-${adjNum}`;
       scopeText = `${ws.targetBreakdown?.adjTypeLabel || '---'} · ${ws.targetBreakdown?.delayTypeLabel || '---'}`;
       innerSectionsHtml = renderSingleCalculationHtml(project, ws, config);
       break;
     }
     case 'DISCIPLINE_CHAPTER_SUMMARY': {
-      reportTitle = `خلاصه تعدیل به تفکیک رشته‌ها و فصول — برگه شماره ${adjNum}`;
-      subTitle = 'تجمیع چنددوره‌ای کارکرد پایه، ضریب موثر تعدیل (K) و سهم هر فصل';
+      reportTitle = ws.isCBS
+        ? `خلاصه تعدیل به تفکیک بخش‌ها و سرفصل‌ها — برگه شماره ${adjNum}`
+        : `خلاصه تعدیل به تفکیک رشته‌ها و فصول — برگه شماره ${adjNum}`;
+      subTitle = ws.isCBS
+        ? 'تجمیع چنددوره‌ای کارکرد مشمول، ضریب موثر تعدیل (K) و سهم هر سرفصل'
+        : 'تجمیع چنددوره‌ای کارکرد پایه، ضریب موثر تعدیل (K) و سهم هر فصل';
       docCode = `ADJ-DIS-${adjNum}`;
       scopeText = `${ws.targetBreakdown?.periodGroups.length || 0} دوره شاخص`;
       innerSectionsHtml = renderDisciplineChapterSummaryHtml(project, ws);
@@ -2218,7 +2342,9 @@ export const buildOfficialAdjustmentReportParts = (
     }
     case 'COMPARISON': {
       reportTitle = `گزارش مقایسه و مابه‌التفاوت تعدیل — برگه شماره ${adjNum}`;
-      subTitle = 'تطبیق تعدیل علی‌الحساب و قطعی / مابه‌التفاوت فصل‌به‌فصل';
+      subTitle = ws.isCBS
+        ? 'تطبیق تعدیل علی‌الحساب و قطعی / مابه‌التفاوت سرفصل‌به‌سرفصل'
+        : 'تطبیق تعدیل علی‌الحساب و قطعی / مابه‌التفاوت فصل‌به‌فصل';
       docCode = `ADJ-CMP-${adjNum}`;
       scopeText = ws.comparison.baseLabel;
       innerSectionsHtml = renderComparisonHtml(project, ws);
@@ -2318,17 +2444,18 @@ export const exportAdjustmentReportCsv = (
     });
   } else if (config.kind === 'DISCIPLINE_CHAPTER_SUMMARY') {
     fileName = `ADJ_Chapters_${adjNum}_${safeProj}.csv`;
+    const isCbs = ws.isCBS;
     lines.push(
       [
         'ردیف',
-        'رشته',
-        'کد فصل',
-        'عنوان فصل',
+        isCbs ? 'بخش' : 'رشته',
+        isCbs ? 'کد سرفصل' : 'کد فصل',
+        isCbs ? 'عنوان سرفصل' : 'عنوان فصل',
         'کارکرد مشمول تعدیل',
         'میانگین شاخص مبنا',
         'میانگین شاخص موثر',
         'ضریب موثر K (%)',
-        'مبلغ تعدیل فصل',
+        isCbs ? 'مبلغ تعدیل سرفصل' : 'مبلغ تعدیل فصل',
         'سهم از کل (%)',
       ]
         .map(escapeCsvCell)
@@ -2358,12 +2485,13 @@ export const exportAdjustmentReportCsv = (
     });
   } else if (config.kind === 'COMPARISON') {
     fileName = `ADJ_Compare_${adjNum}_${safeProj}.csv`;
+    const isCbs = ws.isCBS;
     lines.push(
       [
         'ردیف',
-        'رشته',
-        'کد فصل',
-        'عنوان فصل',
+        isCbs ? 'بخش' : 'رشته',
+        isCbs ? 'کد سرفصل' : 'کد فصل',
+        isCbs ? 'عنوان سرفصل' : 'عنوان فصل',
         'کارکرد مبنا',
         'کارکرد فعلی',
         'شاخص مبنا',
@@ -2400,24 +2528,30 @@ export const exportAdjustmentReportCsv = (
     });
   } else {
     fileName = `ADJ_Calculation_${adjNum}_${safeProj}.csv`;
+    const isCbs = ws.isCBS;
+    const adjustableFactorVal =
+      ws.targetBreakdown?.formulaFixedCoeff !== undefined
+        ? Math.max(0, 1 - Number(ws.targetBreakdown.formulaFixedCoeff)).toFixed(2)
+        : '1.00';
     lines.push(
       [
         'ردیف',
         'دوره شاخص',
         'روزهای دوره',
-        'رشته',
-        'کد فصل',
-        'عنوان فصل',
+        isCbs ? 'بخش' : 'رشته',
+        isCbs ? 'کد سرفصل' : 'کد فصل',
+        isCbs ? 'عنوان سرفصل' : 'عنوان فصل',
         'کارکرد تجمعی قبلی',
         'کارکرد تجمعی فعلی',
         'خالص کارکرد دوره (ΔM)',
-        'سهم ستاره‌دار',
+        isCbs ? 'سهم بسته جدید VO' : 'سهم ستاره‌دار',
         'شاخص مبنا (I0)',
-        'شاخص مبنای ستاره‌دار (I0*)',
+        isCbs ? 'شاخص مبنای VO (I0*)' : 'شاخص مبنای ستاره‌دار (I0*)',
         'شاخص دوره (I)',
         'شاخص سقف مجاز',
-        'ضریب تعدیل فصل (Kf %)',
-        'مبلغ تعدیل فصل',
+        'ضریب تعدیل‌پذیر (1-a)',
+        isCbs ? 'ضریب تعدیل سرفصل (Kf %)' : 'ضریب تعدیل فصل (Kf %)',
+        isCbs ? 'مبلغ تعدیل سرفصل' : 'مبلغ تعدیل فصل',
         'وضعیت اسنپ‌شات',
       ]
         .map(escapeCsvCell)
@@ -2445,6 +2579,7 @@ export const exportAdjustmentReportCsv = (
           r.starredBaseIndexOverride ?? '',
           r.performanceIndex,
           r.capIndex ?? r.performanceIndex,
+          adjustableFactorVal,
           (r.kFactor * 100).toFixed(2),
           Math.round(r.adjustmentAmount),
           snapshotStatusLabel,

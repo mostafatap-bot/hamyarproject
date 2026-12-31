@@ -69,6 +69,8 @@ export interface ProjectFinancialMetrics {
   gmpUtilizationPct?: number;
   revolvingFundAmount?: number;
   managementFeePercent?: number;
+  fixedMonthlyFeeAmount?: number;
+  deductionsOnFeeOnly?: boolean;
   isNewWorkOver10: boolean;
   isOver25: boolean;
   isNear25: boolean;
@@ -1122,9 +1124,18 @@ export const ContractsPortfolioView: React.FC<ContractsPortfolioViewProps> = ({
                                   بند ج: {fin.newWorkPct}٪ از ۱۰٪
                                 </div>
                               )}
-                              {fin.canonicalType === 'COST_PLUS' && (fin.revolvingFundAmount || 0) > 0 && (
+                              {fin.canonicalType === 'COST_PLUS' && ((fin.revolvingFundAmount || 0) > 0 || fin.deductionsOnFeeOnly) && (
                                 <div className="text-[10px] font-bold text-sky-600 dark:text-sky-400 tabular-nums">
-                                  تنخواه: {Number(fin.revolvingFundAmount).toLocaleString('fa-IR')}
+                                  {(fin.revolvingFundAmount || 0) > 0
+                                    ? `تنخواه: ${Number(fin.revolvingFundAmount).toLocaleString('fa-IR')}`
+                                    : ''}
+                                  {(fin.revolvingFundAmount || 0) > 0 && fin.deductionsOnFeeOnly ? ' · ' : ''}
+                                  {fin.deductionsOnFeeOnly ? 'کسور بر کارمزد' : ''}
+                                </div>
+                              )}
+                              {fin.canonicalType === 'LUMP_SUM' && (
+                                <div className="text-[10px] font-bold text-stone-500 dark:text-slate-400 tabular-nums">
+                                  {(p.cbsMapping || []).length.toLocaleString('fa-IR')} مرحله · {fin.isAdjustmentAllowed ? 'مشمول تعدیل' : 'مقطوع'}
                                 </div>
                               )}
                               {(fin.inProgressWork || 0) > 0 && (
@@ -1650,6 +1661,12 @@ export const ContractsPortfolioView: React.FC<ContractsPortfolioViewProps> = ({
                             <span className={fin.isNewWorkOver10 ? 'text-rose-600 font-black' : ''}>
                               بند ج: {fin.newWorkPct}٪
                             </span>
+                          )}
+                          {fin.canonicalType === 'COST_PLUS' && fin.deductionsOnFeeOnly && (
+                            <span className="text-sky-600 dark:text-sky-400 font-black">کسور بر کارمزد</span>
+                          )}
+                          {fin.canonicalType === 'LUMP_SUM' && (
+                            <span>{(p.cbsMapping || []).length.toLocaleString('fa-IR')} مرحله</span>
                           )}
                         </div>
                       </div>

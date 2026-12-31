@@ -262,7 +262,11 @@ export type MultiplierResolver = (
   itemCode: string,
   itemType?: ItemType,
   independentCoef?: number,
-  options?: { priceListId?: string; isUnbudgetedBasePriceListItem?: boolean },
+  options?: {
+    priceListId?: string;
+    isUnbudgetedBasePriceListItem?: boolean;
+    cbsNodeId?: string;
+  },
 ) => {
   total: number;
   base?: number;
@@ -420,6 +424,8 @@ export const computeSingleMinuteReportData = ({
 
     const multObj = getMultipliers(code, resolvedType, m.independentCoefficient, {
       isUnbudgetedBasePriceListItem: isUnbudgetedBase,
+      priceListId: m.priceListId,
+      cbsNodeId: (m as any).cbsNodeId,
     });
     const effectiveMultiplier = multObj.total;
     const unitPrice = Number(getRowEffectivePrice(m)) || 0;
@@ -729,11 +735,21 @@ export const buildOfficialSingleMinuteReportParts = (
   const cleanMinNo = String(minute.number || minute.id || '001').replace(/\s+/g, '-');
   const docCode = `PMIS-MIN-${(contractNo !== '---' ? contractNo : project?.id || '001').replace(/\s+/g, '-')}-${cleanMinNo}`;
   const isFull = config.mode === 'FULL';
+  const isCostPlusReport = project?.contractType === 'COST_PLUS';
+  const isLumpSumReport = project?.contractType === 'LUMP_SUM';
 
   const reportTitle = isCbs
-    ? isFull
-      ? `صورت‌جلسه رسمی پیشرفت و کارکرد ساختار شکست شماره ${minute.number}`
-      : `روکش و خلاصه سرفصل‌های صورت‌جلسه ساختار شکست شماره ${minute.number}`
+    ? isCostPlusReport
+      ? isFull
+        ? `صورت‌جلسه رسمی تأیید هزینه‌های مستقیم و حق‌الزحمه مدیریت پیمان شماره ${minute.number}`
+        : `روکش و خلاصه هزینه‌های مستقیم و حق‌الزحمه مدیریت پیمان شماره ${minute.number}`
+      : isLumpSumReport
+        ? isFull
+          ? `صورت‌جلسه رسمی تحقق مراحل پرداخت قرارداد سرجمع شماره ${minute.number}`
+          : `روکش و خلاصه مراحل پرداخت قرارداد سرجمع شماره ${minute.number}`
+        : isFull
+          ? `صورت‌جلسه رسمی پیشرفت و کارکرد ساختار شکست شماره ${minute.number}`
+          : `روکش و خلاصه سرفصل‌های صورت‌جلسه ساختار شکست شماره ${minute.number}`
     : isFull
       ? `صورت‌جلسه رسمی کارگاهی و ریزمتره احجام عملیات شماره ${minute.number}`
       : `خلاصه مدیریتی صورت‌جلسه کارگاهی شماره ${minute.number}`;
@@ -882,16 +898,34 @@ export const buildOfficialSingleMinuteReportParts = (
   const minuteContractSharePct =
     contractBudgetSafe > 0 ? (data.totalWithCoeff / contractBudgetSafe) * 100 : 0;
 
+  const totalCostPlusFee = isCostPlusReport ? data.totalWithCoeff - data.totalRaw : 0;
+
   const financialHtml = isCbs
     ? `
     <section class="keep-together block-gap">
-      <div class="section-bar">${formatFaNumber(sectionNum++)}. تراز مالی، سهم وزنی و خلاصه سرفصل‌های ساختار شکست صورت‌جلسه</div>
+      <div class="section-bar">${formatFaNumber(sectionNum++)}. ${
+        isCostPlusReport
+          ? 'تراز مالی، تفکیک هزینه مستقیم و حق‌الزحمه مدیریت پیمان'
+          : isLumpSumReport
+            ? 'تراز مالی، سهم وزنی و خلاصه مراحل پرداخت قرارداد سرجمع'
+            : 'تراز مالی، سهم وزنی و خلاصه سرفصل‌های ساختار شکست صورت‌جلسه'
+      }</div>
       <table class="formal-table summary-kpi-table">
         <thead>
           <tr>
             <th>تعداد ردیف کارکرد</th>
-            <th>مبلغ کل کارکرد تأییدشده (${escapeHtml(currency)})</th>
-            <th>سهم وزنی از کل پیمان</th>
+            ${
+              isCostPlusReport
+                ? `
+                  <th>جمع هزینه مستقیم (${escapeHtml(currency)})</th>
+                  <th>حق‌الزحمه مدیریت (${escapeHtml(currency)})</th>
+                  <th>مبلغ کل قابل پرداخت (${escapeHtml(currency)})</th>
+                `
+                : `
+                  <th>مبلغ کل کارکرد تأییدشده (${escapeHtml(currency)})</th>
+                  <th>سهم وزنی از کل پیمان</th>
+                `
+            }
             ${
               data.hasAudit
                 ? `
@@ -905,8 +939,18 @@ export const buildOfficialSingleMinuteReportParts = (
         <tbody>
           <tr>
             <td class="num-cell strong">${formatFaNumber(data.totalRowCount)}</td>
-            <td class="num-cell strong">${formatFaCurrency(data.totalWithCoeff)}</td>
-            <td class="num-cell strong">${contractBudgetSafe > 0 ? `${formatFaNumber(minuteContractSharePct, 3)}٪` : '---'}</td>
+            ${
+              isCostPlusReport
+                ? `
+                  <td class="num-cell">${formatFaCurrency(data.totalRaw)}</td>
+                  <td class="num-cell">${formatFaCurrency(totalCostPlusFee)}</td>
+                  <td class="num-cell strong">${formatFaCurrency(data.totalWithCoeff)}</td>
+                `
+                : `
+                  <td class="num-cell strong">${formatFaCurrency(data.totalWithCoeff)}</td>
+                  <td class="num-cell strong">${contractBudgetSafe > 0 ? `${formatFaNumber(minuteContractSharePct, 3)}٪` : '---'}</td>
+                `
+            }
             ${
               data.hasAudit
                 ? `
@@ -1079,11 +1123,33 @@ export const buildOfficialSingleMinuteReportParts = (
   const cbsColsBeforeAmount = 4 + (showAuditCols ? 3 : 1) + 1;
   const cbsTotalCols = cbsColsBeforeAmount + 2;
 
+  const lumpSumMilestoneMetaByCode = new Map<string, { condition?: string; targetDate?: string }>();
+  if (isLumpSumReport && project) {
+    const rawMaps = [
+      ...((project as any).wbsScheduleMapping || []),
+      ...((project as any).cbsMapping || []),
+    ];
+    rawMaps.forEach((m: any) => {
+      const c = String(m?.cbsCode || m?.code || '').trim();
+      if (!c) return;
+      lumpSumMilestoneMetaByCode.set(c, {
+        condition: m?.milestoneCondition || undefined,
+        targetDate: m?.targetDate || undefined,
+      });
+    });
+  }
+
   const detailsHtml = isFull
     ? isCbs
       ? `
       <section class="block-gap">
-        <div class="section-bar">${formatFaNumber(sectionNum++)}. جدول ریز کارکرد و پیشرفت بسته‌های کاری ساختار شکست (به تفکیک بخش کلان و سرفصل)</div>
+        <div class="section-bar">${formatFaNumber(sectionNum++)}. ${
+          isCostPlusReport
+            ? 'جدول ریز هزینه‌های مستقیم قابل بازپرداخت و حق‌الزحمه مدیریت پیمان (به تفکیک سرفصل هزینه)'
+            : isLumpSumReport
+              ? 'جدول ریز پیشرفت مراحل پرداخت و مایلستون‌های قرارداد سرجمع'
+              : 'جدول ریز کارکرد و پیشرفت بسته‌های کاری ساختار شکست (به تفکیک بخش کلان و سرفصل)'
+        }</div>
         ${
           data.priceLists.length > 0
             ? data.priceLists
@@ -1093,14 +1159,14 @@ export const buildOfficialSingleMinuteReportParts = (
                     <div class="pricelist-block">
                       <div class="pricelist-banner">
                         <span>بخش کلان: ${escapeHtml(pl.priceListTitle)}</span>
-                        <span>تعداد ردیف: ${formatFaNumber(pl.rowCount)} | جمع کارکرد: ${formatFaCurrency(pl.coeffTotal)} ${escapeHtml(currency)}</span>
+                        <span>تعداد ردیف: ${formatFaNumber(pl.rowCount)} | ${isCostPlusReport ? 'جمع قابل بازپرداخت' : 'جمع کارکرد'}: ${formatFaCurrency(pl.coeffTotal)} ${escapeHtml(currency)}</span>
                       </div>
                       <table class="formal-table detail-table">
                         <thead>
                           <tr>
                             <th style="width: 4%;">ردیف</th>
-                            <th style="width: 10%;">کد ساختار شکست</th>
-                            <th style="text-align: right;">شرح بسته کاری / فعالیت و موقعیت اجرا</th>
+                            <th style="width: 10%;">${isLumpSumReport ? 'کد مرحله' : isCostPlusReport ? 'کد سرفصل هزینه' : 'کد ساختار شکست'}</th>
+                            <th style="text-align: right;">${isLumpSumReport ? 'شرح مرحله / مایلستون و شرط تحقق' : isCostPlusReport ? 'شرح هزینه مستقیم، سند مثبته و وضعیت حق‌الزحمه' : 'شرح بسته کاری / فعالیت و موقعیت اجرا'}</th>
                             <th style="width: 9%;">مبنا / واحد</th>
                             ${
                               showAuditCols
@@ -1111,8 +1177,8 @@ export const buildOfficialSingleMinuteReportParts = (
                                 `
                                 : `<th style="width: 10%;">پیشرفت / مقدار نهایی</th>`
                             }
-                            <th style="width: 11%;">ارزش واحد / درصد (${escapeHtml(currency)})</th>
-                            <th style="width: 13%;">مبلغ کارکرد (${escapeHtml(currency)})</th>
+                            <th style="width: 11%;">${isCostPlusReport ? 'هزینه واحد / درصد' : 'ارزش واحد / درصد'} (${escapeHtml(currency)})</th>
+                            <th style="width: 13%;">${isCostPlusReport ? 'مبلغ قابل پرداخت' : 'مبلغ کارکرد'} (${escapeHtml(currency)})</th>
                             <th style="width: 7%;">سهم از پیمان</th>
                           </tr>
                         </thead>
@@ -1139,12 +1205,34 @@ export const buildOfficialSingleMinuteReportParts = (
                                   rowIdx += 1;
                                   const subNotes: string[] = [];
                                   if (r.row.locationNote) {
-                                    subNotes.push(`موقعیت: ${escapeHtml(r.row.locationNote)}`);
+                                    subNotes.push(`${isCostPlusReport ? 'سند / محل' : 'موقعیت'}: ${escapeHtml(r.row.locationNote)}`);
                                   }
                                   if (r.row.wbsCode || r.row.wbsTitle) {
                                     subNotes.push(
                                       `ساختار کار: ${escapeHtml([r.row.wbsCode, r.row.wbsTitle].filter(Boolean).join(' - '))}`,
                                     );
+                                  }
+                                  if (isCostPlusReport) {
+                                    const rowFeeAmt = r.coeffAmount - r.rawAmount;
+                                    const rowFeePct = Number(((r.effectiveMultiplier - 1) * 100).toFixed(2));
+                                    if (rowFeePct <= 0.001) {
+                                      subNotes.push(`هزینه مستقیم: ${formatFaCurrency(r.rawAmount)} | معاف از حق‌الزحمه مدیریت پیمان (۰٪)`);
+                                    } else {
+                                      subNotes.push(
+                                        `هزینه مستقیم: ${formatFaCurrency(r.rawAmount)} | حق‌الزحمه (${formatFaNumber(rowFeePct, 2)}٪): ${formatFaCurrency(rowFeeAmt)}`,
+                                      );
+                                    }
+                                  }
+                                  if (isLumpSumReport) {
+                                    const msMeta = lumpSumMilestoneMetaByCode.get(String(r.code || '').trim());
+                                    const msCond = (r.row as any).milestoneCondition || msMeta?.condition;
+                                    const msDate = (r.row as any).targetDate || msMeta?.targetDate;
+                                    if (msCond) {
+                                      subNotes.push(`شرط تحقق مرحله: ${escapeHtml(msCond)}`);
+                                    }
+                                    if (msDate) {
+                                      subNotes.push(`موعد هدف: ${escapeHtml(msDate)}`);
+                                    }
                                   }
                                   if (r.isDeduction) {
                                     subNotes.push('ردیف کاهشی / اصلاحی');
@@ -1210,13 +1298,24 @@ export const buildOfficialSingleMinuteReportParts = (
         <table class="formal-table final-grand-table" style="margin-top: 10px;">
           <tbody>
             <tr class="final-grand-row">
-              <td style="width: 44%; font-weight: 800;">جمع کل نهایی کارکرد صورت‌جلسه شماره ${escapeHtml(minute.number || '---')} (${formatFaNumber(data.totalRowCount)} ردیف کارکرد):</td>
-              <td style="width: 24%; text-align: center;">
-                <span class="final-lbl">سهم وزنی از کل پیمان:</span>
-                <strong class="num-inline">${contractBudgetSafe > 0 ? `${formatFaNumber(minuteContractSharePct, 3)}٪` : '---'}</strong>
-              </td>
+              <td style="width: 40%; font-weight: 800;">جمع کل نهایی ${isCostPlusReport ? 'هزینه و حق‌الزحمه' : 'کارکرد'} صورت‌جلسه شماره ${escapeHtml(minute.number || '---')} (${formatFaNumber(data.totalRowCount)} ردیف):</td>
+              ${
+                isCostPlusReport
+                  ? `
+                    <td style="width: 28%; text-align: center;">
+                      <span class="final-lbl">هزینه مستقیم / حق‌الزحمه:</span>
+                      <strong class="num-inline">${formatFaCurrency(data.totalRaw)} / ${formatFaCurrency(totalCostPlusFee)}</strong>
+                    </td>
+                  `
+                  : `
+                    <td style="width: 28%; text-align: center;">
+                      <span class="final-lbl">سهم وزنی از کل پیمان:</span>
+                      <strong class="num-inline">${contractBudgetSafe > 0 ? `${formatFaNumber(minuteContractSharePct, 3)}٪` : '---'}</strong>
+                    </td>
+                  `
+              }
               <td style="width: 32%; text-align: center;">
-                <span class="final-lbl">مبلغ نهایی کارکرد تأییدشده:</span>
+                <span class="final-lbl">${isCostPlusReport ? 'مبلغ کل قابل بازپرداخت:' : 'مبلغ نهایی کارکرد تأییدشده:'}</span>
                 <strong class="num-inline">${formatFaCurrency(data.totalWithCoeff)} ${escapeHtml(currency)}</strong>
               </td>
             </tr>
@@ -1760,6 +1859,8 @@ export const computeMinutesSummaryReportData = ({
         Boolean(findMatchingBasePriceListItem(project, m.itemCode, m.priceListId));
       const mult = getMultipliers(m.itemCode, m.itemType, m.independentCoefficient, {
         isUnbudgetedBasePriceListItem: isUnbudgetedBase,
+        priceListId: m.priceListId,
+        cbsNodeId: (m as any).cbsNodeId,
       }).total;
       const qty = Number(m.partialTotal) || 0;
       const cQty = m.contractorTotal !== undefined ? Number(m.contractorTotal) : qty;
@@ -2421,21 +2522,115 @@ const downloadCsv = (filename: string, lines: string[]) => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
 
-export const exportSingleMinuteCsv = (
+export const buildSingleMinuteCsvExport = (
   project: Project | undefined,
   data: SingleMinuteComputedData,
-): void => {
+): { filename: string; lines: string[] } => {
   const safeProj = (project?.title || 'project').replace(/[^\w\u0600-\u06FF-]+/g, '_');
   const safeMin = String(data.minute.number || 'minute').replace(/[^\w\u0600-\u06FF-]+/g, '_');
 
   if (data.isCbs || isBreakdownContractProject(project)) {
+    const isCpCsv = project?.contractType === 'COST_PLUS';
+    const isLsCsv = project?.contractType === 'LUMP_SUM';
+
+    if (isCpCsv) {
+      const headers = [
+        'ردیف',
+        'بخش کلان هزینه',
+        'سرفصل هزینه',
+        'کد سرفصل هزینه',
+        'شرح هزینه مستقیم',
+        'شماره فاکتور / سند مثبته و موقعیت',
+        'مبنای محاسبه',
+        'ادعای پیمانکار',
+        'تأیید مشاور',
+        'تصویب کارفرما',
+        'پیشرفت / مقدار نهایی',
+        'هزینه واحد / درصد (ریال)',
+        'هزینه مستقیم (ریال)',
+        'درصد حق‌الزحمه (٪)',
+        'مبلغ حق‌الزحمه (ریال)',
+        'وضعیت معافیت حق‌الزحمه',
+        'جمع قابل بازپرداخت (ریال)',
+        'سهم از کل پیمان (٪)',
+      ];
+      const lines = [headers.map(escapeCsvCell).join(',')];
+      let sumDirect = 0;
+      let sumFee = 0;
+      data.rows.forEach((r, idx) => {
+        const feeAmt = r.coeffAmount - r.rawAmount;
+        const feePct = Number(((r.effectiveMultiplier - 1) * 100).toFixed(2));
+        const isExempt = feePct <= 0.001;
+        sumDirect += r.rawAmount;
+        sumFee += feeAmt;
+        lines.push(
+          [
+            idx + 1,
+            r.priceListTitle,
+            r.chapterCode,
+            r.code,
+            r.row.description,
+            r.row.locationNote || '',
+            r.basisLabel || (r.isPercentBasis ? 'درصد هزینه' : r.row.unit || '-'),
+            r.contractorQty,
+            r.row.consultantTotal !== undefined ? r.consultantQty : '',
+            r.row.employerTotal !== undefined ? r.employerQty : '',
+            r.finalQty,
+            Math.round(r.unitPrice),
+            Math.round(r.rawAmount),
+            feePct,
+            Math.round(feeAmt),
+            isExempt ? 'معاف از حق‌الزحمه (۰٪)' : 'مشمول حق‌الزحمه',
+            Math.round(r.coeffAmount),
+            r.weightPercent.toFixed(3),
+          ]
+            .map(escapeCsvCell)
+            .join(','),
+        );
+      });
+      lines.push(
+        [
+          '',
+          `جمع کل صورت‌جلسه مدیریت پیمان شماره ${data.minute.number}`,
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          Math.round(sumDirect),
+          '',
+          Math.round(sumFee),
+          '',
+          Math.round(data.totalWithCoeff),
+          '',
+        ]
+          .map(escapeCsvCell)
+          .join(','),
+      );
+      return { filename: `CostPlus_Minute_${safeMin}_${safeProj}.csv`, lines };
+    }
+
+    const lsMetaMap = new Map<string, string>();
+    if (isLsCsv && project) {
+      [...((project as any).wbsScheduleMapping || []), ...((project as any).cbsMapping || [])].forEach((m: any) => {
+        const c = String(m?.cbsCode || m?.code || '').trim();
+        if (c && m?.milestoneCondition) lsMetaMap.set(c, String(m.milestoneCondition));
+      });
+    }
+
     const headers = [
       'ردیف',
-      'بخش کلان ساختار شکست',
-      'سرفصل ساختار شکست',
-      'کد ساختار شکست',
-      'شرح بسته کاری / فعالیت',
-      'موقعیت اجرا',
+      isLsCsv ? 'بخش کلان سرجمع' : 'بخش کلان ساختار شکست',
+      isLsCsv ? 'سرفصل مرحله' : 'سرفصل ساختار شکست',
+      isLsCsv ? 'کد مرحله پرداخت' : 'کد ساختار شکست',
+      isLsCsv ? 'شرح مرحله / مایلستون' : 'شرح بسته کاری / فعالیت',
+      isLsCsv ? 'شماره تحویل / موقعیت' : 'موقعیت اجرا',
+      ...(isLsCsv ? ['شرط تحقق مرحله'] : []),
       'مبنای محاسبه',
       'ادعای پیمانکار',
       'تأیید مشاور',
@@ -2455,6 +2650,7 @@ export const exportSingleMinuteCsv = (
           r.code,
           r.row.description,
           r.row.locationNote || '',
+          ...(isLsCsv ? [(r.row as any).milestoneCondition || lsMetaMap.get(String(r.code || '').trim()) || ''] : []),
           r.basisLabel || (r.isPercentBasis ? 'درصد وزنی' : r.row.unit || '-'),
           r.contractorQty,
           r.row.consultantTotal !== undefined ? r.consultantQty : '',
@@ -2476,6 +2672,7 @@ export const exportSingleMinuteCsv = (
         '',
         '',
         '',
+        ...(isLsCsv ? [''] : []),
         '',
         '',
         '',
@@ -2488,8 +2685,10 @@ export const exportSingleMinuteCsv = (
         .map(escapeCsvCell)
         .join(','),
     );
-    downloadCsv(`CBS_Minute_${safeMin}_${safeProj}.csv`, lines);
-    return;
+    return {
+      filename: `${isLsCsv ? 'LumpSum' : 'CBS'}_Minute_${safeMin}_${safeProj}.csv`,
+      lines,
+    };
   }
 
   const headers = [
@@ -2514,9 +2713,7 @@ export const exportSingleMinuteCsv = (
     'ضریب موثر',
     'مبلغ با ضرایب (ریال)',
   ];
-
   const lines = [headers.map(escapeCsvCell).join(',')];
-
   data.rows.forEach((r, idx) => {
     lines.push(
       [
@@ -2545,7 +2742,6 @@ export const exportSingleMinuteCsv = (
         .join(','),
     );
   });
-
   lines.push(
     [
       '',
@@ -2572,8 +2768,15 @@ export const exportSingleMinuteCsv = (
       .map(escapeCsvCell)
       .join(','),
   );
+  return { filename: `Minute_${safeMin}_${safeProj}.csv`, lines };
+};
 
-  downloadCsv(`Minute_${safeMin}_${safeProj}.csv`, lines);
+export const exportSingleMinuteCsv = (
+  project: Project | undefined,
+  data: SingleMinuteComputedData,
+): void => {
+  const { filename, lines } = buildSingleMinuteCsvExport(project, data);
+  downloadCsv(filename, lines);
 };
 
 export const exportMinutesSummaryCsv = (
@@ -3309,6 +3512,8 @@ export const computeCumulativeMetreReportData = ({
     const multObj = getMultipliers(code, resolvedType, m.independentCoefficient, {
       isUnbudgetedBasePriceListItem:
         originTag === 'BASE_PRICE_LIST' && resolvedType === 'NORMAL',
+      priceListId: m.priceListId,
+      cbsNodeId: (m as any).cbsNodeId,
     });
     const effectiveMultiplier = multObj.total;
     const chapterCoeff = isCbs ? 1 : multObj.chapterCoeff || 1;

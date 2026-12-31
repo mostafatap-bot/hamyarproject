@@ -1343,9 +1343,27 @@ export const TrackingEvmWorkspace: React.FC<TrackingEvmWorkspaceProps> = ({
                 {Number(evm.unbilledMaterialsAC || 0) > 0 && (
                   <span
                     className="text-[10px] text-amber-700 dark:text-amber-400 font-semibold block mt-0.5"
-                    title="مصالح مصرف‌شده در حواله‌های MIV پس از آخرین صورت‌وضعیت تاییدشده (یا پیش از صدور اولین صورت‌وضعیت)"
+                    title="مصالح تاییدشده پس از آخرین صورت‌وضعیت (یا پیش از صدور اولین صورت‌وضعیت)"
                   >
-                    شامل {formatBillionsOrRial(evm.unbilledMaterialsAC || 0)} مصالح MIV صورت‌وضعیت‌نشده
+                    {Number(evm.unbilledMaterialsFeeAC || 0) > 0
+                      ? `شامل ${formatBillionsOrRial(evm.unbilledMaterialsAC || 0)} مصالح فاکتوردار (با ${formatBillionsOrRial(evm.unbilledMaterialsFeeAC || 0)} حق‌الزحمه)`
+                      : `شامل ${formatBillionsOrRial(evm.unbilledMaterialsAC || 0)} مصالح صورت‌وضعیت‌نشده`}
+                  </span>
+                )}
+                {Number(evm.contractorInternalMaterialsAC || 0) > 0 && (
+                  <span
+                    className="text-[10px] text-slate-600 dark:text-slate-400 font-semibold block mt-0.5"
+                    title="در قرارداد سرجمع، مصرف داخلی انبار پیمانکار خارج از AC قراردادی کارفرما نمایش داده می‌شود"
+                  >
+                    مصرف داخلی پیمانکار: {formatBillionsOrRial(evm.contractorInternalMaterialsAC || 0)} (خارج از AC کارفرما)
+                  </span>
+                )}
+                {Number(evm.employerSuppliedInboundValue || 0) > 0 && (
+                  <span
+                    className="text-[10px] text-violet-700 dark:text-violet-400 font-semibold block mt-0.5"
+                    title="مصالح امانی کارفرما در محاسبه AC و بهای تمام‌شده پیمانکار ایزوله شده‌اند"
+                  >
+                    امانی کارفرما: {formatBillionsOrRial(evm.employerSuppliedInboundValue || 0)} (ایزوله مالی)
                   </span>
                 )}
               </div>

@@ -4,16 +4,97 @@ import {
   DailyReportMaterial,
   EstimateItem,
   MaterialCatalogSetting,
+  MaterialSupplySource,
   MivMaterialItem,
   MivRecord,
   MrsRecord,
   MrvRecord,
+  Project,
   StatementMaterialOnSiteItem,
   StocktakingRecord,
   WorkflowStatus,
 } from '../types';
 import { jalaliToDayNumber, parseShamsiDate, toEnglishDigits } from '../utils/dateUtils';
 import { WorkflowService } from './workflowService';
+
+export interface MaterialsOnSiteGovernance {
+  isAllowed: boolean;
+  effectivePercent: number;
+  contractType: string;
+  reason: string;
+}
+
+export const resolveMaterialsOnSiteGovernance = (
+  project?: Partial<Project> | null,
+  fallbackPercent?: number,
+): MaterialsOnSiteGovernance => {
+  const ct = String(project?.contractType || 'UNIT_PRICE').trim().toUpperCase();
+
+  if (ct === 'COST_PLUS') {
+    return {
+      isAllowed: false,
+      effectivePercent: 0,
+      contractType: 'COST_PLUS',
+      reason:
+        'در قراردادهای مدیریت پیمان (Cost-Plus)، بهای خرید مصالح مستقیماً بر مبنای فاکتور مثبته در صورت‌وضعیت (یا تنخواه) تسویه می‌شود و درج مصالح پای‌کار ماده ۳۷ به‌منظور جلوگیری از پرداخت مضاعف غیرفعال است.',
+    };
+  }
+
+  if (ct === 'LUMP_SUM') {
+    const rawPct = project?.materialsOnSitePercent;
+    const hasExplicitPositive =
+      rawPct !== undefined &&
+      rawPct !== null &&
+      String(rawPct).trim() !== '' &&
+      Number.isFinite(Number(rawPct)) &&
+      Number(rawPct) > 0;
+    if (!hasExplicitPositive) {
+      return {
+        isAllowed: false,
+        effectivePercent: 0,
+        contractType: 'LUMP_SUM',
+        reason:
+          'در قراردادهای سرجمع (Lump-Sum)، پرداخت بر اساس پیشرفت مایلستون‌ها (CBS) انجام می‌شود و ماده ۳۷ مصالح پای‌کار به‌طور پیش‌فرض غیرفعال است (مگر در شرایط خصوصی قرارداد درصد مصالح پای‌کار به‌صراحت تعیین شده باشد).',
+      };
+    }
+    const effective = clampPercent(Number(rawPct), 0);
+    return {
+      isAllowed: effective > 0,
+      effectivePercent: effective,
+      contractType: 'LUMP_SUM',
+      reason: `ماده ۳۷ مصالح پای‌کار طبق شرایط خصوصی قرارداد سرجمع با ضریب ${effective.toLocaleString('fa-IR')}٪ فعال است.`,
+    };
+  }
+
+  const rawPct =
+    project?.materialsOnSitePercent !== undefined && project?.materialsOnSitePercent !== null
+      ? Number(project.materialsOnSitePercent)
+      : fallbackPercent !== undefined && fallbackPercent !== null
+        ? Number(fallbackPercent)
+        : 70;
+  const effective = clampPercent(rawPct, 70);
+  if (effective <= 0) {
+    return {
+      isAllowed: false,
+      effectivePercent: 0,
+      contractType: ct || 'UNIT_PRICE',
+      reason: 'درصد پرداخت مصالح پای‌کار (ماده ۳۷) در تنظیمات قرارداد صفر تعیین شده است.',
+    };
+  }
+  return {
+    isAllowed: true,
+    effectivePercent: effective,
+    contractType: ct || 'UNIT_PRICE',
+    reason: `ماده ۳۷ مصالح پای‌کار با ضریب ${effective.toLocaleString('fa-IR')}٪ فعال است.`,
+  };
+};
+
+export const resolveDefaultMaterialSupplySource = (
+  project?: Partial<Project> | null,
+): MaterialSupplySource => {
+  const ct = String(project?.contractType || '').trim().toUpperCase();
+  return ct === 'COST_PLUS' ? 'COST_PLUS_REVOLVING' : 'CONTRACTOR';
+};
 
 export interface EngineKardexTransaction {
   id: string;
@@ -55,6 +136,8 @@ export interface EngineMaterialBalanceRow {
   materialType: string;
   unit: string;
   approvedIn: number;
+  pendingMrsIn?: number;
+  employerFreeIssueIn?: number;
   quarantineIn: number;
   rejectedIn: number;
   totalOut: number;
@@ -92,17 +175,30 @@ export interface MaterialConsumptionCostEvent {
   serialNumber: string;
 }
 
+export interface MaterialInvoicedInboundEvent {
+  date: string;
+  epoch: number;
+  amount: number;
+  serialNumber: string;
+  mrsId: string;
+  supplySource: MaterialSupplySource;
+}
+
 export interface InventoryComputationResult {
   balanceRows: EngineMaterialBalanceRow[];
   consumptionCostEvents?: MaterialConsumptionCostEvent[];
+  invoicedInboundEvents?: MaterialInvoicedInboundEvent[];
+  onSiteGovernance?: MaterialsOnSiteGovernance;
   financialStats: {
     totalInboundValue: number;
     invoicedInboundValue: number;
     nonInvoicedInboundValue: number;
+    employerSuppliedInboundValue: number;
     totalInventoryValue: number;
     totalOnSiteRemainingValue: number;
     totalOnSitePayableCeiling: number;
     onSitePayablePercent: number;
+    onSiteAllowed: boolean;
     mivGrossIssuedValue: number;
     mrvReturnedValue: number;
     netConsumedMaterialsCost: number;
@@ -211,6 +307,7 @@ interface RawKardexEvent {
   statusLabel: string;
   remarks?: string;
   isOnSite?: boolean;
+  isEmployerFreeIssue?: boolean;
   mrsId?: string;
   mrsItemId?: string;
   invoiceNumber?: string;
@@ -239,6 +336,7 @@ export const resolveCatalogSettingForSku = (
 };
 
 export interface ComputeInventoryOptions {
+  project?: Partial<Project> | null;
   mrsList?: MrsRecord[];
   mivList?: MivRecord[];
   mrvList?: MrvRecord[];
@@ -252,15 +350,18 @@ const normalizeBoqRef = (code?: string | null): string =>
   normalizeMaterialText(code).toLowerCase().replace(/\s+/g, '');
 
 export const computeMaterialsInventory = ({
+  project = null,
   mrsList = [],
   mivList = [],
   mrvList = [],
   stocktakingList = [],
   catalogList = [],
   estimates = [],
-  defaultOnSitePayablePercent = 70,
+  defaultOnSitePayablePercent,
 }: ComputeInventoryOptions): InventoryComputationResult => {
-  const payablePercent = clampPercent(defaultOnSitePayablePercent, 70);
+  const onSiteGovernance = resolveMaterialsOnSiteGovernance(project, defaultOnSitePayablePercent);
+  const payablePercent = onSiteGovernance.isAllowed ? onSiteGovernance.effectivePercent : 0;
+  const defaultSupplySource = resolveDefaultMaterialSupplySource(project);
   const validEstimates = (Array.isArray(estimates) ? estimates : []).filter(
     (e) => e && !(e as any).isArchived && Number(e.quantity || 0) > 0,
   );
@@ -278,6 +379,8 @@ export const computeMaterialsInventory = ({
     materialType: string;
     unit: string;
     approvedIn: number;
+    pendingMrsIn: number;
+    employerFreeIssueIn: number;
     quarantineIn: number;
     rejectedIn: number;
     totalOut: number;
@@ -289,7 +392,7 @@ export const computeMaterialsInventory = ({
     totalInValue: number;
     onSiteInQty: number;
     minStockFromMrs: number;
-    wastageLimitFromMrs: number;
+    wastageLimitFromMrs: number | undefined;
     events: RawKardexEvent[];
   }
 
@@ -307,6 +410,8 @@ export const computeMaterialsInventory = ({
         materialType: normalizeMaterialText(type) || 'سایر',
         unit: cleanUnit,
         approvedIn: 0,
+        pendingMrsIn: 0,
+        employerFreeIssueIn: 0,
         quarantineIn: 0,
         rejectedIn: 0,
         totalOut: 0,
@@ -318,7 +423,7 @@ export const computeMaterialsInventory = ({
         totalInValue: 0,
         onSiteInQty: 0,
         minStockFromMrs: 0,
-        wastageLimitFromMrs: 0,
+        wastageLimitFromMrs: undefined,
         events: [],
       });
     }
@@ -335,21 +440,39 @@ export const computeMaterialsInventory = ({
   let totalInboundValue = 0;
   let invoicedInboundValue = 0;
   let nonInvoicedInboundValue = 0;
+  let employerSuppliedInboundValue = 0;
   let approvedQcCount = 0;
   let conditionalQcCount = 0;
   let pendingLabQcCount = 0;
   let rejectedQcCount = 0;
+  const invoicedInboundEvents: MaterialInvoicedInboundEvent[] = [];
 
-  // 1. Process MRS
+  // 1. Process MRS (requires workflow approval gate before entering usable stock, valuation, Kardex, or on-site lots)
   mrsList.forEach((rec) => {
     if ((rec as any).isArchived) return;
+    const docApproved = isMaterialDocApproved(rec);
     const docRejected = isMaterialDocRejected(rec);
+    const supplySource: MaterialSupplySource = rec.supplySource || defaultSupplySource;
+    const isEmployerFreeIssue = supplySource === 'EMPLOYER_FREE_ISSUE';
+    const hasInvoice = Boolean(
+      rec.hasInvoiceVoucher ||
+        (rec.invoiceNumber && String(rec.invoiceNumber).trim()) ||
+        Number(rec.invoiceAmount || 0) > 0,
+    );
+    let docApprovedLineSum = 0;
+    let docAllLineSum = 0;
+    let docHasNonClearedItem = false;
+    let docHasApprovedStockItem = false;
 
     (rec.items || []).forEach((it) => {
       const qty = Math.max(0, Number(it.quantity) || 0);
       const unitPrice = Math.max(0, Number(it.unitPrice) || 0);
       const linePrice = Math.max(0, Number(it.totalPrice) || qty * unitPrice);
       const qc = it.qcStatus || 'APPROVED';
+      docAllLineSum += linePrice;
+      if (qc === 'PENDING_LAB' || qc === 'REJECTED') {
+        docHasNonClearedItem = true;
+      }
 
       if (!docRejected) {
         if (qc === 'APPROVED') approvedQcCount++;
@@ -362,7 +485,7 @@ export const computeMaterialsInventory = ({
       if (it.minStockLevel && it.minStockLevel > acc.minStockFromMrs) {
         acc.minStockFromMrs = Number(it.minStockLevel);
       }
-      if (it.wastagePercent && it.wastagePercent > acc.wastageLimitFromMrs) {
+      if (it.wastagePercent && it.wastagePercent > (acc.wastageLimitFromMrs ?? 0)) {
         acc.wastageLimitFromMrs = Number(it.wastagePercent);
       }
 
@@ -414,42 +537,80 @@ export const computeMaterialsInventory = ({
         return;
       }
 
-      if (!docRejected) {
-        acc.approvedIn = roundQty(acc.approvedIn + qty);
+      if (docRejected) return;
+
+      if (!docApproved) {
+        acc.pendingMrsIn = roundQty(acc.pendingMrsIn + qty);
+        return;
+      }
+
+      docHasApprovedStockItem = true;
+      acc.approvedIn = roundQty(acc.approvedIn + qty);
+
+      if (isEmployerFreeIssue) {
+        acc.employerFreeIssueIn = roundQty(acc.employerFreeIssueIn + qty);
+        employerSuppliedInboundValue += linePrice;
+      } else {
         acc.totalInValue += linePrice;
         totalInboundValue += linePrice;
-        if (rec.hasInvoiceVoucher || rec.invoiceNumber) invoicedInboundValue += linePrice;
+        docApprovedLineSum += linePrice;
+        if (hasInvoice) invoicedInboundValue += linePrice;
         else nonInvoicedInboundValue += linePrice;
 
-        if (rec.isOnSitePayable || it.onSiteEligible) {
+        if (onSiteGovernance.isAllowed && (rec.isOnSitePayable || it.onSiteEligible)) {
           acc.onSiteInQty = roundQty(acc.onSiteInQty + qty);
         }
+      }
 
-        acc.events.push({
-          effect: 'MRS_IN',
-          epoch: getShamsiSortEpoch(rec.entryDate),
-          typePriority: 1,
-          seq: seqCounter++,
-          id: `mrs-${rec.id}-${it.id}`,
+      const freeIssueNote = isEmployerFreeIssue ? 'امانی کارفرما (بدون بار مالی پیمانکار)' : '';
+      const combinedRemarks = [freeIssueNote, it.testSheetNo ? `شیت: ${it.testSheetNo}` : '']
+        .filter(Boolean)
+        .join(' | ');
+
+      acc.events.push({
+        effect: 'MRS_IN',
+        epoch: getShamsiSortEpoch(rec.entryDate),
+        typePriority: 1,
+        seq: seqCounter++,
+        id: `mrs-${rec.id}-${it.id}`,
+        date: rec.entryDate,
+        docType: 'MRS',
+        serialNumber: rec.serialNumber,
+        partyOrLocation: it.supplier || rec.supplierName || rec.storageLocation || 'انبار مرکزی',
+        wbsCode: it.wbsCode || rec.targetWbsCode,
+        qcStatus: qc,
+        deltaQty: qty,
+        unit: acc.unit,
+        unitPrice: isEmployerFreeIssue ? 0 : unitPrice,
+        linePrice: isEmployerFreeIssue ? 0 : linePrice,
+        statusLabel: WorkflowService.getStatusLabel(rec),
+        remarks: combinedRemarks || undefined,
+        isOnSite: !isEmployerFreeIssue && onSiteGovernance.isAllowed && Boolean(rec.isOnSitePayable || it.onSiteEligible),
+        isEmployerFreeIssue,
+        mrsId: rec.id,
+        mrsItemId: it.id,
+        invoiceNumber: rec.invoiceNumber,
+      });
+    });
+
+    if (docApproved && !docRejected && !isEmployerFreeIssue && docHasApprovedStockItem && hasInvoice) {
+      const docInvoiceAmt = resolveQcClearedInvoiceAmount({
+        rawInvoiceAmount: Number(rec.invoiceAmount || 0),
+        qcClearedLineSum: docApprovedLineSum,
+        allItemsLineSum: docAllLineSum,
+        hasNonClearedItem: docHasNonClearedItem,
+      });
+      if (docInvoiceAmt > 0) {
+        invoicedInboundEvents.push({
           date: rec.entryDate,
-          docType: 'MRS',
+          epoch: getShamsiSortEpoch(rec.entryDate),
+          amount: docInvoiceAmt,
           serialNumber: rec.serialNumber,
-          partyOrLocation: it.supplier || rec.supplierName || rec.storageLocation || 'انبار مرکزی',
-          wbsCode: it.wbsCode || rec.targetWbsCode,
-          qcStatus: qc,
-          deltaQty: qty,
-          unit: acc.unit,
-          unitPrice,
-          linePrice,
-          statusLabel: WorkflowService.getStatusLabel(rec),
-          remarks: it.testSheetNo ? `شیت: ${it.testSheetNo}` : undefined,
-          isOnSite: Boolean(rec.isOnSitePayable || it.onSiteEligible),
           mrsId: rec.id,
-          mrsItemId: it.id,
-          invoiceNumber: rec.invoiceNumber,
+          supplySource,
         });
       }
-    });
+    }
   });
 
   // 2. Process MIV
@@ -587,6 +748,8 @@ export const computeMaterialsInventory = ({
     );
 
     let running = 0;
+    let nonFreeIssueRemaining = 0;
+    let nonFreeIssueConsumed = 0;
     let pricedPoolQty = 0;
     let pricedPoolCost = 0;
     let currentMovingAvg = 0;
@@ -644,6 +807,27 @@ export const computeMaterialsInventory = ({
       if (ev.effect === 'MRS_IN') {
         const qty = Math.max(0, ev.deltaQty);
         running = roundQty(running + qty);
+
+        if (ev.isEmployerFreeIssue) {
+          return {
+            id: ev.id,
+            date: ev.date,
+            docType: ev.docType,
+            serialNumber: ev.serialNumber,
+            partyOrLocation: ev.partyOrLocation,
+            wbsCode: ev.wbsCode,
+            qcStatus: ev.qcStatus,
+            deltaQty: qty,
+            runningBalance: running,
+            unit: ev.unit,
+            unitPrice: 0,
+            totalPrice: 0,
+            statusLabel: ev.statusLabel,
+            remarks: ev.remarks,
+          };
+        }
+
+        nonFreeIssueRemaining = roundQty(nonFreeIssueRemaining + qty);
         const effUnitPrice =
           ev.unitPrice > 0 ? ev.unitPrice : ev.linePrice > 0 && qty > 0 ? ev.linePrice / qty : 0;
         const effCost = ev.linePrice > 0 ? ev.linePrice : qty * effUnitPrice;
@@ -669,7 +853,7 @@ export const computeMaterialsInventory = ({
           originalQty: qty,
           remainingQty: qty,
           consumedQty: 0,
-          isOnSiteEligible: Boolean(cat?.onSiteEligible || ev.isOnSite),
+          isOnSiteEligible: onSiteGovernance.isAllowed && Boolean(cat?.onSiteEligible || ev.isOnSite),
         });
 
         return {
@@ -692,21 +876,27 @@ export const computeMaterialsInventory = ({
 
       if (ev.effect === 'MIV_OUT') {
         const qtyOut = Math.abs(ev.deltaQty);
-        const appliedUnitPrice =
-          currentMovingAvg > 0
-            ? currentMovingAvg
-            : lastKnownMovingAvg > 0
-              ? lastKnownMovingAvg
-              : ev.unitPrice > 0
-                ? ev.unitPrice
-                : catalogStdPrice;
+        const chargeableOut = Math.min(qtyOut, Math.max(0, nonFreeIssueRemaining));
+        nonFreeIssueRemaining = roundQty(Math.max(0, nonFreeIssueRemaining - chargeableOut));
+        nonFreeIssueConsumed = roundQty(nonFreeIssueConsumed + chargeableOut);
 
-        if (ev.serialNumber) {
+        const appliedUnitPrice =
+          chargeableOut <= 0
+            ? 0
+            : currentMovingAvg > 0
+              ? currentMovingAvg
+              : lastKnownMovingAvg > 0
+                ? lastKnownMovingAvg
+                : ev.unitPrice > 0
+                  ? ev.unitPrice
+                  : catalogStdPrice;
+
+        if (ev.serialNumber && appliedUnitPrice > 0) {
           mivPriceBySerial.set(normalizeSerialRef(ev.serialNumber), appliedUnitPrice);
         }
 
         running = roundQty(running - qtyOut);
-        const deductPriced = Math.min(qtyOut, pricedPoolQty);
+        const deductPriced = Math.min(chargeableOut, pricedPoolQty);
         if (deductPriced > 0) {
           pricedPoolQty = roundQty(pricedPoolQty - deductPriced);
           pricedPoolCost =
@@ -718,10 +908,10 @@ export const computeMaterialsInventory = ({
           currentMovingAvg = 0;
         }
 
-        consumeFifo(qtyOut);
+        consumeFifo(chargeableOut);
 
         const txPrice = Math.round(appliedUnitPrice);
-        const txTotal = Math.round(qtyOut * appliedUnitPrice);
+        const txTotal = Math.round(chargeableOut * appliedUnitPrice);
         skuMivCost += txTotal;
         mivGrossIssuedValue += txTotal;
         if (txTotal > 0) {
@@ -753,32 +943,38 @@ export const computeMaterialsInventory = ({
 
       if (ev.effect === 'MRV_IN') {
         const qtyIn = Math.max(0, ev.deltaQty);
+        const chargeableReturn = Math.min(qtyIn, Math.max(0, nonFreeIssueConsumed));
+        nonFreeIssueConsumed = roundQty(Math.max(0, nonFreeIssueConsumed - chargeableReturn));
+        nonFreeIssueRemaining = roundQty(nonFreeIssueRemaining + chargeableReturn);
+
         const linkedPrice = ev.linkedMivSerial
           ? mivPriceBySerial.get(normalizeSerialRef(ev.linkedMivSerial))
           : undefined;
         const returnUnitPrice =
-          linkedPrice && linkedPrice > 0
-            ? linkedPrice
-            : currentMovingAvg > 0
-              ? currentMovingAvg
-              : lastKnownMovingAvg > 0
-                ? lastKnownMovingAvg
-                : ev.unitPrice > 0
-                  ? ev.unitPrice
-                  : catalogStdPrice;
+          chargeableReturn <= 0
+            ? 0
+            : linkedPrice && linkedPrice > 0
+              ? linkedPrice
+              : currentMovingAvg > 0
+                ? currentMovingAvg
+                : lastKnownMovingAvg > 0
+                  ? lastKnownMovingAvg
+                  : ev.unitPrice > 0
+                    ? ev.unitPrice
+                    : catalogStdPrice;
 
         running = roundQty(running + qtyIn);
-        if (returnUnitPrice > 0 && qtyIn > 0) {
-          pricedPoolQty = roundQty(pricedPoolQty + qtyIn);
-          pricedPoolCost += qtyIn * returnUnitPrice;
+        if (returnUnitPrice > 0 && chargeableReturn > 0) {
+          pricedPoolQty = roundQty(pricedPoolQty + chargeableReturn);
+          pricedPoolCost += chargeableReturn * returnUnitPrice;
           currentMovingAvg = pricedPoolQty > 0 ? pricedPoolCost / pricedPoolQty : currentMovingAvg;
           lastKnownMovingAvg = currentMovingAvg;
         }
 
-        restoreFifo(qtyIn);
+        restoreFifo(chargeableReturn);
 
         const txPrice = Math.round(returnUnitPrice);
-        const txTotal = Math.round(qtyIn * returnUnitPrice);
+        const txTotal = Math.round(chargeableReturn * returnUnitPrice);
         skuMrvReturnCost += txTotal;
         mrvReturnedValue += txTotal;
         if (txTotal > 0) {
@@ -819,13 +1015,19 @@ export const computeMaterialsInventory = ({
       running = roundQty(running + diff);
 
       if (diff > 0 && adjUnitPrice > 0) {
-        pricedPoolQty = roundQty(pricedPoolQty + diff);
-        pricedPoolCost += diff * adjUnitPrice;
-        currentMovingAvg = pricedPoolQty > 0 ? pricedPoolCost / pricedPoolQty : currentMovingAvg;
-        lastKnownMovingAvg = currentMovingAvg;
+        const hasOnlyFreeIssue = acc.employerFreeIssueIn > 0 && acc.approvedIn === acc.employerFreeIssueIn;
+        if (!hasOnlyFreeIssue) {
+          nonFreeIssueRemaining = roundQty(nonFreeIssueRemaining + diff);
+          pricedPoolQty = roundQty(pricedPoolQty + diff);
+          pricedPoolCost += diff * adjUnitPrice;
+          currentMovingAvg = pricedPoolQty > 0 ? pricedPoolCost / pricedPoolQty : currentMovingAvg;
+          lastKnownMovingAvg = currentMovingAvg;
+        }
       } else if (diff < 0) {
         const absDiff = Math.abs(diff);
-        const deductPriced = Math.min(absDiff, pricedPoolQty);
+        const deductNonFree = Math.min(absDiff, Math.max(0, nonFreeIssueRemaining));
+        nonFreeIssueRemaining = roundQty(Math.max(0, nonFreeIssueRemaining - deductNonFree));
+        const deductPriced = Math.min(deductNonFree, pricedPoolQty);
         if (deductPriced > 0) {
           pricedPoolQty = roundQty(pricedPoolQty - deductPriced);
           pricedPoolCost =
@@ -836,7 +1038,7 @@ export const computeMaterialsInventory = ({
           pricedPoolCost = 0;
           currentMovingAvg = 0;
         }
-        consumeFifo(absDiff);
+        consumeFifo(deductNonFree);
       }
 
       const txPrice = Math.round(adjUnitPrice);
@@ -857,21 +1059,30 @@ export const computeMaterialsInventory = ({
     });
 
     const remaining = roundQty(acc.approvedIn + acc.totalReturned + acc.stocktakingNet - acc.totalOut);
+    const hasNonFreeStock = Math.max(0, Math.min(remaining, nonFreeIssueRemaining));
     const weightedAvgPrice = Math.round(
-      currentMovingAvg > 0 ? currentMovingAvg : lastKnownMovingAvg || catalogStdPrice || 0,
+      currentMovingAvg > 0
+        ? currentMovingAvg
+        : hasNonFreeStock > 0
+          ? lastKnownMovingAvg || catalogStdPrice || 0
+          : acc.totalInValue > 0
+            ? lastKnownMovingAvg || catalogStdPrice || 0
+            : 0,
     );
-    const inventoryValue = Math.round(Math.max(0, remaining) * weightedAvgPrice);
+    const inventoryValue = Math.round(hasNonFreeStock * weightedAvgPrice);
     totalInventoryValue += inventoryValue;
 
-    const onSiteEligible = Boolean(cat?.onSiteEligible) || acc.onSiteInQty > 0;
-    const eligibleLots = fifoLots.filter((lot) => lot.isOnSiteEligible && lot.remainingQty > 0);
+    const onSiteEligible =
+      onSiteGovernance.isAllowed && (Boolean(cat?.onSiteEligible) || acc.onSiteInQty > 0);
+    const eligibleLots = onSiteGovernance.isAllowed
+      ? fifoLots.filter((lot) => lot.isOnSiteEligible && lot.remainingQty > 0)
+      : [];
     let onSiteRemainingQty = 0;
     let onSiteValue = 0;
 
-    if (remaining > 0 && onSiteEligible) {
+    if (onSiteGovernance.isAllowed && hasNonFreeStock > 0 && onSiteEligible) {
       if (cat?.onSiteEligible && eligibleLots.length === 0) {
-        // Catalog marks item eligible without specific MRS lot tags
-        onSiteRemainingQty = remaining;
+        onSiteRemainingQty = hasNonFreeStock;
         onSiteValue = inventoryValue;
       } else {
         const rawLotQty = eligibleLots.reduce((s, l) => s + l.remainingQty, 0);
@@ -879,9 +1090,9 @@ export const computeMaterialsInventory = ({
           (s, l) => s + l.remainingQty * (l.unitPrice > 0 ? l.unitPrice : weightedAvgPrice),
           0,
         );
-        if (rawLotQty > remaining && rawLotQty > 0) {
-          const capRatio = remaining / rawLotQty;
-          onSiteRemainingQty = remaining;
+        if (rawLotQty > hasNonFreeStock && rawLotQty > 0) {
+          const capRatio = hasNonFreeStock / rawLotQty;
+          onSiteRemainingQty = hasNonFreeStock;
           onSiteValue = Math.round(rawLotVal * capRatio);
         } else {
           onSiteRemainingQty = roundQty(rawLotQty);
@@ -890,7 +1101,9 @@ export const computeMaterialsInventory = ({
       }
     }
 
-    const onSitePayableCap = Math.round(onSiteValue * (payablePercent / 100));
+    const onSitePayableCap = onSiteGovernance.isAllowed
+      ? Math.round(onSiteValue * (payablePercent / 100))
+      : 0;
     totalOnSiteRemainingValue += onSiteValue;
     totalOnSitePayableCeiling += onSitePayableCap;
 
@@ -957,6 +1170,8 @@ export const computeMaterialsInventory = ({
       materialType: acc.materialType,
       unit: acc.unit,
       approvedIn: acc.approvedIn,
+      pendingMrsIn: acc.pendingMrsIn,
+      employerFreeIssueIn: acc.employerFreeIssueIn,
       quarantineIn: acc.quarantineIn,
       rejectedIn: acc.rejectedIn,
       totalOut: acc.totalOut,
@@ -989,14 +1204,18 @@ export const computeMaterialsInventory = ({
   return {
     balanceRows,
     consumptionCostEvents,
+    invoicedInboundEvents,
+    onSiteGovernance,
     financialStats: {
       totalInboundValue,
       invoicedInboundValue,
       nonInvoicedInboundValue,
+      employerSuppliedInboundValue,
       totalInventoryValue,
       totalOnSiteRemainingValue,
       totalOnSitePayableCeiling,
       onSitePayablePercent: payablePercent,
+      onSiteAllowed: onSiteGovernance.isAllowed,
       mivGrossIssuedValue: Math.round(mivGrossIssuedValue),
       mrvReturnedValue: Math.round(mrvReturnedValue),
       netConsumedMaterialsCost: Math.max(0, Math.round(mivGrossIssuedValue - mrvReturnedValue)),
@@ -1211,6 +1430,7 @@ export const validateMrvBeforeSave = (
 };
 
 export interface ExtractStatementOnSiteParams {
+  project?: Partial<Project> | null;
   projectMrs: MrsRecord[];
   projectMiv: MivRecord[];
   projectMrv: MrvRecord[];
@@ -1225,20 +1445,39 @@ export interface ExtractStatementOnSiteResult {
   skippedQuarantineCount: number;
   skippedConsumedCount: number;
   skippedIneligibleCount: number;
+  skippedUnapprovedCount?: number;
+  skippedFreeIssueCount?: number;
   payablePercentUsed: number;
+  blockedReason?: string;
 }
 
 export const extractRemainingOnSiteLotsForStatement = ({
+  project = null,
   projectMrs,
   projectMiv,
   projectMrv,
   projectStocktaking,
   projectCatalog,
-  defaultPayablePercent = 70,
+  defaultPayablePercent,
   existingTitles = new Set<string>(),
 }: ExtractStatementOnSiteParams): ExtractStatementOnSiteResult => {
-  const pct = clampPercent(defaultPayablePercent, 70);
+  const gov = resolveMaterialsOnSiteGovernance(project, defaultPayablePercent);
+  if (!gov.isAllowed) {
+    return {
+      items: [],
+      skippedQuarantineCount: 0,
+      skippedConsumedCount: 0,
+      skippedIneligibleCount: 0,
+      skippedUnapprovedCount: 0,
+      skippedFreeIssueCount: 0,
+      payablePercentUsed: 0,
+      blockedReason: gov.reason,
+    };
+  }
+
+  const pct = gov.effectivePercent;
   const inv = computeMaterialsInventory({
+    project,
     mrsList: projectMrs,
     mivList: projectMiv,
     mrvList: projectMrv,
@@ -1251,6 +1490,8 @@ export const extractRemainingOnSiteLotsForStatement = ({
   let skippedQuarantineCount = 0;
   let skippedIneligibleCount = 0;
   let skippedConsumedCount = 0;
+  let skippedUnapprovedCount = 0;
+  let skippedFreeIssueCount = 0;
 
   const eligibleSkuSet = new Set<string>();
   const lotRemainingByMrsItemId = new Map<string, FifoMaterialLot>();
@@ -1269,6 +1510,14 @@ export const extractRemainingOnSiteLotsForStatement = ({
 
   projectMrs.forEach((rec) => {
     if ((rec as any).isArchived || isMaterialDocRejected(rec)) return;
+    if (!isMaterialDocApproved(rec)) {
+      skippedUnapprovedCount += (rec.items || []).length;
+      return;
+    }
+    if (rec.supplySource === 'EMPLOYER_FREE_ISSUE') {
+      skippedFreeIssueCount += (rec.items || []).length;
+      return;
+    }
     (rec.items || []).forEach((it) => {
       const qc = it.qcStatus || 'APPROVED';
       const skuKey = makeMaterialSkuKey(it.materialName, it.unit);
@@ -1320,6 +1569,8 @@ export const extractRemainingOnSiteLotsForStatement = ({
     skippedQuarantineCount,
     skippedConsumedCount,
     skippedIneligibleCount,
+    skippedUnapprovedCount,
+    skippedFreeIssueCount,
     payablePercentUsed: pct,
   };
 };
@@ -1459,6 +1710,9 @@ export const extractBoqSuggestionsForCatalog = (params: {
 export interface MaterialsEvmActualCostResult {
   totalNetConsumedCost: number;
   unbilledConsumedCost: number;
+  unbilledInvoicedInboundCost: number;
+  unbilledInvoicedVoucherCount: number;
+  employerSuppliedInboundValue: number;
   totalInventoryValue: number;
   invoicedInboundValue: number;
   mivGrossIssuedValue: number;
@@ -1466,8 +1720,29 @@ export interface MaterialsEvmActualCostResult {
   unbilledVoucherCount: number;
 }
 
+export const resolveQcClearedInvoiceAmount = (params: {
+  rawInvoiceAmount: number;
+  qcClearedLineSum: number;
+  allItemsLineSum: number;
+  hasNonClearedItem: boolean;
+}): number => {
+  const cleared = Math.max(0, Number(params.qcClearedLineSum) || 0);
+  if (cleared <= 0) return 0;
+  const raw = Math.max(0, Number(params.rawInvoiceAmount) || 0);
+  if (!params.hasNonClearedItem) {
+    return raw > 0 ? Math.round(raw) : Math.round(cleared);
+  }
+  if (raw <= 0) return Math.round(cleared);
+  const totalLines = Math.max(0, Number(params.allItemsLineSum) || 0);
+  if (totalLines > 0 && raw < totalLines) {
+    return Math.round(Math.min(cleared, raw * (cleared / totalLines)));
+  }
+  return Math.round(Math.min(cleared, raw));
+};
+
 export const computeMaterialsActualCostForEvm = (params: {
   projectId: string;
+  project?: Partial<Project> | null;
   mrsList: MrsRecord[];
   mivList: MivRecord[];
   mrvList: MrvRecord[];
@@ -1476,6 +1751,7 @@ export const computeMaterialsActualCostForEvm = (params: {
   estimates?: EstimateItem[];
   latestApprovedStatementDate?: string | null;
   approvedStatementsCount?: number;
+  claimedInvoiceRefs?: Set<string> | string[];
 }): MaterialsEvmActualCostResult => {
   const pId = String(params.projectId || '').trim();
   const pMrs = (params.mrsList || []).filter((m) => m && String(m.projectId || '').trim() === pId);
@@ -1486,6 +1762,7 @@ export const computeMaterialsActualCostForEvm = (params: {
   const pEst = (params.estimates || []).filter((m) => m && String(m.projectId || '').trim() === pId);
 
   const inv = computeMaterialsInventory({
+    project: params.project ?? null,
     mrsList: pMrs,
     mivList: pMiv,
     mrvList: pMrv,
@@ -1508,9 +1785,41 @@ export const computeMaterialsActualCostForEvm = (params: {
     }
   });
 
+  const mrsById = new Map<string, MrsRecord>();
+  pMrs.forEach((m) => {
+    if (m?.id) mrsById.set(String(m.id), m);
+  });
+  const claimedNormSet = new Set<string>();
+  if (params.claimedInvoiceRefs) {
+    const iterable =
+      params.claimedInvoiceRefs instanceof Set
+        ? Array.from(params.claimedInvoiceRefs)
+        : params.claimedInvoiceRefs;
+    iterable.forEach((ref) => {
+      const n = normalizeInvoiceRef(ref);
+      if (n) claimedNormSet.add(n);
+    });
+  }
+
+  let unbilledInvoicedRaw = 0;
+  const unbilledInvoicedSerials = new Set<string>();
+  (inv.invoicedInboundEvents || []).forEach((ev) => {
+    const rec = mrsById.get(String(ev.mrsId || ''));
+    const isLinkedToStatement = Boolean(String(rec?.linkedStatementId || '').trim());
+    const invNorm = normalizeInvoiceRef(rec?.invoiceNumber);
+    const isClaimedByRef = Boolean(invNorm && claimedNormSet.has(invNorm));
+    if (!isLinkedToStatement && !isClaimedByRef) {
+      unbilledInvoicedRaw += ev.amount;
+      if (ev.serialNumber) unbilledInvoicedSerials.add(ev.serialNumber);
+    }
+  });
+
   return {
     totalNetConsumedCost: inv.financialStats.netConsumedMaterialsCost,
     unbilledConsumedCost: Math.max(0, Math.round(unbilledRaw)),
+    unbilledInvoicedInboundCost: Math.max(0, Math.round(unbilledInvoicedRaw)),
+    unbilledInvoicedVoucherCount: unbilledInvoicedSerials.size,
+    employerSuppliedInboundValue: inv.financialStats.employerSuppliedInboundValue,
     totalInventoryValue: inv.financialStats.totalInventoryValue,
     invoicedInboundValue: inv.financialStats.invoicedInboundValue,
     mivGrossIssuedValue: inv.financialStats.mivGrossIssuedValue,
@@ -1719,6 +2028,49 @@ export const validateDailyReportMaterialsBeforeSave = (params: {
       };
     }
 
+    // Cost-Plus direct invoiced purchase guard: prevent double-reimbursement against MRS or other Daily Reports
+    const isCostPlusDirectPurchase =
+      params.contractType === 'COST_PLUS' &&
+      Number(row.directCost || 0) > 0 &&
+      Boolean((row.invoiceRef || '').trim());
+
+    if (isCostPlusDirectPurchase) {
+      const pId = String(params.projectId || '').trim();
+      const normRef = normalizeInvoiceRef(row.invoiceRef);
+      const matchingMrs = (params.mrsList || []).find(
+        (m) =>
+          m &&
+          String(m.projectId) === pId &&
+          !(m as any).isArchived &&
+          !isMaterialDocRejected(m) &&
+          normalizeInvoiceRef(m.invoiceNumber) === normRef,
+      );
+      if (matchingMrs) {
+        return {
+          ok: false,
+          error: `قفل جلوگیری از ثبت مضاعف فاکتور مدیریت پیمان (ردیف ${rowNum}): شماره فاکتور «${row.invoiceRef}» قبلاً در قبض ورود انبار (${matchingMrs.serialNumber}) ثبت شده است و نباید مجدداً به‌عنوان خرید مستقیم اجرا ثبت شود.`,
+          quotas: mivQuotas,
+        };
+      }
+      const matchingReport = (params.reports || []).find(
+        (r) =>
+          r &&
+          String(r.projectId) === pId &&
+          r.status !== WorkflowStatus.REJECTED &&
+          (!params.editingReportId || String(r.id) !== String(params.editingReportId)) &&
+          (r.materials || []).some(
+            (rm) => Number(rm.directCost || 0) > 0 && normalizeInvoiceRef(rm.invoiceRef) === normRef,
+          ),
+      );
+      if (matchingReport) {
+        return {
+          ok: false,
+          error: `قفل جلوگیری از ثبت مضاعف فاکتور (ردیف ${rowNum}): شماره فاکتور «${row.invoiceRef}» قبلاً در گزارش روزانه شماره «${matchingReport.reportNumber || matchingReport.date}» ثبت شده است.`,
+          quotas: mivQuotas,
+        };
+      }
+    }
+
     if (consumed <= 0 || !name) continue;
 
     // Resolve matching MIV SKU
@@ -1742,13 +2094,10 @@ export const validateDailyReportMaterialsBeforeSave = (params: {
     }
 
     if (!mivMatch) {
-      // Allow Cost-Plus direct invoiced purchase only when invoiceRef & directCost are explicitly supplied
-      const isCostPlusDirectPurchase =
-        params.contractType === 'COST_PLUS' &&
-        Number(row.directCost || 0) > 0 &&
-        Boolean((row.invoiceRef || '').trim());
-
-      if (isCostPlusDirectPurchase) continue;
+      // Allow Cost-Plus direct invoiced purchase (already verified unique above) without warehouse MIV
+      if (isCostPlusDirectPurchase) {
+        continue;
+      }
 
       const mrsMatch =
         mrsBySku.get(exactSku) ||
@@ -1794,4 +2143,447 @@ export const validateDailyReportMaterialsBeforeSave = (params: {
 
   return { ok: true, quotas: mivQuotas };
 };
+
+// --- High-Priority Helpers: Invoice Uniqueness, Cost-Plus MRS Statement Extractor, and CBS Material Rollup ---
+
+export const normalizeInvoiceRef = (ref?: string | null): string =>
+  normalizeMaterialText(ref).replace(/\s+/g, '').toUpperCase();
+
+export const validateUniqueMrsInvoiceNumber = (params: {
+  projectId: string;
+  invoiceNumber?: string | null;
+  mrsList: MrsRecord[];
+  editingDocId?: string | null;
+}): { ok: boolean; duplicateSerial?: string; error?: string } => {
+  const norm = normalizeInvoiceRef(params.invoiceNumber);
+  if (!norm) return { ok: true };
+  const pId = String(params.projectId || '').trim();
+  const conflict = (params.mrsList || []).find(
+    (m) =>
+      m &&
+      String(m.projectId || '').trim() === pId &&
+      !(m as any).isArchived &&
+      !isMaterialDocRejected(m) &&
+      (!params.editingDocId || String(m.id) !== String(params.editingDocId)) &&
+      normalizeInvoiceRef(m.invoiceNumber) === norm,
+  );
+  if (conflict) {
+    return {
+      ok: false,
+      duplicateSerial: conflict.serialNumber,
+      error: `شماره فاکتور «${params.invoiceNumber}» تکراری است و قبلاً در قبض ورود مصالح شماره «${conflict.serialNumber}» همین پروژه ثبت شده است.`,
+    };
+  }
+  return { ok: true };
+};
+
+export interface CostPlusMrsNodeImport {
+  cbsId: string;
+  cbsCode: string;
+  cbsTitle: string;
+  directCostAmount: number;
+  invoiceRefs: string[];
+  mrsIds: string[];
+  mrsSerials: string[];
+}
+
+export interface ExtractCostPlusMrsResult {
+  byNodeId: Record<string, CostPlusMrsNodeImport>;
+  eligibleMrsIds: string[];
+  totalDirectCost: number;
+  revolvingFundDirectCost: number;
+  eligibleCount: number;
+  unmappedFallbackCount: number;
+  skippedUnapprovedCount: number;
+  skippedFreeIssueCount: number;
+  skippedQuarantineCount: number;
+  skippedAlreadyBilledCount: number;
+  skippedNoInvoiceCount: number;
+}
+
+const normalizeWbsKey = (code?: string | null): string =>
+  normalizeMaterialText(code).replace(/\s+/g, '').toLowerCase();
+
+export const extractCostPlusReimbursableMrsForStatement = (params: {
+  projectId: string;
+  project?: Partial<Project> | null;
+  mrsList: MrsRecord[];
+  cbsNodes: Array<{
+    id: string;
+    code?: string;
+    title?: string;
+    name?: string;
+    parentId?: string | null;
+    directCostAmount?: number;
+    totalAmount?: number;
+    budget?: number;
+  }>;
+  statementId?: string | null;
+  alreadyClaimedInvoiceRefs?: Set<string> | string[];
+}): ExtractCostPlusMrsResult => {
+  const pId = String(params.projectId || '').trim();
+  const nodes = Array.isArray(params.cbsNodes) ? params.cbsNodes : [];
+  const parentIds = new Set(nodes.map((n) => n.parentId).filter(Boolean));
+  const leafNodes = nodes.filter((n) => !parentIds.has(n.id));
+  const targetPool = leafNodes.length > 0 ? leafNodes : nodes;
+
+  const fallbackMaterialsNode =
+    targetPool.find((n) => {
+      const t = normalizeMaterialText(n.title || n.name || '');
+      return t.includes('مصالح') || t.includes('تامین') || t.includes('تجهیزات');
+    }) ||
+    targetPool.find((n) => normalizeWbsKey(n.code) === '01' || normalizeWbsKey(n.code) === '1') ||
+    targetPool[0];
+
+  const resolveLeafNodeForWbs = (rawWbs?: string | null) => {
+    const clean = normalizeWbsKey(rawWbs);
+    if (clean) {
+      const exact = targetPool.find((n) => normalizeWbsKey(n.code) === clean);
+      if (exact) return exact;
+      const prefix = targetPool.find(
+        (n) =>
+          normalizeWbsKey(n.code) &&
+          (clean.startsWith(normalizeWbsKey(n.code)) || normalizeWbsKey(n.code).startsWith(clean)),
+      );
+      if (prefix) return prefix;
+    }
+    return fallbackMaterialsNode;
+  };
+
+  const claimedSet = new Set<string>();
+  if (params.alreadyClaimedInvoiceRefs) {
+    params.alreadyClaimedInvoiceRefs.forEach((r) => {
+      const n = normalizeInvoiceRef(r);
+      if (n) claimedSet.add(n);
+    });
+  }
+
+  const byNodeId: Record<string, CostPlusMrsNodeImport> = {};
+  const eligibleMrsIds: string[] = [];
+  let totalDirectCost = 0;
+  let revolvingFundDirectCost = 0;
+  let eligibleCount = 0;
+  let unmappedFallbackCount = 0;
+  let skippedUnapprovedCount = 0;
+  let skippedFreeIssueCount = 0;
+  let skippedQuarantineCount = 0;
+  let skippedAlreadyBilledCount = 0;
+  let skippedNoInvoiceCount = 0;
+
+  (params.mrsList || [])
+    .filter((m) => m && String(m.projectId || '').trim() === pId && !(m as any).isArchived && !isMaterialDocRejected(m))
+    .forEach((rec) => {
+      if (rec.supplySource === 'EMPLOYER_FREE_ISSUE') {
+        skippedFreeIssueCount++;
+        return;
+      }
+      if (!isMaterialDocApproved(rec)) {
+        skippedUnapprovedCount++;
+        return;
+      }
+      const linkedId = String(rec.linkedStatementId || '').trim();
+      const currStmtId = String(params.statementId || '').trim();
+      const invRefNorm = normalizeInvoiceRef(rec.invoiceNumber);
+      if (
+        (linkedId && (!currStmtId || linkedId !== currStmtId)) ||
+        (invRefNorm && claimedSet.has(invRefNorm))
+      ) {
+        skippedAlreadyBilledCount++;
+        return;
+      }
+
+      const allItems = rec.items || [];
+      const qcClearedItems = allItems.filter((it) => {
+        const qc = it.qcStatus || 'APPROVED';
+        return qc !== 'PENDING_LAB' && qc !== 'REJECTED';
+      });
+      if (qcClearedItems.length === 0) {
+        skippedQuarantineCount++;
+        return;
+      }
+      const hasNonClearedItem = qcClearedItems.length < allItems.length;
+
+      const hasInvoice = Boolean(
+        rec.hasInvoiceVoucher ||
+          (rec.invoiceNumber && String(rec.invoiceNumber).trim()) ||
+          Number(rec.invoiceAmount || 0) > 0,
+      );
+      const calcLineVal = (it: MrsRecord['items'][number]) =>
+        Math.max(0, Number(it.totalPrice) || (Number(it.quantity) || 0) * (Number(it.unitPrice) || 0));
+      const allItemsSum = allItems.reduce((s, it) => s + calcLineVal(it), 0);
+      const itemsSum = qcClearedItems.reduce((s, it) => s + calcLineVal(it), 0);
+      const docAmount = resolveQcClearedInvoiceAmount({
+        rawInvoiceAmount: Number(rec.invoiceAmount || 0),
+        qcClearedLineSum: itemsSum,
+        allItemsLineSum: allItemsSum,
+        hasNonClearedItem,
+      });
+
+      if (!hasInvoice || docAmount <= 0) {
+        skippedNoInvoiceCount++;
+        return;
+      }
+
+      const wbsHint =
+        rec.targetWbsCode ||
+        qcClearedItems.find((it) => it.wbsCode && String(it.wbsCode).trim())?.wbsCode ||
+        '';
+      const cleanHint = normalizeWbsKey(wbsHint);
+      const matchedExplicit = cleanHint
+        ? targetPool.find((n) => normalizeWbsKey(n.code) === cleanHint) ||
+          targetPool.find(
+            (n) =>
+              normalizeWbsKey(n.code) &&
+              (cleanHint.startsWith(normalizeWbsKey(n.code)) || normalizeWbsKey(n.code).startsWith(cleanHint)),
+          )
+        : undefined;
+      const targetNode = matchedExplicit || fallbackMaterialsNode;
+      if (!targetNode) return;
+      if (!matchedExplicit) {
+        unmappedFallbackCount++;
+      }
+
+      if (!byNodeId[targetNode.id]) {
+        byNodeId[targetNode.id] = {
+          cbsId: targetNode.id,
+          cbsCode: String(targetNode.code || ''),
+          cbsTitle: String(targetNode.title || targetNode.name || targetNode.code || 'بسته مصالح'),
+          directCostAmount: 0,
+          invoiceRefs: [],
+          mrsIds: [],
+          mrsSerials: [],
+        };
+      }
+      const bucket = byNodeId[targetNode.id];
+      bucket.directCostAmount += docAmount;
+      const refLabel = rec.invoiceNumber ? String(rec.invoiceNumber).trim() : rec.serialNumber;
+      if (!bucket.invoiceRefs.includes(refLabel)) bucket.invoiceRefs.push(refLabel);
+      bucket.mrsIds.push(rec.id);
+      bucket.mrsSerials.push(rec.serialNumber);
+
+      eligibleMrsIds.push(rec.id);
+      totalDirectCost += docAmount;
+      if (!rec.supplySource || rec.supplySource === 'COST_PLUS_REVOLVING') {
+        revolvingFundDirectCost += docAmount;
+      }
+      eligibleCount++;
+    });
+
+  return {
+    byNodeId,
+    eligibleMrsIds,
+    totalDirectCost,
+    revolvingFundDirectCost,
+    eligibleCount,
+    unmappedFallbackCount,
+    skippedUnapprovedCount,
+    skippedFreeIssueCount,
+    skippedQuarantineCount,
+    skippedAlreadyBilledCount,
+    skippedNoInvoiceCount,
+  };
+};
+
+export interface CbsMaterialRollupRow {
+  cbsId: string;
+  code: string;
+  title: string;
+  budget: number;
+  invoicedMrsCost: number;
+  netConsumedMivCost: number;
+  effectiveCost: number;
+  utilizationPercent: number;
+  varianceAmount: number;
+  isOverBudget: boolean;
+}
+
+export interface CbsMaterialRollupResult {
+  contractType: string;
+  rows: CbsMaterialRollupRow[];
+  totalBudget: number;
+  totalInvoicedCost: number;
+  totalConsumedCost: number;
+  unassignedInvoicedCost: number;
+  unassignedConsumedCost: number;
+  overBudgetCount: number;
+  revolvingFund: {
+    amount: number;
+    replenishThresholdPercent: number;
+    unbilledMrsCost: number;
+    unbilledMrsCount: number;
+    usagePercent: number;
+    needsReplenishment: boolean;
+  };
+}
+
+export const computeCbsMaterialBudgetRollup = (params: {
+  project?: Partial<Project> | null;
+  cbsNodes: Array<{
+    id: string;
+    projectId?: string;
+    code?: string;
+    title?: string;
+    name?: string;
+    parentId?: string | null;
+    directCostAmount?: number;
+    totalAmount?: number;
+    budget?: number;
+  }>;
+  mrsList: MrsRecord[];
+  mivList: MivRecord[];
+  mrvList: MrvRecord[];
+  stocktakingList?: StocktakingRecord[];
+  catalogList?: MaterialCatalogSetting[];
+}): CbsMaterialRollupResult => {
+  const ct = String(params.project?.contractType || 'UNIT_PRICE').trim().toUpperCase();
+  const nodes = (Array.isArray(params.cbsNodes) ? params.cbsNodes : []).filter(Boolean);
+  const parentIds = new Set(nodes.map((n) => n.parentId).filter(Boolean));
+  const leafNodes = nodes.filter((n) => !parentIds.has(n.id));
+  const activeNodes = leafNodes.length > 0 ? leafNodes : nodes;
+
+  const inv = computeMaterialsInventory({
+    project: params.project ?? null,
+    mrsList: params.mrsList,
+    mivList: params.mivList,
+    mrvList: params.mrvList,
+    stocktakingList: params.stocktakingList || [],
+    catalogList: params.catalogList || [],
+  });
+
+  const nodeByNormCode = new Map<string, typeof activeNodes[number]>();
+  activeNodes.forEach((n) => {
+    const k = normalizeWbsKey(n.code);
+    if (k) nodeByNormCode.set(k, n);
+  });
+
+  const matchNodeId = (rawWbs?: string | null): string | null => {
+    const clean = normalizeWbsKey(rawWbs);
+    if (!clean) return null;
+    const exact = nodeByNormCode.get(clean);
+    if (exact) return exact.id;
+    for (const n of activeNodes) {
+      const nc = normalizeWbsKey(n.code);
+      if (nc && (clean.startsWith(nc) || nc.startsWith(clean))) return n.id;
+    }
+    return null;
+  };
+
+  const invoicedByNode = new Map<string, number>();
+  const consumedByNode = new Map<string, number>();
+  let unassignedInvoicedCost = 0;
+  let unassignedConsumedCost = 0;
+
+  // Map approved non-free-issue invoiced MRS to CBS nodes + track Cost-Plus unbilled revolving fund usage
+  let unbilledMrsCost = 0;
+  let unbilledMrsCount = 0;
+  const mrsById = new Map<string, MrsRecord>();
+  (params.mrsList || []).forEach((m) => {
+    if (m?.id) mrsById.set(m.id, m);
+  });
+
+  (inv.invoicedInboundEvents || []).forEach((ev) => {
+    const rec = mrsById.get(ev.mrsId);
+    const wbsHint =
+      rec?.targetWbsCode ||
+      (rec?.items || []).find((it) => it.wbsCode && String(it.wbsCode).trim())?.wbsCode ||
+      '';
+    const nodeId = matchNodeId(wbsHint);
+    if (nodeId) {
+      invoicedByNode.set(nodeId, (invoicedByNode.get(nodeId) || 0) + ev.amount);
+    } else {
+      unassignedInvoicedCost += ev.amount;
+    }
+
+    if (
+      ct === 'COST_PLUS' &&
+      rec &&
+      !String(rec.linkedStatementId || '').trim() &&
+      ev.supplySource !== 'EMPLOYER_FREE_ISSUE'
+    ) {
+      unbilledMrsCost += ev.amount;
+      unbilledMrsCount++;
+    }
+  });
+
+  // Map net MIV-MRV consumption cost events to CBS nodes
+  (inv.consumptionCostEvents || []).forEach((ev) => {
+    const nodeId = matchNodeId(ev.wbsCode);
+    if (nodeId) {
+      consumedByNode.set(nodeId, (consumedByNode.get(nodeId) || 0) + ev.amount);
+    } else {
+      unassignedConsumedCost += ev.amount;
+    }
+  });
+
+  let totalBudget = 0;
+  let totalInvoicedCost = 0;
+  let totalConsumedCost = 0;
+  let overBudgetCount = 0;
+
+  const rows: CbsMaterialRollupRow[] = activeNodes.map((n) => {
+    const budget = Math.max(
+      0,
+      Math.round(Number(n.directCostAmount ?? n.totalAmount ?? n.budget ?? 0) || 0),
+    );
+    const invoicedMrsCost = Math.max(0, Math.round(invoicedByNode.get(n.id) || 0));
+    const netConsumedMivCost = Math.max(0, Math.round(consumedByNode.get(n.id) || 0));
+    const effectiveCost =
+      ct === 'COST_PLUS'
+        ? invoicedMrsCost > 0
+          ? invoicedMrsCost
+          : netConsumedMivCost
+        : netConsumedMivCost;
+    const utilizationPercent =
+      budget > 0 ? Math.round((effectiveCost / budget) * 1000) / 10 : 0;
+    const varianceAmount = budget - effectiveCost;
+    const isOverBudget = budget > 0 && effectiveCost > budget;
+    if (isOverBudget) overBudgetCount++;
+
+    totalBudget += budget;
+    totalInvoicedCost += invoicedMrsCost;
+    totalConsumedCost += netConsumedMivCost;
+
+    return {
+      cbsId: n.id,
+      code: String(n.code || '---'),
+      title: String(n.title || n.name || n.code || 'بسته کاری'),
+      budget,
+      invoicedMrsCost,
+      netConsumedMivCost,
+      effectiveCost,
+      utilizationPercent,
+      varianceAmount,
+      isOverBudget,
+    };
+  });
+
+  const cpTerms: any = (params.project as any)?.costPlusTerms || {};
+  const revolvingAmount = Math.max(0, Number(cpTerms.revolvingFundAmount || 0) || 0);
+  const replenishThreshold = Math.max(
+    1,
+    Math.min(100, Number(cpTerms.revolvingFundReplenishPercent ?? 70) || 70),
+  );
+  const usagePercent =
+    revolvingAmount > 0 ? Math.round((unbilledMrsCost / revolvingAmount) * 1000) / 10 : 0;
+
+  return {
+    contractType: ct,
+    rows,
+    totalBudget,
+    totalInvoicedCost: Math.round(totalInvoicedCost + unassignedInvoicedCost),
+    totalConsumedCost: Math.max(0, Math.round(totalConsumedCost + unassignedConsumedCost)),
+    unassignedInvoicedCost: Math.max(0, Math.round(unassignedInvoicedCost)),
+    unassignedConsumedCost: Math.max(0, Math.round(unassignedConsumedCost)),
+    overBudgetCount,
+    revolvingFund: {
+      amount: revolvingAmount,
+      replenishThresholdPercent: replenishThreshold,
+      unbilledMrsCost: Math.round(unbilledMrsCost),
+      unbilledMrsCount,
+      usagePercent,
+      needsReplenishment: revolvingAmount > 0 && usagePercent >= replenishThreshold,
+    },
+  };
+};
+
 

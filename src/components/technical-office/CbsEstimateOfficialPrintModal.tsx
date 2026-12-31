@@ -437,6 +437,7 @@ const CbsEstimateOfficialPrintModal: React.FC<CbsEstimateOfficialPrintModalProps
                   <iframe
                     ref={iframeRef}
                     title="پیش‌نمایش گزارش رسمی برآورد ساختار شکست مبنا"
+                    sandbox="allow-same-origin"
                     srcDoc={reportParts.standaloneHtml}
                     style={{
                       width: '100%',

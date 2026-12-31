@@ -25,12 +25,15 @@ import {
   evaluateMetreRowFinancials,
   isAdjustmentRecordApproved,
   isDocumentArchived,
+  isProjectAdjustmentDisabled,
   isStatementEmployerApproved,
   isVariationOrderApproved,
   resolveAdjustmentNetAmount,
+  resolveBreakdownVariationMultiplier,
   resolveContractVariationCeilingPercent,
 } from './financialCalculationEngine';
 import { computeMaterialsActualCostForEvm } from './materialsInventoryEngine';
+import { resolveCostPlusNodeFeeInfo, resolveEffectiveGmpCeiling } from '../utils/cbsSync';
 
 const BASELINES_STORAGE_KEY = 'hamyar_project_baselines';
 const PROGRESS_TRACKING_STORAGE_KEY = 'hamyar_progress_trackings';
@@ -356,9 +359,15 @@ export class EvmEngineService {
       return snapGross + snapFee;
     }
 
-    // 0b. If statement carries an explicit period grossAmount from synced Technical Office CBS chain (even 0 or negative rectification), honor it directly
+    // 0b. If statement carries an explicit period grossAmount from synced Technical Office / CBS chain (even 0 or negative rectification), honor it directly
     if (statement.grossAmount !== undefined && statement.grossAmount !== null && Number.isFinite(Number(statement.grossAmount))) {
-      return Math.round(Number(statement.grossAmount));
+      const baseGross = Math.round(Number(statement.grossAmount));
+      const extraFee =
+        project?.contractType === 'COST_PLUS' &&
+        Number.isFinite(Number(statement.managementFeeAmount))
+          ? Math.round(Number(statement.managementFeeAmount))
+          : 0;
+      return baseGross + extraFee;
     }
 
     // 1. Prefer period currentTotal / periodAmount first so multiple statements don't double-count cumulative amounts
@@ -378,12 +387,12 @@ export class EvmEngineService {
     ];
 
     for (const val of periodFields) {
-      if (val !== undefined && val !== null && Number(val) > 0) {
+      if (val !== undefined && val !== null && Number(val) !== 0 && Number.isFinite(Number(val))) {
         return Math.round(Number(val));
       }
     }
 
-    // 2. Calculate from values array (using period delta: currentProgress - previousProgress)
+    // 2. Calculate from values array (using period progress directly, or delta when only cumulativeProgressPercent exists)
     const rawValues = statement.values || statement.items || statement.rows || [];
     if (Array.isArray(rawValues) && rawValues.length > 0) {
       let total = 0;
@@ -396,27 +405,10 @@ export class EvmEngineService {
       const defaultFeePct = Number(
         (project as any)?.costPlusTerms?.baseManagementFeePercent ??
         (project as any)?.costPlusTerms?.managementFeePercent ??
-        12
+        0
       );
 
       rawValues.forEach((v: any) => {
-        const directItemAmt = Number(
-          v.currentAmount ??
-          v.currentPeriodValue ??
-          v.employerValue ??
-          v.approvedAmount ??
-          v.amount ??
-          v.total ??
-          v.netAmount ??
-          v.cumulativeFinancialValue ??
-          0
-        );
-
-        if (directItemAmt !== 0 && Number.isFinite(directItemAmt)) {
-          total += directItemAmt;
-          return;
-        }
-
         const node = projNodes.find((n) => 
           (v.cbsNodeId && n.id === v.cbsNodeId) ||
           n.id === v.cbsId || 
@@ -433,42 +425,70 @@ export class EvmEngineService {
           w.cbsCode === v.code
         );
 
-        const nodeBudget = node?.budget || wbsItem?.allocatedAmount || ((node?.quantity || wbsItem?.quantity || 1) * (node?.unitPrice || wbsItem?.unitPrice || 0));
+        const resolvedFeePct = isCostPlus
+          ? node
+            ? resolveCostPlusNodeFeeInfo(node, project).feePercent
+            : (wbsItem as any)?.isFeeExempt
+              ? 0
+              : Number((wbsItem as any)?.costPlusFeePercent ?? defaultFeePct)
+          : 0;
 
-        const cumPercent = Number(
-          v.employerProgressPercent ?? 
-          v.consultantProgressPercent ??
-          v.currentProgressPercent ?? 
-          v.contractorProgressPercent ?? 
-          v.cumulativeProgressPercent ?? 
-          v.progressPercent ?? 
+        const directItemAmt = Number(
+          v.currentAmount ??
+          v.currentPeriodValue ??
+          v.employerValue ??
+          v.approvedAmount ??
+          v.amount ??
+          v.total ??
+          v.netAmount ??
           0
         );
-        const prevPercent = Number(v.previousProgressPercent ?? 0);
-        const periodPercent = Math.max(0, cumPercent - prevPercent);
 
-        if (periodPercent > 0 && nodeBudget > 0) {
+        if (directItemAmt !== 0 && Number.isFinite(directItemAmt)) {
+          total += isCostPlus ? directItemAmt * (1 + resolvedFeePct / 100) : directItemAmt;
+          return;
+        }
+
+        const nodeBudget =
+          (isCostPlus && node?.directCostAmount !== undefined && Number.isFinite(Number(node.directCostAmount)))
+            ? Math.max(0, Number(node.directCostAmount))
+            : (node?.budget || wbsItem?.allocatedAmount || ((node?.quantity || wbsItem?.quantity || 1) * (node?.unitPrice || wbsItem?.unitPrice || 0)));
+
+        const explicitPeriodPercent =
+          v.employerProgressPercent ??
+          v.consultantProgressPercent ??
+          v.currentProgressPercent ??
+          v.contractorProgressPercent;
+
+        let periodPercent = 0;
+        if (explicitPeriodPercent !== undefined && explicitPeriodPercent !== null && Number.isFinite(Number(explicitPeriodPercent))) {
+          periodPercent = Number(explicitPeriodPercent);
+        } else {
+          const cumPercent = Number(v.cumulativeProgressPercent ?? v.progressPercent ?? 0);
+          const prevPercent = Number(v.previousProgressPercent ?? 0);
+          periodPercent = cumPercent - prevPercent;
+        }
+
+        if (periodPercent !== 0 && nodeBudget > 0) {
           let rowAmt = (periodPercent / 100) * nodeBudget;
           if (isCostPlus) {
-            const feePct = Number(node?.costPlusFeePercent ?? (wbsItem as any)?.costPlusFeePercent ?? defaultFeePct);
-            rowAmt = rowAmt * (1 + feePct / 100);
+            rowAmt = rowAmt * (1 + resolvedFeePct / 100);
           }
           total += rowAmt;
         } else {
           const qty = Number(v.employerQuantity ?? v.consultantQuantity ?? v.currentQuantity ?? v.approvedQuantity ?? v.quantity ?? 0);
           const uPrice = Number(node?.unitPrice || wbsItem?.unitPrice || (nodeBudget && (node?.quantity || 1) ? nodeBudget / (node?.quantity || 1) : 0));
-          if (qty > 0 && uPrice > 0) {
+          if (qty !== 0 && uPrice > 0) {
             let rowAmt = qty * uPrice;
             if (isCostPlus) {
-              const feePct = Number(node?.costPlusFeePercent ?? (wbsItem as any)?.costPlusFeePercent ?? defaultFeePct);
-              rowAmt = rowAmt * (1 + feePct / 100);
+              rowAmt = rowAmt * (1 + resolvedFeePct / 100);
             }
             total += rowAmt;
           }
         }
       });
 
-      if (total > 0) return Math.round(total);
+      if (total !== 0) return Math.round(total);
     }
 
     // 3. Fallback to cumulativeAmount if only a single statement or no period breakdown exists
@@ -552,9 +572,28 @@ export class EvmEngineService {
       !syncedVariationIds.has(String(v.id ?? '')) &&
       isVariationOrderApproved(v)
     );
+    const isBreakdownType = contractType === 'CBS' || contractType === 'LUMP_SUM' || contractType === 'COST_PLUS';
+    const projCbsNodesForVo = isBreakdownType
+      ? loadFromStorage<any[]>('hamyar_cbs_nodes', []).filter(
+          (n) => n && !n.isArchived && String(n.projectId ?? '').trim() === String(projectId).trim()
+        )
+      : [];
+    const cbsNodeByCodeForVo = new Map<string, any>();
+    projCbsNodesForVo.forEach((n) => {
+      const nc = String(n.code || '').trim();
+      if (nc && !cbsNodeByCodeForVo.has(nc)) cbsNodeByCodeForVo.set(nc, n);
+    });
+
     const unsyncedVariationsSum = projVariations.reduce((sum, v) => {
-      const delta = Number(v.totalAmountDelta ?? v.amountDifference ?? v.amountDelta ?? 0);
-      if (delta !== 0) return sum + delta;
+      const delta = Number(
+        v.totalAmountDelta ??
+          v.netDifferenceAmount ??
+          v.totalDifference ??
+          v.amountDifference ??
+          v.amountDelta ??
+          0
+      );
+      if (delta !== 0 && Number.isFinite(delta)) return sum + delta;
       if (Array.isArray(v.items)) {
         const items = v.items.filter(Boolean);
         const parentCodes = new Set<string>();
@@ -574,7 +613,11 @@ export class EvmEngineService {
           const origAmt = Number(it.originalAmount ?? (Number(it.originalQty || 0) * Number(it.unitPrice || 0)));
           const effQty = Number(it.employerQty ?? it.consultantQty ?? it.contractorQty ?? it.originalQty ?? 0);
           const effAmt = Number(it.employerAmount ?? it.consultantAmount ?? it.contractorAmount ?? (effQty * Number(it.unitPrice || 0)));
-          return s + (effAmt - origAmt);
+          const matchedNode = c ? cbsNodeByCodeForVo.get(c) : undefined;
+          const mult = isBreakdownType
+            ? resolveBreakdownVariationMultiplier(proj, { ...it, cbsNode: matchedNode })
+            : 1;
+          return s + Math.round((effAmt - origAmt) * mult);
         }, 0);
       }
       return sum;
@@ -605,16 +648,18 @@ export class EvmEngineService {
     const effectiveBAC = Math.max(0, initialBudget + approvedVariationsAmount);
     const variationPercent = initialBudget > 0 ? Number(((approvedVariationsAmount / initialBudget) * 100).toFixed(1)) : 0;
 
-    // Adjustment (تعدیل آحادبها - relevant primarily for FEHREST_BAHA)
+    // Price Escalation (تعدیل) — applies to adjustable Unit-Price, Lump-Sum, and CBS/EPC contracts (0 for Cost-Plus or FIXED_NO_ADJUSTMENT)
     const adjustments = loadNonEmptyArray<any>('hamyar_adjustments').filter(Boolean);
-    const adjustmentAmount = adjustments
-      .filter(a =>
-        a &&
-        !isDocumentArchived(a) &&
-        String(a.projectId ?? '').trim() === String(projectId).trim() &&
-        isAdjustmentRecordApproved(a)
-      )
-      .reduce((sum, a) => sum + resolveAdjustmentNetAmount(a), 0);
+    const adjustmentAmount = isProjectAdjustmentDisabled(proj)
+      ? 0
+      : adjustments
+          .filter(a =>
+            a &&
+            !isDocumentArchived(a) &&
+            String(a.projectId ?? '').trim() === String(projectId).trim() &&
+            isAdjustmentRecordApproved(a)
+          )
+          .reduce((sum, a) => sum + resolveAdjustmentNetAmount(a), 0);
 
     // Contract-type specific ceiling thresholds (aligned with contractLegalMetricsService)
     const isArticle29Applicable = contractType === 'FEHREST_BAHA';
@@ -631,7 +676,17 @@ export class EvmEngineService {
       (proj as any)?.costPlusFeePercent ??
       12
     );
-    const costCeiling = Number((proj as any)?.costPlusTerms?.costCeiling || (proj as any)?.costPlusTerms?.gmpAmount || effectiveBAC || 0);
+    const effectiveGmpCeiling =
+      contractType === 'COST_PLUS' ? resolveEffectiveGmpCeiling(proj) : 0;
+    const costCeiling =
+      effectiveGmpCeiling > 0
+        ? effectiveGmpCeiling
+        : Number(
+            (proj as any)?.costPlusTerms?.costCeiling ||
+              (proj as any)?.costPlusTerms?.gmpAmount ||
+              effectiveBAC ||
+              0
+          );
 
     const ceilingThresholdLabel =
       contractType === 'FEHREST_BAHA'
@@ -642,7 +697,7 @@ export class EvmEngineService {
         ? `سقف تغییرات پیمان سرجمع (بخشنامه ۶۴۰۵: ±${maxVarCeilingPct}٪)`
         : `سقف اعتبار هزینه (GMP) + حق‌الزحمه ${costPlusFeePercent}٪`;
 
-    // 4. Delay / EOT Claims
+    // 4. Delay / EOT Claims + Approved Variation/Contract Revision durationDifference
     const eotClaims = loadNonEmptyArray<any>('delay_claims_list', 'hamyar_delay_claims').filter(Boolean);
     const projEot = eotClaims.filter(c => String(c.projectId ?? '').trim() === String(projectId).trim());
     let approvedEotDays = 0;
@@ -654,16 +709,26 @@ export class EvmEngineService {
       else if (c.status !== WorkflowStatus.REJECTED) pendingEotDays += days;
     });
 
-    if (approvedEotDays === 0) {
-      projContracts.forEach(c => {
-        if (Array.isArray(c.revisions)) {
-          c.revisions.filter((r: any) => r && r.status === 'APPROVED').forEach((r: any) => {
-            if (Number(r.durationDifference || 0) > 0) {
-              approvedEotDays += Number(r.durationDifference);
-            }
-          });
-        }
-      });
+    const projRevisionEotDays = approvedProjRevs.reduce((sum: number, r: any) => {
+      const d = Number(r?.durationDifference || 0);
+      return d > 0 ? sum + d : sum;
+    }, 0);
+    const unsyncedVoEotDays = projVariations.reduce((sum: number, v: any) => {
+      const d = Number(v?.timeExtensionDays ?? v?.durationDifference ?? 0);
+      return Number.isFinite(d) && d > 0 ? sum + d : sum;
+    }, 0);
+    let contractRevisionEotDays = 0;
+    projContracts.forEach(c => {
+      if (Array.isArray(c.revisions)) {
+        c.revisions.filter((r: any) => r && r.status === 'APPROVED').forEach((r: any) => {
+          const d = Number(r.durationDifference || 0);
+          if (d > 0) contractRevisionEotDays += d;
+        });
+      }
+    });
+    const combinedRevisionEotDays = Math.max(projRevisionEotDays + unsyncedVoEotDays, contractRevisionEotDays);
+    if (combinedRevisionEotDays > approvedEotDays) {
+      approvedEotDays = combinedRevisionEotDays;
     }
 
     // 5. Loss Claims
@@ -710,6 +775,9 @@ export class EvmEngineService {
     baseAC: number;
     statementsAC?: number;
     unbilledMaterialsAC?: number;
+    unbilledMaterialsFeeAC?: number;
+    contractorInternalMaterialsAC?: number;
+    employerSuppliedInboundValue?: number;
     materialsConsumedAC?: number;
     materialsInventoryValue?: number;
     unbilledMaterialsVoucherCount?: number;
@@ -875,7 +943,7 @@ export class EvmEngineService {
       (currentProject as any)?.costPlusTerms?.baseManagementFeePercent ??
       (currentProject as any)?.costPlusTerms?.managementFeePercent ??
       (currentProject as any)?.costPlusFeePercent ??
-      12
+      0
     );
 
     allCombinedStatements
@@ -906,7 +974,12 @@ export class EvmEngineService {
           );
         }
 
-        if (amount === 0 && currentProject?.initialBudget) {
+        if (
+          amount === 0 &&
+          !s.financialSnapshot &&
+          s.grossAmount === undefined &&
+          currentProject?.initialBudget
+        ) {
           if (Array.isArray(s.values) && s.values.length > 0) {
             const sumPerc = s.values.reduce((sum: number, v: any) => {
               if (!v) return sum;
@@ -987,16 +1060,21 @@ export class EvmEngineService {
 
     const baseAC = incrementalAC + maxCumulativeTraditionalAC;
 
-    // Separate approved Price Escalation (تعدیل آحادبها) for FEHREST_BAHA so base CPI compares EV vs base AC cleanly
+    // Separate approved Price Escalation (تعدیل) so base CPI compares EV vs base AC cleanly (0 when contract disables adjustment)
+    const projForAdjCheck = loadNonEmptyArray<Project>(PROJECTS_STORAGE_KEY).find(
+      p => p && String(p.id ?? '').trim() === String(projectId).trim()
+    );
     const adjustments = loadNonEmptyArray<any>('hamyar_adjustments');
-    const adjustmentAmount = adjustments
-      .filter(a =>
-        a &&
-        !isDocumentArchived(a) &&
-        String(a.projectId ?? '').trim() === String(projectId).trim() &&
-        isAdjustmentRecordApproved(a)
-      )
-      .reduce((sum, a) => sum + resolveAdjustmentNetAmount(a), 0);
+    const adjustmentAmount = isProjectAdjustmentDisabled(projForAdjCheck)
+      ? 0
+      : adjustments
+          .filter(a =>
+            a &&
+            !isDocumentArchived(a) &&
+            String(a.projectId ?? '').trim() === String(projectId).trim() &&
+            isAdjustmentRecordApproved(a)
+          )
+          .reduce((sum, a) => sum + resolveAdjustmentNetAmount(a), 0);
 
     const sortedSummary = [...statementsSummary].sort((a, b) => compareShamsiDates(b.date, a.date));
     const latestApprovedStatementDate = sortedSummary[0]?.date || null;
@@ -1008,8 +1086,30 @@ export class EvmEngineService {
     const mrvList = loadStorageSafeArray('hamyar_mrvs');
     const stocktakingList = loadStorageSafeArray('hamyar_stocktaking');
     const catalogList = loadStorageSafeArray('hamyar_material_catalog');
+    const effectiveProj = projForAdjCheck || currentProject || null;
+    const claimedInvoiceRefs = new Set<string>();
+    if (projContractType === 'COST_PLUS' && Array.isArray(cbsStatements)) {
+      cbsStatements.forEach((s: any) => {
+        if (!s || isDocumentArchived(s)) return;
+        if (String(s.projectId ?? '').trim() !== String(projectId).trim()) return;
+        const stUp = String(s.workflowStatus || s.status || '').trim().toUpperCase();
+        if (stUp === 'REJECTED') return;
+        (Array.isArray(s.values) ? s.values : []).forEach((v: any) => {
+          if (Math.abs(Number(v?.currentProgressPercent || 0)) <= 0.0001) return;
+          const rawRef = String(v?.invoiceReference || '').trim();
+          if (!rawRef) return;
+          rawRef
+            .split(/[,،;|\n]+/)
+            .map((t: string) => t.trim())
+            .filter(Boolean)
+            .forEach((tok: string) => claimedInvoiceRefs.add(tok));
+        });
+      });
+    }
+
     const materialsAc = computeMaterialsActualCostForEvm({
       projectId,
+      project: effectiveProj,
       mrsList,
       mivList,
       mrvList,
@@ -1018,23 +1118,66 @@ export class EvmEngineService {
       estimates: allEstimates,
       latestApprovedStatementDate,
       approvedStatementsCount: approvedStatementIds.length,
+      claimedInvoiceRefs,
     });
 
-    const unbilledMaterialsAC = materialsAc.unbilledConsumedCost;
-    const totalAC = baseAC + unbilledMaterialsAC;
     const baseDirectCost =
       maxCumulativeTraditionalAC > 0 && incrementalAC === 0 ? baseAC : directCostAC;
+
+    let unbilledMaterialsDirectAC = 0;
+    let unbilledMaterialsFeeAC = 0;
+    let unbilledMaterialsAC = 0;
+    let contractorInternalMaterialsAC = 0;
+    let unbilledMaterialsVoucherCount = materialsAc.unbilledVoucherCount;
+
+    if (projContractType === 'LUMP_SUM') {
+      // In Lump-Sum contracts, Contractor warehouse consumption does NOT increase Employer contractual AC
+      contractorInternalMaterialsAC = materialsAc.unbilledConsumedCost;
+      unbilledMaterialsDirectAC = 0;
+      unbilledMaterialsFeeAC = 0;
+      unbilledMaterialsAC = 0;
+      unbilledMaterialsVoucherCount = 0;
+    } else if (projContractType === 'COST_PLUS') {
+      // In Cost-Plus contracts, once invoiced MRS tracking is active, strictly use unbilled invoiced MRS purchases
+      // (avoid falling back to MIV consumption and double-counting already-billed purchases when issued).
+      const useInvoicedInbound = materialsAc.invoicedInboundValue > 0;
+      unbilledMaterialsDirectAC = useInvoicedInbound
+        ? materialsAc.unbilledInvoicedInboundCost
+        : materialsAc.unbilledConsumedCost;
+      unbilledMaterialsVoucherCount = useInvoicedInbound
+        ? materialsAc.unbilledInvoicedVoucherCount
+        : materialsAc.unbilledVoucherCount;
+      const materialsFeePct = Math.max(
+        0,
+        Number(
+          (effectiveProj as any)?.costPlusTerms?.materialsFeePercent ??
+            defaultCostPlusFeePct ??
+            0
+        ) || 0
+      );
+      unbilledMaterialsFeeAC = Math.round(unbilledMaterialsDirectAC * (materialsFeePct / 100));
+      unbilledMaterialsAC = unbilledMaterialsDirectAC + unbilledMaterialsFeeAC;
+    } else {
+      unbilledMaterialsDirectAC = materialsAc.unbilledConsumedCost;
+      unbilledMaterialsFeeAC = 0;
+      unbilledMaterialsAC = unbilledMaterialsDirectAC;
+    }
+
+    const totalAC = baseAC + unbilledMaterialsAC;
 
     return {
       totalAC,
       baseAC,
       statementsAC: baseAC,
       unbilledMaterialsAC,
+      unbilledMaterialsFeeAC,
+      contractorInternalMaterialsAC,
+      employerSuppliedInboundValue: materialsAc.employerSuppliedInboundValue,
       materialsConsumedAC: materialsAc.totalNetConsumedCost,
       materialsInventoryValue: materialsAc.totalInventoryValue,
-      unbilledMaterialsVoucherCount: materialsAc.unbilledVoucherCount,
-      directCostAC: baseDirectCost + unbilledMaterialsAC,
-      managementFeeAC,
+      unbilledMaterialsVoucherCount,
+      directCostAC: baseDirectCost + unbilledMaterialsDirectAC,
+      managementFeeAC: managementFeeAC + unbilledMaterialsFeeAC,
       adjustmentAmount,
       statementCount: approvedStatementIds.length,
       approvedStatementIds,

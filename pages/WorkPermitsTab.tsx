@@ -1314,10 +1314,12 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
 
   const resolveHseLinkInfo = useCallback(
     (p: Partial<WorkPermit>): { status: HseGateStatus; hsePermit?: HseSafePermit } => {
+      const targetPid = String(p.projectId || selectedProjectId || '').trim();
       const matched = hseSafePermits.find(
         (h) =>
-          (p.linkedHsePermitId && h.id === p.linkedHsePermitId) ||
-          (p.linkedHsePermitNumber && h.permitNumber === p.linkedHsePermitNumber),
+          (!targetPid || String(h.projectId || '').trim() === targetPid) &&
+          ((p.linkedHsePermitId && h.id === p.linkedHsePermitId) ||
+            (p.linkedHsePermitNumber && h.permitNumber === p.linkedHsePermitNumber)),
       );
       const catCfg = resolveCategoryConfig(p.category);
       const isRequired = p.requiresHsePermit ?? catCfg.requiresHseByDefault;
@@ -1326,7 +1328,21 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
         return { status: isRequired ? 'MISSING_LINK' : 'NOT_REQUIRED' };
       }
       const hseVal = matched.validityStatus || 'ACTIVE';
+      const wfSt = String(matched.workflowStatus || (matched as any).status || '').trim().toUpperCase();
+      const rawStatus = String((matched as any).status || '').trim().toUpperCase();
+      const isApprovedHse =
+        Boolean((matched as any).isFinalFrozen) ||
+        [
+          'APPROVED',
+          'APPROVED_FINAL',
+          'APPROVED_BY_CONSULTANT',
+          'APPROVED_BY_EMPLOYER',
+          'ISSUED',
+          'ACTIVE',
+        ].includes(wfSt) ||
+        rawStatus === 'ACTIVE';
       if (
+        !isApprovedHse ||
         hseVal === 'SUSPENDED' ||
         hseVal === 'SUSPENDED_SWO' ||
         hseVal === 'EXPIRED' ||
@@ -1339,7 +1355,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
       }
       return { status: 'HSE_CLEARED', hsePermit: matched };
     },
-    [hseSafePermits],
+    [hseSafePermits, selectedProjectId],
   );
 
   // View state & filters
@@ -1637,19 +1653,46 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
         else if (isInConsultantStage && !e.isIssuedAndApproved) ds.consultantPending += 1;
       });
 
-      // Unit-Price BoQ Volume vs Daily Reported Execution
-      if (p.estimateItemCode) {
+      // Unit-Price BoQ OR CBS / Lump-Sum / Cost-Plus Execution vs Permitted Scope
+      const isBreakdownProj = isBreakdownProjectType(currentProject);
+      const hasLinkedScopeItem =
+        Boolean(p.estimateItemCode) ||
+        Boolean((p as any).cbsNodeId) ||
+        (isBreakdownProj && Boolean(p.wbsCode));
+      if (hasLinkedScopeItem) {
         linkedToBoqCount += 1;
         const tr = resolvePermitTraceability(p);
+        const breakdownPkgs = isBreakdownProj
+          ? buildBreakdownWorkPackages({
+              project: currentProject,
+              projectId: String(p.projectId || selectedProjectId || ''),
+              cbsNodes,
+              estimates,
+            })
+          : [];
+        const matchedPkg = isBreakdownProj
+          ? findMatchingBreakdownPackage(
+              breakdownPkgs,
+              String(p.estimateItemCode || p.wbsCode || '').trim(),
+              (p as any).cbsNodeId,
+            )
+          : undefined;
+        const resolvedCode = String(
+          p.estimateItemCode || matchedPkg?.code || p.wbsCode || (p as any).cbsNodeId || '',
+        );
+        const resolvedDesc =
+          matchedPkg?.description || tr.matchedEstimate?.description || p.description;
+        const resolvedUnit =
+          p.volumeUnit || matchedPkg?.rawUnit || tr.matchedEstimate?.unit || '';
         const permittedVol = Number(p.estimatedVolume || 0);
         const realizationPct =
           permittedVol > 0 ? Number(((tr.reportedDailyQty / permittedVol) * 100).toFixed(1)) : null;
         boqExecutionRows.push({
           permit: p,
           operationLabel: e.operationLabel,
-          boqCode: String(p.estimateItemCode),
-          boqDescription: tr.matchedEstimate?.description || p.description,
-          unit: p.volumeUnit || tr.matchedEstimate?.unit || '',
+          boqCode: resolvedCode,
+          boqDescription: resolvedDesc,
+          unit: resolvedUnit,
           permittedVolume: permittedVol,
           reportedDailyQty: tr.reportedDailyQty,
           dailyReportCount: tr.dailyReportCount,
@@ -1679,7 +1722,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
       disciplineStats,
       boqExecutionRows,
     };
-  }, [enrichedPermits, resolvePermitTraceability]);
+  }, [enrichedPermits, resolvePermitTraceability, currentProject, selectedProjectId, cbsNodes, estimates]);
 
   const filteredList = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -2236,20 +2279,26 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
     return userOrgType === OrganizationType.EMPLOYER;
   }, [currentUser, userOrgType]);
 
-  // Close-out button is ONLY active for Consultant organization users (or System Admin).
+  // Close-out button is ONLY active for Consultant managers (or System Admin).
   const canConsultantClosePermit = useMemo(() => {
     if (isReadOnlyEmployerUser) return false;
     if (!currentUser || currentUser.role === 'SYSTEM_ADMIN') return true;
-    return userOrgType === OrganizationType.CONSULTANT;
-  }, [currentUser, userOrgType, isReadOnlyEmployerUser]);
+    const roleUpper = String(currentUser.role || '').trim().toUpperCase();
+    const isMgr = isCurrentUserSiteOrPM || roleUpper === 'ORG_ADMIN' || roleUpper === 'ORG_MANAGER';
+    return userOrgType === OrganizationType.CONSULTANT && isMgr;
+  }, [currentUser, userOrgType, isReadOnlyEmployerUser, isCurrentUserSiteOrPM]);
 
   const canIssueOrLiftHold = useMemo(() => {
     if (isReadOnlyEmployerUser) return false;
     if (!currentUser || currentUser.role === 'SYSTEM_ADMIN') return true;
-    if (userOrgType === OrganizationType.CONSULTANT) return true;
+    const roleUpper = String(currentUser.role || '').trim().toUpperCase();
     const t = `${currentUser.jobTitle || ''} ${currentUser.department || ''}`.toLowerCase();
-    return t.includes('hse') || t.includes('ایمنی');
-  }, [currentUser, userOrgType, isReadOnlyEmployerUser]);
+    const isHse = t.includes('hse') || t.includes('ایمنی') || t.includes('بهداشت');
+    if (userOrgType === OrganizationType.CONSULTANT) {
+      return isHse || isCurrentUserSiteOrPM || roleUpper === 'ORG_ADMIN' || roleUpper === 'ORG_MANAGER';
+    }
+    return isHse;
+  }, [currentUser, userOrgType, isReadOnlyEmployerUser, isCurrentUserSiteOrPM]);
 
   // Auto-dispatch 2-day expiration alarm notifications to Contractor & Consultant users (once per permit + endDate across synced browsers)
   useEffect(() => {
@@ -3433,6 +3482,61 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
             : 'QUANTITY'
       : undefined;
 
+    const isHiddenWorkCategory =
+      targetPermit.category === 'REBAR_FORMWORK' || targetPermit.category === 'EXCAVATION';
+    const targetContractType = String(targetProjObj?.contractType || '').trim().toUpperCase();
+    const resolvedMinuteCategory:
+      | 'WORK_VOLUME'
+      | 'HIDDEN_WORK'
+      | 'PROGRESS_CBS'
+      | 'MILESTONE_DELIVERY'
+      | 'COST_PLUS_EXPENSE' =
+      targetContractType === 'LUMP_SUM'
+        ? 'MILESTONE_DELIVERY'
+        : targetContractType === 'COST_PLUS'
+          ? 'COST_PLUS_EXPENSE'
+          : targetContractType === 'CBS'
+            ? 'PROGRESS_CBS'
+            : isHiddenWorkCategory
+              ? 'HIDDEN_WORK'
+              : 'WORK_VOLUME';
+
+    // Link Cost-Plus invoice voucher context from matching MRS / material records when available
+    let costPlusVoucherNote = '';
+    if (targetContractType === 'COST_PLUS') {
+      const mrsList = loadSafeJson<any[]>('hamyar_mrs', []);
+      const matRefNorm = normNumStr(targetPermit.linkedMaterialRef);
+      const permitNumNorm = normNumStr(targetPermit.number);
+      const matchedMrs = mrsList.filter((m) => {
+        if (String(m?.projectId || '') !== targetProjectId) return false;
+        const mInvoice = String(m?.invoiceNumber || '').trim();
+        if (!mInvoice && !m?.hasInvoiceVoucher) return false;
+        const mRef = normNumStr(m?.mrsNumber || m?.number || m?.serialNumber);
+        const mPermitRef = normNumStr(m?.linkedPermitNumber);
+        return (
+          (matRefNorm && mRef && (mRef === matRefNorm || mRef.includes(matRefNorm))) ||
+          (permitNumNorm && mPermitRef && mPermitRef === permitNumNorm)
+        );
+      });
+      if (matchedMrs.length > 0) {
+        const voucherLabels = matchedMrs
+          .map((m) => {
+            const inv = String(m?.invoiceNumber || m?.serialNumber || m?.mrsNumber || m?.id || '').trim();
+            const amt = Number(m?.invoiceAmount || 0);
+            return amt > 0 ? `${inv} (${Math.round(amt).toLocaleString('fa-IR')} ریال)` : inv;
+          })
+          .filter(Boolean);
+        if (voucherLabels.length > 0) {
+          costPlusVoucherNote = ` | اسناد مثبته/فاکتور مدیریت پیمان: ${voucherLabels.join('، ')}`;
+        }
+      }
+    }
+
+    const hiddenWorkNote =
+      isHiddenWorkCategory && resolvedMinuteCategory !== 'HIDDEN_WORK'
+        ? ' | عملیات پوشیده/پنهان (نیازمند ثبت مستند پیش از پوشش)'
+        : '';
+
     const newMinute = {
       id: `min-ewp-${Date.now()}`,
       projectId: targetProjectId,
@@ -3444,10 +3548,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
         ? `${targetPermit.linkedDrawingNumber}${targetPermit.drawingRevision ? ` (${targetPermit.drawingRevision})` : ''}`
         : '',
       linkedPermitId: targetPermit.id,
-      minuteCategory:
-        targetPermit.category === 'REBAR_FORMWORK' || targetPermit.category === 'EXCAVATION'
-          ? 'HIDDEN_WORK'
-          : 'WORK_VOLUME',
+      minuteCategory: resolvedMinuteCategory,
       discipline: minuteDiscipline,
       disciplineTitle: matchedEst?.disciplineTitle || opTitle,
       cbsBasisMode: isBreakdown ? cbsEntryBasis : undefined,
@@ -3455,7 +3556,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
         matchedPkg?.code || targetPermit.estimateItemCode
           ? ` | ${isBreakdown ? 'کد ساختار شکست' : 'ردیف فهرست بها'}: ${matchedPkg?.code || targetPermit.estimateItemCode}`
           : ''
-      }${targetPermit.linkedMaterialRef ? ` | حواله مصالح: ${targetPermit.linkedMaterialRef}` : ''} — ${targetPermit.description}`,
+      }${targetPermit.linkedMaterialRef ? ` | حواله مصالح: ${targetPermit.linkedMaterialRef}` : ''}${hiddenWorkNote}${costPlusVoucherNote} — ${targetPermit.description}`,
       status: WorkflowStatus.DRAFT,
       createdById: currentUser?.id || 'admin',
       ownerOrgId: currentUser?.orgId || 'org-contractor',
@@ -3544,7 +3645,7 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
       linkedMinuteNumber: minNumber,
     };
     persistPermits((prev) => prev.map((x) => (x.id === targetPermit.id ? updatedPermit : x)), updatedPermit);
-    void DatabaseBackupService.flushPendingSync(keysToFlush);
+    void DatabaseBackupService.flushPendingSync([...keysToFlush, 'hamyar_permits']);
     showNotice(
       createdMetreRow
         ? `پیش‌نویس صورت‌جلسه (${minNumber}) به همراه ردیف ریزمتره فهرست بها (${boqCode}) ایجاد و به مجوز ${targetPermit.number} متصل شد.`
@@ -3585,6 +3686,53 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
     if (!permitForm.operationTypeCustom?.trim()) {
       setFormError('لطفاً نوع عملیات مهندسی را وارد نمایید یا یکی از برچسب‌های پیشنهادی را انتخاب کنید.');
       return;
+    }
+    const targetPidForCheck = String(permitForm.projectId || selectedProjectId || '').trim();
+    const normKeyCheck = (v?: string) => toEngDigits(String(v || '')).trim().toUpperCase();
+    const newNumKey = normKeyCheck(permitForm.number);
+    const hasDupPermitNum = workPermits.some(
+      (x) =>
+        x.id !== editingPermitId &&
+        String(x.projectId || '').trim() === targetPidForCheck &&
+        normKeyCheck(x.number) === newNumKey,
+    );
+    if (hasDupPermitNum) {
+      setFormError(`شماره مجوز کار «${permitForm.number.trim()}» قبلاً در این پروژه ثبت شده است. لطفاً شماره یکتا وارد نمایید.`);
+      return;
+    }
+    const formStartNum = normalizeShamsiDateNum(permitForm.date);
+    const formEndNum = normalizeShamsiDateNum(permitForm.endDate);
+    if (formStartNum > 0 && formEndNum > 0 && formEndNum < formStartNum) {
+      setFormError(`تاریخ پایان اعتبار (${permitForm.endDate}) نمی‌تواند قبل از تاریخ شروع (${permitForm.date}) باشد.`);
+      return;
+    }
+    if (permitForm.prerequisitePermitId || permitForm.prerequisitePermitNumber) {
+      const visitedIds = new Set<string>(editingPermitId ? [editingPermitId] : []);
+      let curPreId = String(permitForm.prerequisitePermitId || '').trim();
+      let curPreNum = normKeyCheck(permitForm.prerequisitePermitNumber);
+      for (let depth = 0; depth < 50 && (curPreId || curPreNum); depth++) {
+        if (editingPermitId && curPreId === editingPermitId) {
+          setFormError('وابستگی دوری در مجوز پیش‌نیاز مجاز نیست (یک مجوز نمی‌تواند پیش‌نیاز خودش باشد).');
+          return;
+        }
+        if (editingPermitId && !curPreId && curPreNum && curPreNum === newNumKey) {
+          setFormError('وابستگی دوری در مجوز پیش‌نیاز مجاز نیست (یک مجوز نمی‌تواند پیش‌نیاز خودش باشد).');
+          return;
+        }
+        const preDoc = workPermits.find(
+          (x) =>
+            String(x.projectId || '').trim() === targetPidForCheck &&
+            ((curPreId && x.id === curPreId) || (curPreNum && normKeyCheck(x.number) === curPreNum)),
+        );
+        if (!preDoc) break;
+        if (visitedIds.has(preDoc.id)) {
+          setFormError('انتخاب این پیش‌نیاز باعث ایجاد چرخه وابستگی (A → B → A) بین مجوزهای کار می‌شود.');
+          return;
+        }
+        visitedIds.add(preDoc.id);
+        curPreId = String(preDoc.prerequisitePermitId || '').trim();
+        curPreNum = normKeyCheck(preDoc.prerequisitePermitNumber);
+      }
     }
 
     const currOrgId = currentUser?.orgId || 'org-contractor';
@@ -3709,8 +3857,13 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
   };
 
   const openConsultantExtensionReviewModal = (p: WorkPermit) => {
-    if (isReadOnlyEmployerUser || (!isConsultantOrAdmin && currentUser?.role !== 'SYSTEM_ADMIN')) {
-      showNotice('بررسی، تایید یا اصلاح تاریخ تمدید مجوز کار منحصراً در اختیار مهندس مشاور است.', 'error');
+    const roleUpper = String(currentUser?.role || '').trim().toUpperCase();
+    const isConsMgr = isCurrentUserSiteOrPM || roleUpper === 'ORG_ADMIN' || roleUpper === 'ORG_MANAGER';
+    if (
+      isReadOnlyEmployerUser ||
+      (currentUser?.role !== 'SYSTEM_ADMIN' && (!isConsultantOrAdmin || !isConsMgr))
+    ) {
+      showNotice('بررسی، تایید یا اصلاح تاریخ تمدید مجوز کار منحصراً در اختیار مدیران دستگاه نظارت (مشاور) است.', 'error');
       return;
     }
     const req = p.extensionRequest;
@@ -3751,6 +3904,12 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
 
       const requestedDate = extendNewEndDate || extendTarget.endDate || extendTarget.date;
       const requestedTime = extendNewEndTime || extendTarget.endTime || '17:00';
+      const startNum = normalizeShamsiDateNum(extendTarget.date);
+      const reqEndNum = normalizeShamsiDateNum(requestedDate);
+      if (startNum > 0 && reqEndNum > 0 && reqEndNum < startNum) {
+        showNotice(`تاریخ پایان درخواستی تمدید (${requestedDate}) نمی‌تواند پیش از تاریخ شروع مجوز (${extendTarget.date}) باشد.`, 'error');
+        return;
+      }
 
       const extRequest = {
         id: `ext-req-${Date.now()}`,
@@ -3826,9 +3985,14 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
       return;
     }
 
-    // CONSULTANT_REVIEW mode: Consultant approves as-is OR modifies date/time and approves
-    if (isReadOnlyEmployerUser || (!isConsultantOrAdmin && currentUser?.role !== 'SYSTEM_ADMIN')) {
-      showNotice('تایید یا اصلاح تاریخ تمدید مجوز کار منحصراً در اختیار مهندس مشاور است.', 'error');
+    // CONSULTANT_REVIEW mode: Consultant managers approve as-is OR modify date/time and approve
+    const reviewRoleUpper = String(currentUser?.role || '').trim().toUpperCase();
+    const isReviewConsMgr = isCurrentUserSiteOrPM || reviewRoleUpper === 'ORG_ADMIN' || reviewRoleUpper === 'ORG_MANAGER';
+    if (
+      isReadOnlyEmployerUser ||
+      (currentUser?.role !== 'SYSTEM_ADMIN' && (!isConsultantOrAdmin || !isReviewConsMgr))
+    ) {
+      showNotice('تایید یا اصلاح تاریخ تمدید مجوز کار منحصراً در اختیار مدیران دستگاه نظارت (مشاور) است.', 'error');
       return;
     }
 
@@ -3837,6 +4001,12 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
     const requestedTime = req?.requestedEndTime || extendTarget.endTime || '17:00';
     const approvedDate = extendNewEndDate || requestedDate;
     const approvedTime = extendNewEndTime || requestedTime;
+    const permitStartNum = normalizeShamsiDateNum(extendTarget.date);
+    const approvedEndNum = normalizeShamsiDateNum(approvedDate);
+    if (permitStartNum > 0 && approvedEndNum > 0 && approvedEndNum < permitStartNum) {
+      showNotice(`تاریخ پایان مصوب تمدید (${approvedDate}) نمی‌تواند پیش از تاریخ شروع مجوز (${extendTarget.date}) باشد.`, 'error');
+      return;
+    }
     const isDateModified =
       normPersian(toEngDigits(approvedDate)) !== normPersian(toEngDigits(requestedDate)) ||
       normPersian(toEngDigits(approvedTime)) !== normPersian(toEngDigits(requestedTime));
@@ -4793,40 +4963,53 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
 
           {/* Row 3: Unit-Price BoQ Volume vs Daily Execution Realization Table */}
           <div className="bg-white rounded-2xl border border-[#e5ded0] overflow-hidden">
-            <div className="px-5 py-4 bg-[#faf8f4] border-b border-[#e5ded0] flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h3 className="text-sm font-black text-stone-900">
-                  کنترل انحراف کارکرد اجرایی (گزارش روزانه) در برابر حجم مجاز مجوز کار (قرارداد فهرست بهایی)
-                </h3>
-                <p className="text-[11px] font-bold text-stone-500 mt-0.5">
-                  مقایسه خودکار مقدار مجوز داده‌شده با مجموع کارکردهای روزانه ثبت‌شده برای ردیف فهرست بهای متصل
-                </p>
-              </div>
-              <span className="text-[11px] font-black text-indigo-800 bg-indigo-50 px-3 py-1 rounded-lg border border-indigo-200">
-                {projectControlAnalytics.boqExecutionRows.length.toLocaleString('fa-IR')} مجوز متصل به فهرست بها
-              </span>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-right text-xs border-collapse">
-                <thead className="bg-stone-50 border-b border-[#e5ded0] text-[10px] font-black text-stone-600">
-                  <tr>
-                    <th className="p-3">شماره مجوز</th>
-                    <th className="p-3">ردیف فهرست بها</th>
-                    <th className="p-3">عملیات و موقعیت</th>
-                    <th className="p-3 text-center">حجم مجوز</th>
-                    <th className="p-3 text-center">کارکرد روزانه ثبت‌شده</th>
-                    <th className="p-3 text-center">درصد تحقق</th>
-                    <th className="p-3 text-center">صورت‌جلسه متصل</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#ece5d8]">
-                  {projectControlAnalytics.boqExecutionRows.length === 0 ? (
-                    <tr>
-                      <td colSpan={7} className="p-8 text-center text-xs font-bold text-stone-500">
-                        هنوز هیچ مجوز کاری به ردیف برآورد فهرست بها متصل نشده است. در فرم ثبت/ویرایش مجوز کار می‌توانید ردیف فهرست بها و حجم برآوردی را انتخاب نمایید.
-                      </td>
-                    </tr>
-                  ) : (
+            {(() => {
+              const isBd = isBreakdownProjectType(currentProject);
+              const cType = String(currentProject?.contractType || '').trim().toUpperCase();
+              const scopeTitle =
+                cType === 'LUMP_SUM'
+                  ? 'بسته کاری سرجمع (CBS)'
+                  : cType === 'COST_PLUS'
+                    ? 'مرکز هزینه مدیریت پیمان (CBS)'
+                    : isBd
+                      ? 'ردیف ساختار شکست (CBS)'
+                      : 'فهرست بها';
+              return (
+                <>
+                  <div className="px-5 py-4 bg-[#faf8f4] border-b border-[#e5ded0] flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-black text-stone-900">
+                        کنترل انحراف کارکرد اجرایی (گزارش روزانه) در برابر محدوده مجاز مجوز کار ({scopeTitle})
+                      </h3>
+                      <p className="text-[11px] font-bold text-stone-500 mt-0.5">
+                        مقایسه خودکار مقدار مجوز داده‌شده با مجموع کارکردهای روزانه ثبت‌شده برای {scopeTitle} متصل
+                      </p>
+                    </div>
+                    <span className="text-[11px] font-black text-indigo-800 bg-indigo-50 px-3 py-1 rounded-lg border border-indigo-200">
+                      {projectControlAnalytics.boqExecutionRows.length.toLocaleString('fa-IR')} مجوز متصل به {scopeTitle}
+                    </span>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-right text-xs border-collapse">
+                      <thead className="bg-stone-50 border-b border-[#e5ded0] text-[10px] font-black text-stone-600">
+                        <tr>
+                          <th className="p-3">شماره مجوز</th>
+                          <th className="p-3">{scopeTitle}</th>
+                          <th className="p-3">عملیات و موقعیت</th>
+                          <th className="p-3 text-center">حجم مجوز</th>
+                          <th className="p-3 text-center">کارکرد روزانه ثبت‌شده</th>
+                          <th className="p-3 text-center">درصد تحقق</th>
+                          <th className="p-3 text-center">صورت‌جلسه متصل</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#ece5d8]">
+                        {projectControlAnalytics.boqExecutionRows.length === 0 ? (
+                          <tr>
+                            <td colSpan={7} className="p-8 text-center text-xs font-bold text-stone-500">
+                              هنوز هیچ مجوز کاری به {scopeTitle} متصل نشده است. در فرم ثبت/ویرایش مجوز کار می‌توانید کد {scopeTitle} و حجم برآوردی را انتخاب نمایید.
+                            </td>
+                          </tr>
+                        ) : (
                     projectControlAnalytics.boqExecutionRows.map((row) => (
                       <tr
                         key={row.permit.id}
@@ -4880,6 +5063,9 @@ export const WorkPermitsTab: React.FC<WorkPermitsTabProps> = ({
                 </tbody>
               </table>
             </div>
+                </>
+              );
+            })()}
           </div>
         </div>
       ) : filteredList.length === 0 ? (

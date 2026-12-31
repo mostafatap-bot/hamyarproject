@@ -37,7 +37,9 @@ import { EvmEngineService } from '../services/evmEngineService';
 import {
   computeProjectApprovedStatementSpend,
   isDocumentArchived,
+  resolveBreakdownWorkMultiplier,
 } from '../services/financialCalculationEngine';
+import { resolveCostPlusNodeFeeInfo } from '../utils/cbsSync';
 import { HseService } from '../services/hseService';
 import { DccService } from '../services/dccService';
 import {
@@ -341,18 +343,18 @@ export default function Dashboard({ onNavigate }: DashboardProps) {
         return independentCoef || 1;
       }
       if (!currentProject) return 1;
-      if (currentProject.contractType === "CBS") return 1;
-      if (currentProject.contractType === "LUMP_SUM") {
-        const plusMinus = currentProject.lumpSumTerms?.variationPlusMinusPercent !== undefined
-          ? 1 + (Number(currentProject.lumpSumTerms.variationPlusMinusPercent) / 100)
-          : 1;
-        return Number(currentProject.lumpSumTerms?.variationCoefficient || plusMinus) || 1;
-      }
-      if (currentProject.contractType === "COST_PLUS") {
-        const feePct = currentProject.costPlusTerms?.baseManagementFeePercent !== undefined
-          ? Number(currentProject.costPlusTerms.baseManagementFeePercent)
-          : 12;
-        return 1 + feePct / 100;
+      if (
+        currentProject.contractType === "CBS" ||
+        currentProject.contractType === "LUMP_SUM" ||
+        currentProject.contractType === "COST_PLUS"
+      ) {
+        return resolveBreakdownWorkMultiplier({
+          project: currentProject,
+          itemCode,
+          cbsNodes,
+          independentCoefficient: independentCoef,
+          itemType,
+        }).total;
       }
       if (!currentProject.coefficients) return 1;
       const c = currentProject.coefficients;
@@ -391,7 +393,7 @@ export default function Dashboard({ onNavigate }: DashboardProps) {
       const chapterCoeff = chapterMatch ? Number(chapterMatch.multiplier) || 1 : 1;
       return base * chapterCoeff;
     },
-    [currentProject],
+    [currentProject, cbsNodes],
   );
 
   // Project Organization Logos
@@ -454,19 +456,18 @@ export default function Dashboard({ onNavigate }: DashboardProps) {
 
     const spendEvalNodes = leafNodes.length > 0 ? leafNodes : budgetNodes;
     const isCostPlus = currentProject.contractType === "COST_PLUS";
-    const defaultFeePct = Number(
-      currentProject.costPlusTerms?.baseManagementFeePercent ??
-        (currentProject as any)?.costPlusTerms?.managementFeePercent ??
-        12,
-    );
 
     let totalCbsSpent = 0;
     spendEvalNodes.forEach((node: any) => {
       const budget = Number(node.budget) || (Number(node.quantity) * Number(node.unitPrice)) || 0;
       const progressPercent = nodeProgressMap.get(node.id) || 0;
       const directVal = (progressPercent / 100) * budget;
-      const feePct = node.costPlusFeePercent !== undefined ? Number(node.costPlusFeePercent) : defaultFeePct;
-      totalCbsSpent += isCostPlus ? directVal * (1 + feePct / 100) : directVal;
+      if (isCostPlus) {
+        const feeInfo = resolveCostPlusNodeFeeInfo(node, currentProject, undefined, directVal);
+        totalCbsSpent += feeInfo.totalWithFee;
+      } else {
+        totalCbsSpent += directVal;
+      }
     });
 
     const standardSpent = getStandardCalculatedSpent();

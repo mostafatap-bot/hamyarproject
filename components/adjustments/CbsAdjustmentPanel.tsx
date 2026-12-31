@@ -1,5 +1,5 @@
 import React from 'react';
-import { AlertTriangle, ChevronDown, ChevronUp, Sliders } from 'lucide-react';
+import { AlertTriangle, ChevronDown, ChevronUp, Lock, Sliders } from 'lucide-react';
 import { AdjustmentRecord } from '../../types';
 import {
   CbsStatementPeriodBreakdown,
@@ -70,9 +70,19 @@ export const CbsAdjustmentPanel: React.FC<CbsAdjustmentPanelProps> = ({
     const isExpanded = expandedRoots[node.code] ?? depth === 0;
     const rawAmt = cbsBd.rawChapterMap.get(node.code) || 0;
     const eligibleAmt = cbsBd.chapterMap.get(node.code) || 0;
+    const prevCumAmt = cbsBd.prevCumulativeMap?.get(node.code) || 0;
+    const currCumAmt = cbsBd.currCumulativeMap?.get(node.code) || 0;
     const fxAmt = cbsBd.foreignMap.get(node.code) || 0;
     const voMeta = cbsBd.voMetaByCode.get(node.code);
     const discBadge = DISC_BADGE[node.disciplineKey || 'OTHER'] || DISC_BADGE.OTHER;
+    const workTooltipParts = [
+      `تجمعی قبلی (Mₙ₋₁): ${Math.round(prevCumAmt).toLocaleString('fa-IR')} ریال`,
+      `تجمعی فعلی (Mₙ): ${Math.round(currCumAmt).toLocaleString('fa-IR')} ریال`,
+    ];
+    if (rawAmt !== eligibleAmt) {
+      workTooltipParts.push(`کارکرد کل دوره (با ارزی): ${Math.round(rawAmt).toLocaleString('fa-IR')} ریال`);
+    }
+    const workTooltip = workTooltipParts.join(' | ');
 
     return (
       <div
@@ -114,8 +124,15 @@ export const CbsAdjustmentPanel: React.FC<CbsAdjustmentPanelProps> = ({
               {discBadge.label}
             </span>
             {voMeta?.isVoNewLeaf && (
-              <span className="text-[9px] font-black px-2 py-0.5 rounded-md border bg-amber-50 text-amber-800 border-amber-300 shrink-0">
-                بسته جدید VO
+              <span
+                className="text-[9px] font-black px-2 py-0.5 rounded-md border bg-amber-50 text-amber-800 border-amber-300 shrink-0"
+                title={
+                  voMeta.isMixedWithBase
+                    ? 'کارکرد بسته جدید VO به صورت تفکیکی با شاخص مبنای اختصاصی محاسبه می‌شود و روی کارکرد اصلی پیمان اثر نمی‌گذارد.'
+                    : 'بسته جدید افزوده‌شده از طریق دستور تغییر'
+                }
+              >
+                {voMeta.isMixedWithBase ? 'ترکیب پیمان + VO (مبنای تفکیکی)' : 'بسته جدید VO'}
                 {voMeta.baseIndexPeriod ? ` — مبنا: ${voMeta.baseIndexPeriod}` : ''}
               </span>
             )}
@@ -155,11 +172,7 @@ export const CbsAdjustmentPanel: React.FC<CbsAdjustmentPanelProps> = ({
                   ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
                   : 'bg-stone-100 text-stone-500 border-stone-200'
               }`}
-              title={
-                rawAmt !== eligibleAmt
-                  ? `کارکرد کل دوره: ${Math.round(rawAmt).toLocaleString('fa-IR')} ریال`
-                  : undefined
-              }
+              title={workTooltip}
             >
               کارکرد مشمول دوره: {Math.round(eligibleAmt).toLocaleString('fa-IR')} ریال
             </span>
@@ -182,7 +195,9 @@ export const CbsAdjustmentPanel: React.FC<CbsAdjustmentPanelProps> = ({
           <div className="flex items-center gap-2 flex-wrap">
             <h4 className="font-black text-stone-800 text-xs flex items-center gap-2">
               <Sliders size={16} className="text-amber-600" />
-              تنظیمات تعدیل CBS/EPC و انتخاب ریشه‌ها و زیرمجموعه‌های ساختار شکست
+              {cbsCfg.isLumpSumContract
+                ? 'تنظیمات تعدیل قرارداد سرجمع و انتخاب مراحل/ریشه‌های ساختار شکست'
+                : 'تنظیمات تعدیل CBS/EPC و انتخاب ریشه‌ها و زیرمجموعه‌های ساختار شکست'}
             </h4>
             <span
               className={`text-[10px] font-black px-2.5 py-0.5 rounded-lg border ${
@@ -192,8 +207,12 @@ export const CbsAdjustmentPanel: React.FC<CbsAdjustmentPanelProps> = ({
               }`}
             >
               {cbsCfg.mode === 'CBS_FORMULA_EPC'
-                ? 'رژیم قرارداد: تعدیل فرمولی EPC (نشریه ۵۴۹۰)'
-                : 'رژیم قرارداد: تعدیل شاخصی CBS'}
+                ? cbsCfg.isLumpSumContract
+                  ? 'رژیم قرارداد: تعدیل فرمولی سرجمع'
+                  : 'رژیم قرارداد: تعدیل فرمولی EPC (نشریه ۵۴۹۰)'
+                : cbsCfg.isLumpSumContract
+                  ? 'رژیم قرارداد: تعدیل شاخصی سرجمع (CBS)'
+                  : 'رژیم قرارداد: تعدیل شاخصی CBS'}
             </span>
           </div>
           {cbsCfg.formulaNotes && (
@@ -220,14 +239,19 @@ export const CbsAdjustmentPanel: React.FC<CbsAdjustmentPanelProps> = ({
         </div>
       </div>
 
-      {/* EPC Formula Weights & Foreign Currency Controls */}
+      {/* EPC / Lump-Sum Formula Weights & Foreign Currency Controls */}
       {(cbsCfg.mode === 'CBS_FORMULA_EPC' || cbsCfg.hasForeignCurrencyPortion) && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
           {cbsCfg.mode === 'CBS_FORMULA_EPC' && (
             <div className="bg-indigo-50/60 border border-indigo-200/80 rounded-2xl p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-black text-indigo-900">
-                  ضرایب فرمول تعدیل EPC (ضریب ثابت a غیرمشمول تعدیل)
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-[11px] font-black text-indigo-900 flex items-center gap-1.5">
+                  ضرایب فرمول تعدیل (ضریب ثابت a غیرمشمول تعدیل)
+                  {cbsCfg.isFixedCoeffLockedByContract && (
+                    <span className="inline-flex items-center gap-1 text-[9px] bg-indigo-100 text-indigo-800 px-1.5 py-0.5 rounded-md border border-indigo-200">
+                      <Lock size={10} /> قفل قرارداد
+                    </span>
+                  )}
                 </span>
                 <span className="text-[10px] font-mono font-black text-indigo-700 bg-white px-2 py-0.5 rounded-lg border border-indigo-200">
                   سهم مشمول: {(cbsCfg.adjustableFactor * 100).toFixed(0)}٪
@@ -242,12 +266,18 @@ export const CbsAdjustmentPanel: React.FC<CbsAdjustmentPanelProps> = ({
                     min={0}
                     max={1}
                     value={cbsCfg.fixedCoeff}
-                    onChange={(e) =>
+                    disabled={cbsCfg.isFixedCoeffLockedByContract}
+                    onChange={(e) => {
+                      if (cbsCfg.isFixedCoeffLockedByContract) return;
                       onUpdateFormulaParam({
                         fixedCoeff: Math.max(0, Math.min(1, Number(e.target.value) || 0)),
-                      })
-                    }
-                    className="w-full p-1.5 bg-white border border-indigo-200 rounded-xl font-black font-mono text-xs text-center outline-none focus:border-indigo-500"
+                      });
+                    }}
+                    className={`w-full p-1.5 border border-indigo-200 rounded-xl font-black font-mono text-xs text-center outline-none focus:border-indigo-500 ${
+                      cbsCfg.isFixedCoeffLockedByContract
+                        ? 'bg-indigo-100/70 text-indigo-900 cursor-not-allowed'
+                        : 'bg-white'
+                    }`}
                   />
                 </label>
                 <label className="space-y-1">
@@ -307,23 +337,34 @@ export const CbsAdjustmentPanel: React.FC<CbsAdjustmentPanelProps> = ({
 
           {cbsCfg.hasForeignCurrencyPortion && (
             <div className="bg-rose-50/50 border border-rose-200/80 rounded-2xl p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-black text-rose-900">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-[11px] font-black text-rose-900 flex items-center gap-1.5">
                   بخش ارزی قرارداد ({cbsCfg.foreignCurrencyCode})
                   {cbsCfg.baseExchangeRate
                     ? ` — نرخ مبنا: ${cbsCfg.baseExchangeRate.toLocaleString('fa-IR')} ریال`
                     : ''}
+                  {cbsCfg.isForeignPortionLockedByContract && (
+                    <span className="inline-flex items-center gap-1 text-[9px] bg-rose-100 text-rose-800 px-1.5 py-0.5 rounded-md border border-rose-200">
+                      <Lock size={10} /> قفل قرارداد
+                    </span>
+                  )}
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-3">
-                <label className="flex items-center gap-2 text-[11px] font-black text-rose-900 cursor-pointer">
+                <label
+                  className={`flex items-center gap-2 text-[11px] font-black text-rose-900 ${
+                    cbsCfg.isForeignPortionLockedByContract ? 'cursor-not-allowed opacity-85' : 'cursor-pointer'
+                  }`}
+                >
                   <input
                     type="checkbox"
                     checked={cbsCfg.excludeForeignPortion}
-                    onChange={(e) =>
-                      onUpdateFormulaParam({ excludeForeignPortion: e.target.checked })
-                    }
-                    className="w-4 h-4 accent-rose-600 rounded cursor-pointer"
+                    disabled={cbsCfg.isForeignPortionLockedByContract}
+                    onChange={(e) => {
+                      if (cbsCfg.isForeignPortionLockedByContract) return;
+                      onUpdateFormulaParam({ excludeForeignPortion: e.target.checked });
+                    }}
+                    className="w-4 h-4 accent-rose-600 rounded cursor-pointer disabled:cursor-not-allowed"
                   />
                   <span>خروج بخش ارزی از تعدیل ریالی</span>
                 </label>
@@ -336,15 +377,21 @@ export const CbsAdjustmentPanel: React.FC<CbsAdjustmentPanelProps> = ({
                       max={100}
                       step="1"
                       value={cbsCfg.foreignCurrencyPortionPercent}
-                      onChange={(e) =>
+                      disabled={cbsCfg.isForeignPortionLockedByContract}
+                      onChange={(e) => {
+                        if (cbsCfg.isForeignPortionLockedByContract) return;
                         onUpdateFormulaParam({
                           foreignCurrencyPortionPercent: Math.max(
                             0,
                             Math.min(100, Number(e.target.value) || 0)
                           ),
-                        })
-                      }
-                      className="w-16 p-1 bg-white border border-rose-200 rounded-lg font-mono text-xs text-center outline-none focus:border-rose-500"
+                        });
+                      }}
+                      className={`w-16 p-1 border border-rose-200 rounded-lg font-mono text-xs text-center outline-none focus:border-rose-500 ${
+                        cbsCfg.isForeignPortionLockedByContract
+                          ? 'bg-rose-100/70 text-rose-900 cursor-not-allowed'
+                          : 'bg-white'
+                      }`}
                     />
                     <span>٪</span>
                   </label>
@@ -377,13 +424,35 @@ export const CbsAdjustmentPanel: React.FC<CbsAdjustmentPanelProps> = ({
         </div>
       )}
 
+      {/* VO New-Packages Summary Banner */}
+      {cbsBd.totalVoEligibleRialWork > 0 && (
+        <div className="bg-amber-50/70 border border-amber-200/90 text-amber-950 px-4 py-2.5 rounded-2xl text-[11px] font-bold flex flex-wrap items-center justify-between gap-2">
+          <span>
+            تفکیک کارکرد پیمان اولیه و بسته‌های جدید دستور تغییر (VO): کارکرد پیمان اصلی{' '}
+            <strong className="font-mono text-stone-900">
+              {Math.round(cbsBd.totalBaseEligibleRialWork).toLocaleString('fa-IR')}
+            </strong>{' '}
+            ریال | سهم بسته‌های جدید VO:{' '}
+            <strong className="font-mono text-amber-800">
+              {Math.round(cbsBd.totalVoEligibleRialWork).toLocaleString('fa-IR')}
+            </strong>{' '}
+            ریال
+          </span>
+          <span className="text-[10px] font-black bg-white text-amber-800 border border-amber-200 px-2 py-0.5 rounded-lg">
+            مبنای مستقل I₀* برای بسته‌های جدید بدون اثر بر پیمان اولیه
+          </span>
+        </div>
+      )}
+
       {/* Zero-Work Warning */}
       {cbsBd.totalEligibleRialWork <= 0 && (
         <div className="bg-amber-50 border border-amber-300 text-amber-900 px-4 py-3 rounded-2xl text-xs font-black flex items-center gap-2">
           <AlertTriangle size={16} className="text-amber-600 shrink-0" />
           {cbsBd.totalPeriodWork > 0 && cbsBd.totalExcludedForeignWork > 0
             ? 'کل کارکرد این دوره در بخش ارزی قرار گرفته و کارکرد ریالی مشمول تعدیل برابر صفر است.'
-            : 'این صورت‌وضعیت CBS دارای پیشرفت/کارکرد دوره‌ای مثبت نیست؛ طبق ضوابط، هیچ تعدیل صوری روی بودجه کل پروژه محاسبه نمی‌شود.'}
+            : cbsCfg.isLumpSumContract
+              ? 'این صورت‌وضعیت سرجمع دارای پیشرفت/کارکرد دوره‌ای مثبت در مراحل پرداخت نیست؛ طبق ضوابط، هیچ تعدیل صوری روی مبلغ کل پیمان محاسبه نمی‌شود.'
+              : 'این صورت‌وضعیت CBS دارای پیشرفت/کارکرد دوره‌ای مثبت نیست؛ طبق ضوابط، هیچ تعدیل صوری روی بودجه کل پروژه محاسبه نمی‌شود.'}
         </div>
       )}
 

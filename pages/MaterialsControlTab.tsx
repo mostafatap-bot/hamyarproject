@@ -57,6 +57,7 @@ import {
   EstimateItem,
   ProjectMinute,
   ApprovalDetail,
+  MaterialSupplySource,
   WorkflowStatus,
   WorkflowAction,
 } from '../types';
@@ -74,15 +75,19 @@ import MaterialsOfficialPrintModal, {
 } from '../src/components/technical-office/MaterialsOfficialPrintModal';
 import { MaterialsWorkspaceInput } from '../services/materialsReportTemplate';
 import {
+  computeCbsMaterialBudgetRollup,
   computeMaterialsInventory,
   extractBoqSuggestionsForCatalog,
   FifoMaterialLot,
   makeMaterialSkuKey,
   normalizeMaterialText,
+  resolveDefaultMaterialSupplySource,
   resolveInventorySkuForItem,
+  resolveMaterialsOnSiteGovernance,
   roundQty,
   validateMivBeforeSave,
   validateMrvBeforeSave,
+  validateUniqueMrsInvoiceNumber,
 } from '../services/materialsInventoryEngine';
 import {
   WorkflowCustodyBadge,
@@ -178,6 +183,8 @@ export interface EnhancedMaterialBalanceRow {
   materialType: string;
   unit: string;
   approvedIn: number;
+  pendingMrsIn?: number;
+  employerFreeIssueIn?: number;
   quarantineIn: number;
   rejectedIn: number;
   totalOut: number;
@@ -705,7 +712,10 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
   const [filterQcStatus, setFilterQcStatus] = useState<string>('ALL');
   const [filterWorkflowStatus, setFilterWorkflowStatus] = useState<string>('ALL');
   const [filterInvoiceMode, setFilterInvoiceMode] = useState<'ALL' | 'INVOICED' | 'NO_INVOICE'>('ALL');
-  const [balanceHealthFilter, setBalanceHealthFilter] = useState<'ALL' | 'LOW_STOCK' | 'QUARANTINE' | 'ON_SITE'>('ALL');
+  const [filterSupplySource, setFilterSupplySource] = useState<'ALL' | MaterialSupplySource>('ALL');
+  const [balanceHealthFilter, setBalanceHealthFilter] = useState<
+    'ALL' | 'LOW_STOCK' | 'QUARANTINE' | 'ON_SITE' | 'WASTAGE_EXCEEDED'
+  >('ALL');
 
   // Kardex expandable rows
   const [expandedKardexKey, setExpandedKardexKey] = useState<string | null>(null);
@@ -883,13 +893,14 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
     const wbsSet = new Set<string>(wbsMap.keys());
 
     const computed = computeMaterialsInventory({
+      project: currentProject,
       mrsList: pMrs,
       mivList: pMiv,
       mrvList: pMrv,
       stocktakingList: pStock,
       catalogList: pCat,
       estimates: pEstimates,
-      defaultOnSitePayablePercent: currentProject?.materialsOnSitePercent ?? 70,
+      defaultOnSitePayablePercent: currentProject?.materialsOnSitePercent,
     });
 
     return {
@@ -918,8 +929,42 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
     estimates,
     minutes,
     workPermits,
-    currentProject?.materialsOnSitePercent,
+    currentProject,
   ]);
+
+  const onSiteGovernance = useMemo(
+    () => resolveMaterialsOnSiteGovernance(currentProject),
+    [currentProject],
+  );
+  const defaultSupplySource = useMemo(
+    () => resolveDefaultMaterialSupplySource(currentProject),
+    [currentProject],
+  );
+  const projectCbsNodes = useMemo(
+    () => cbsNodes.filter((n) => String(n.projectId) === String(selectedProjectId)),
+    [cbsNodes, selectedProjectId],
+  );
+  const cbsMaterialRollup = useMemo(
+    () =>
+      computeCbsMaterialBudgetRollup({
+        project: currentProject,
+        cbsNodes: projectCbsNodes,
+        mrsList: projectMrs,
+        mivList: projectMiv,
+        mrvList: projectMrv,
+        stocktakingList: projectStocktaking,
+        catalogList: projectCatalog,
+      }),
+    [
+      currentProject,
+      projectCbsNodes,
+      projectMrs,
+      projectMiv,
+      projectMrv,
+      projectStocktaking,
+      projectCatalog,
+    ],
+  );
 
   const balanceByKey = useMemo(() => {
     const m = new Map<string, EnhancedMaterialBalanceRow>();
@@ -960,10 +1005,22 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         filterInvoiceMode === 'ALL' ||
         (filterInvoiceMode === 'INVOICED' && (rec.hasInvoiceVoucher || !!rec.invoiceNumber)) ||
         (filterInvoiceMode === 'NO_INVOICE' && !rec.hasInvoiceVoucher && !rec.invoiceNumber);
+      const effectiveSource = rec.supplySource || defaultSupplySource;
+      const matchSupply =
+        filterSupplySource === 'ALL' || effectiveSource === filterSupplySource;
       const matchWf = matchesWorkflowFilter(rec, filterWorkflowStatus);
-      return matchSearch && matchType && matchQc && matchInvoice && matchWf;
+      return matchSearch && matchType && matchQc && matchInvoice && matchSupply && matchWf;
     });
-  }, [projectMrs, searchTerm, filterMaterialType, filterQcStatus, filterInvoiceMode, filterWorkflowStatus]);
+  }, [
+    projectMrs,
+    searchTerm,
+    filterMaterialType,
+    filterQcStatus,
+    filterInvoiceMode,
+    filterSupplySource,
+    defaultSupplySource,
+    filterWorkflowStatus,
+  ]);
 
   const filteredMiv = useMemo(() => {
     return projectMiv.filter((rec) => {
@@ -1045,12 +1102,18 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         row.materialName.toLowerCase().includes(q) ||
         row.materialType.toLowerCase().includes(q);
       const matchType = filterMaterialType === 'ALL' || row.materialType === filterMaterialType;
+      const netOut = Math.max(0, (Number(row.totalOut) || 0) - (Number(row.totalReturned) || 0));
+      const actualWastePct =
+        netOut > 0 ? (row.wastageQty / netOut) * 100 : row.wastageQty > 0 ? 100 : 0;
+      const isWasteExceeded =
+        row.wastageQty > 0 && actualWastePct > (row.wastageLimitPercent ?? 5);
       const matchHealth =
         balanceHealthFilter === 'ALL' ||
         (balanceHealthFilter === 'LOW_STOCK' &&
           (row.healthStatus === 'LOW_STOCK' || row.healthStatus === 'OUT_OF_STOCK')) ||
         (balanceHealthFilter === 'QUARANTINE' && row.quarantineIn > 0) ||
-        (balanceHealthFilter === 'ON_SITE' && row.onSiteEligible);
+        (balanceHealthFilter === 'ON_SITE' && row.onSiteEligible) ||
+        (balanceHealthFilter === 'WASTAGE_EXCEEDED' && isWasteExceeded);
       return matchSearch && matchType && matchHealth;
     });
   }, [balanceRows, searchTerm, filterMaterialType, balanceHealthFilter]);
@@ -1077,6 +1140,24 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
     if (!isSystemAdmin && item?.isFinalFrozen) {
       showBanner('این سند تایید نهایی و منجمد شده است و امکان اجرای اقدام جدید روی آن وجود ندارد.', 'error');
       return;
+    }
+    if (action !== 'REJECT' && item && 'entryDate' in item) {
+      const mrsDoc = item as MrsRecord;
+      const effectiveSource = mrsDoc.supplySource || defaultSupplySource;
+      if (effectiveSource === 'COST_PLUS_REVOLVING') {
+        const itemsSum = (mrsDoc.items || []).reduce(
+          (s, it) => s + (Number(it.totalPrice) || (Number(it.quantity) || 0) * (Number(it.unitPrice) || 0)),
+          0,
+        );
+        const effInvoiceAmt = Number(mrsDoc.invoiceAmount || 0) || itemsSum;
+        if (!String(mrsDoc.invoiceNumber || '').trim() || effInvoiceAmt <= 0) {
+          showBanner(
+            'در خرید از محل تنخواه مدیریت پیمان (Cost-Plus)، ثبت شماره فاکتور معتبر و مبلغ فاکتور (> 0) پیش از ارسال سند در گردش کار الزامی است.',
+            'error',
+          );
+          return;
+        }
+      }
     }
     if (propOpenWorkflowModal) {
       propOpenWorkflowModal(item, action);
@@ -1125,6 +1206,24 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         ? standaloneWfResolution.targetOrgId
         : undefined;
       const isRejectAction = standaloneWfAction === 'REJECT';
+      if (!isRejectAction && standaloneWfItem && 'entryDate' in standaloneWfItem) {
+        const mrsDoc = standaloneWfItem as MrsRecord;
+        const effectiveSource = mrsDoc.supplySource || defaultSupplySource;
+        if (effectiveSource === 'COST_PLUS_REVOLVING') {
+          const itemsSum = (mrsDoc.items || []).reduce(
+            (s, it) => s + (Number(it.totalPrice) || (Number(it.quantity) || 0) * (Number(it.unitPrice) || 0)),
+            0,
+          );
+          const effInvoiceAmt = Number(mrsDoc.invoiceAmount || 0) || itemsSum;
+          if (!String(mrsDoc.invoiceNumber || '').trim() || effInvoiceAmt <= 0) {
+            showBanner(
+              'در خرید از محل تنخواه مدیریت پیمان (Cost-Plus)، ثبت شماره فاکتور معتبر و مبلغ فاکتور (> 0) پیش از ارسال سند در گردش کار الزامی است.',
+              'error',
+            );
+            return;
+          }
+        }
+      }
       const hrSig = !isRejectAction
         ? HRService.getUserSignature(currentUser) ||
           (currentUser as any)?.signature ||
@@ -1169,6 +1268,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
       filterQcStatus !== 'ALL' ||
       filterWorkflowStatus !== 'ALL' ||
       filterInvoiceMode !== 'ALL' ||
+      filterSupplySource !== 'ALL' ||
       balanceHealthFilter !== 'ALL',
   );
 
@@ -1182,11 +1282,20 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
     if (filterInvoiceMode !== 'ALL') {
       parts.push(filterInvoiceMode === 'INVOICED' ? 'دارای فاکتور' : 'بدون فاکتور');
     }
+    if (filterSupplySource !== 'ALL') {
+      const sMap: Record<MaterialSupplySource, string> = {
+        CONTRACTOR: 'تامین پیمانکار',
+        EMPLOYER_FREE_ISSUE: 'امانی کارفرما',
+        COST_PLUS_REVOLVING: 'تنخواه مدیریت پیمان',
+      };
+      parts.push(`منبع: ${sMap[filterSupplySource] || filterSupplySource}`);
+    }
     if (balanceHealthFilter !== 'ALL') {
       const hMap: Record<string, string> = {
         LOW_STOCK: 'کمبود موجودی',
         QUARANTINE: 'در قرنطینه',
         ON_SITE: 'مصالح پای‌کار',
+        WASTAGE_EXCEEDED: 'پرت فراتر از سقف',
       };
       parts.push(hMap[balanceHealthFilter] || balanceHealthFilter);
     }
@@ -1198,6 +1307,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
     filterQcStatus,
     filterWorkflowStatus,
     filterInvoiceMode,
+    filterSupplySource,
     balanceHealthFilter,
   ]);
 
@@ -1396,6 +1506,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         waybillNumber: '',
         weighbridgeNumber: '',
         attachmentNote: '',
+        supplySource: defaultSupplySource,
         invoiceNumber: '',
         invoiceAmount: 0,
         hasInvoiceVoucher: false,
@@ -1660,6 +1771,32 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
       setFormValidationError('مبلغ فاکتور خرید نمی‌تواند منفی باشد.');
       return;
     }
+    if (mrsForm.hasInvoiceVoucher) {
+      if (!String(mrsForm.invoiceNumber || '').trim()) {
+        setFormValidationError('هنگام فعال‌سازی ضمیمه فاکتور خرید، وارد کردن شماره فاکتور الزامی است.');
+        return;
+      }
+      const itemsSum = items.reduce(
+        (s, it) => s + (Number(it.totalPrice) || (Number(it.quantity) || 0) * (Number(it.unitPrice) || 0)),
+        0,
+      );
+      if (Number(mrsForm.invoiceAmount || 0) <= 0 && itemsSum <= 0) {
+        setFormValidationError('هنگام ثبت فاکتور خرید، مبلغ فاکتور (یا جمع بهای اقلام) باید بزرگ‌تر از صفر باشد.');
+        return;
+      }
+    }
+    if (String(mrsForm.invoiceNumber || '').trim()) {
+      const invCheck = validateUniqueMrsInvoiceNumber({
+        projectId: selectedProjectId,
+        invoiceNumber: mrsForm.invoiceNumber,
+        mrsList,
+        editingDocId,
+      });
+      if (!invCheck.ok) {
+        setFormValidationError(invCheck.error || 'شماره فاکتور خرید تکراری است.');
+        return;
+      }
+    }
 
     const currUserOrgId = currentUser.orgId || 'org-contractor';
     const currUserName = formatUserDisplayFormal(
@@ -1702,6 +1839,12 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
           ? ((mrsForm as any)[key] ?? (existingRec as any)[key])
           : (existingRec as any)[key];
       }
+      const effectiveSupplySource: MaterialSupplySource =
+        mrsForm.supplySource || existingRec.supplySource || defaultSupplySource;
+      const effectiveOnSitePayable =
+        onSiteGovernance.isAllowed && effectiveSupplySource !== 'EMPLOYER_FREE_ISSUE'
+          ? !!mrsForm.isOnSitePayable
+          : false;
       persistMrs((prev) =>
         prev.map((m) => {
           if (m.id !== editingDocId) return m;
@@ -1727,6 +1870,12 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
             ...m,
             ...mrsForm,
             ...preservedApprovals,
+            supplySource: effectiveSupplySource,
+            isOnSitePayable: effectiveOnSitePayable,
+            linkedStatementId:
+              effectiveSupplySource === 'EMPLOYER_FREE_ISSUE'
+                ? undefined
+                : (existingRec.linkedStatementId || mrsForm.linkedStatementId),
             items: sanitizedItems,
             projectId: existingRec.projectId || selectedProjectId,
             status: existingRec.status,
@@ -1748,6 +1897,11 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         'success',
       );
     } else {
+      const effectiveSupplySource: MaterialSupplySource = mrsForm.supplySource || defaultSupplySource;
+      const effectiveOnSitePayable =
+        onSiteGovernance.isAllowed && effectiveSupplySource !== 'EMPLOYER_FREE_ISSUE'
+          ? !!mrsForm.isOnSitePayable
+          : false;
       const newRec: MrsRecord = {
         id: Date.now().toString(),
         projectId: selectedProjectId,
@@ -1762,10 +1916,11 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         weighbridgeNumber: mrsForm.weighbridgeNumber,
         attachmentNote: mrsForm.attachmentNote,
         supplierName: mrsForm.supplierName,
+        supplySource: effectiveSupplySource,
         invoiceNumber: mrsForm.invoiceNumber,
         invoiceAmount: Number(mrsForm.invoiceAmount) || 0,
         hasInvoiceVoucher: !!mrsForm.hasInvoiceVoucher,
-        isOnSitePayable: !!mrsForm.isOnSitePayable,
+        isOnSitePayable: effectiveOnSitePayable,
         targetWbsCode: mrsForm.targetWbsCode,
         linkedMinuteNumber: mrsForm.linkedMinuteNumber || undefined,
         items: sanitizedItems,
@@ -2247,6 +2402,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
         bomCoefficient: rawBomCoef,
         wastageLimitPercent: wastagePct,
         standardUnitPrice: stdPrice,
+        onSiteEligible: onSiteGovernance.isAllowed ? !!c.onSiteEligible : false,
       });
     }
     const others = catalogSettings.filter((c) => c.projectId !== selectedProjectId);
@@ -2259,35 +2415,53 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
   const handleExportExcel = () => {
     const wb = XLSX.utils.book_new();
 
-    const balanceSheetData = balanceRows.map((r, i) => ({
-      'ردیف': i + 1,
-      'نوع مصالح': r.materialType,
-      'نام کالا / مصالح': r.materialName,
-      'واحد': r.unit,
-      'وارده تاییدشده QC': r.approvedIn,
-      'در انتظار آزمایشگاه (قرنطینه)': r.quarantineIn,
-      'مردود کیفی': r.rejectedIn,
-      'صادره مصرفی (MIV)': r.totalOut,
-      'برگشت از مصرف (MRV)': r.totalReturned,
-      'تعدیل انبارگردانی': r.stocktakingNet,
-      'موجودی آزاد قابل برداشت': r.remaining,
-      'نقطه سفارش (Min Stock)': r.minStockLevel,
-      'پرت مصرف‌شده': r.wastageQty,
-      'بهای میانگین موزون (ریال)': r.weightedAvgPrice,
-      'ارزش ریالی موجودی فعلی': r.inventoryValue,
-      'وضعیت سلامت': r.healthStatus,
-    }));
+    const balanceSheetData = balanceRows.map((r, i) => {
+      const netOut = Math.max(0, (Number(r.totalOut) || 0) - (Number(r.totalReturned) || 0));
+      const wastePct =
+        netOut > 0 ? Math.round((r.wastageQty / netOut) * 10000) / 100 : r.wastageQty > 0 ? 100 : 0;
+      return {
+        'ردیف': i + 1,
+        'نوع مصالح': r.materialType,
+        'نام کالا / مصالح': r.materialName,
+        'واحد': r.unit,
+        'وارده تاییدشده QC': r.approvedIn,
+        'در انتظار تایید MRS': r.pendingMrsIn || 0,
+        'امانی کارفرما': r.employerFreeIssueIn || 0,
+        'در انتظار آزمایشگاه (قرنطینه)': r.quarantineIn,
+        'مردود کیفی': r.rejectedIn,
+        'صادره مصرفی (MIV)': r.totalOut,
+        'برگشت از مصرف (MRV)': r.totalReturned,
+        'مصرف خالص (MIV-MRV)': netOut,
+        'تعدیل انبارگردانی': r.stocktakingNet,
+        'موجودی آزاد قابل برداشت': r.remaining,
+        'نقطه سفارش (Min Stock)': r.minStockLevel,
+        'پرت مصرف‌شده': r.wastageQty,
+        'درصد پرت واقعی': wastePct,
+        'سقف پرت مجاز (٪)': r.wastageLimitPercent ?? 5,
+        'بهای میانگین موزون (ریال)': r.weightedAvgPrice,
+        'ارزش ریالی موجودی فعلی': r.inventoryValue,
+        'وضعیت سلامت': r.healthStatus,
+      };
+    });
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(balanceSheetData), 'تراز و ارزش انبار');
 
     const mrsSheetData: any[] = [];
     projectMrs.forEach((rec) => {
+      const srcLabel =
+        rec.supplySource === 'EMPLOYER_FREE_ISSUE'
+          ? 'امانی کارفرما'
+          : rec.supplySource === 'COST_PLUS_REVOLVING'
+            ? 'تنخواه مدیریت پیمان'
+            : 'تامین پیمانکار';
       (rec.items || []).forEach((it) => {
         mrsSheetData.push({
           'سریال قبض': rec.serialNumber,
           'تاریخ ورود': rec.entryDate,
+          'منبع تامین': srcLabel,
           'فروشنده/تامین': it.supplier || rec.supplierName || '',
           'شماره بارنامه': rec.waybillNumber || '',
           'شماره فاکتور': rec.invoiceNumber || '',
+          'تسویه‌شده در ص.و': rec.linkedStatementId || '',
           'نوع مصالح': it.materialType,
           'شرح کالا': it.materialName,
           'مقدار': it.quantity,
@@ -2343,6 +2517,22 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
       });
     });
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(kardexSheetData), 'کاردکس گردش کامل');
+
+    if (cbsMaterialRollup.rows.length > 0) {
+      const cbsSheetData = cbsMaterialRollup.rows.map((r, i) => ({
+        'ردیف': i + 1,
+        'کد CBS': r.code,
+        'عنوان بسته کاری': r.title,
+        'بودجه بسته (ریال)': r.budget,
+        'جمع فاکتور MRS (ریال)': r.invoicedMrsCost,
+        'مصرف خالص MIV-MRV (ریال)': r.netConsumedMivCost,
+        'هزینه موثر (ریال)': r.effectiveCost,
+        'درصد جذب / سهم (٪)': r.utilizationPercent,
+        'انحراف بودجه (ریال)': r.varianceAmount,
+        'وضعیت': r.isOverBudget ? 'بیش‌برآورد' : 'در محدوده',
+      }));
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(cbsSheetData), 'بودجه مصالح CBS');
+    }
 
     XLSX.writeFile(wb, `Materials_Control_${currentProject?.title || 'Project'}.xlsx`);
     showBanner('فایل اکسل جامع کنترل مصالح و کاردکس دانلود شد.', 'success');
@@ -2705,13 +2895,30 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
               <span className="text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-100">
                 با فاکتور: {Math.round(financialStats.invoicedInboundValue).toLocaleString('fa-IR')}
               </span>
-              <span
-                className="text-amber-800 bg-amber-50 px-2 py-0.5 rounded-md border border-amber-200"
-                title={`ارزش کل مصالح پای‌کار باقی‌مانده: ${Math.round(financialStats.totalOnSiteRemainingValue).toLocaleString('fa-IR')} ریال | سقف ماده ۳۷ (${(financialStats.onSitePayablePercent ?? 70).toLocaleString('fa-IR')}٪): ${Math.round(financialStats.totalOnSitePayableCeiling ?? 0).toLocaleString('fa-IR')} ریال`}
-              >
-                پای‌کار ({(financialStats.onSitePayablePercent ?? 70).toLocaleString('fa-IR')}٪ م۳۷):{' '}
-                {Math.round(financialStats.totalOnSitePayableCeiling ?? financialStats.totalOnSiteRemainingValue).toLocaleString('fa-IR')}
-              </span>
+              {onSiteGovernance.isAllowed ? (
+                <span
+                  className="text-amber-800 bg-amber-50 px-2 py-0.5 rounded-md border border-amber-200"
+                  title={`ارزش کل مصالح پای‌کار باقی‌مانده: ${Math.round(financialStats.totalOnSiteRemainingValue).toLocaleString('fa-IR')} ریال | سقف ماده ۳۷ (${onSiteGovernance.effectivePercent.toLocaleString('fa-IR')}٪): ${Math.round(financialStats.totalOnSitePayableCeiling ?? 0).toLocaleString('fa-IR')} ریال`}
+                >
+                  پای‌کار ({onSiteGovernance.effectivePercent.toLocaleString('fa-IR')}٪ م۳۷):{' '}
+                  {Math.round(financialStats.totalOnSitePayableCeiling ?? financialStats.totalOnSiteRemainingValue).toLocaleString('fa-IR')}
+                </span>
+              ) : (
+                <span
+                  className="text-stone-600 bg-stone-100 px-2 py-0.5 rounded-md border border-stone-200"
+                  title={onSiteGovernance.reason}
+                >
+                  ماده ۳۷ پای‌کار غیرفعال ({onSiteGovernance.contractType === 'COST_PLUS' ? 'مدیریت پیمان' : 'سرجمع'})
+                </span>
+              )}
+              {(financialStats.employerSuppliedInboundValue || 0) > 0 && (
+                <span
+                  className="text-sky-800 bg-sky-50 px-2 py-0.5 rounded-md border border-sky-200"
+                  title="ارزش مرجع مصالح امانی تحویلی کارفرما (تفکیک‌شده از بهای انبار و هزینه پیمانکار)"
+                >
+                  امانی کارفرما: {Math.round(financialStats.employerSuppliedInboundValue).toLocaleString('fa-IR')}
+                </span>
+              )}
             </div>
           </div>
         </div>
@@ -2894,6 +3101,16 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                   <option value="INVOICED">دارای فاکتور رسمی</option>
                   <option value="NO_INVOICE">بدون ضمیمه فاکتور</option>
                 </select>
+                <select
+                  value={filterSupplySource}
+                  onChange={(e) => setFilterSupplySource(e.target.value as any)}
+                  className="px-3 py-2 rounded-xl bg-[#faf8f4] border border-[#e5ded0] text-xs font-bold text-stone-700 outline-none"
+                >
+                  <option value="ALL">همه منابع تامین</option>
+                  <option value="CONTRACTOR">تامین پیمانکار</option>
+                  <option value="EMPLOYER_FREE_ISSUE">امانی کارفرما</option>
+                  <option value="COST_PLUS_REVOLVING">تنخواه مدیریت پیمان</option>
+                </select>
               </>
             )}
 
@@ -2924,6 +3141,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                   { id: 'LOW_STOCK' as const, label: 'کمبود / زیر نقطه سفارش' },
                   { id: 'QUARANTINE' as const, label: 'دارای محموله قرنطینه' },
                   { id: 'ON_SITE' as const, label: 'مصالح پای‌کار' },
+                  { id: 'WASTAGE_EXCEEDED' as const, label: 'پرت فراتر از سقف' },
                 ].map((f) => (
                   <button
                     key={f.id}
@@ -3005,7 +3223,17 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                             <div className="text-[10px] font-bold text-amber-700 mt-1">
                               دپو: {rec.storageLocation || 'انبار مرکزی'}
                             </div>
-                            {rec.isOnSitePayable && (
+                            {rec.supplySource === 'EMPLOYER_FREE_ISSUE' && (
+                              <span className="mt-1 ml-1 inline-block px-2 py-0.5 rounded-md bg-sky-50 border border-sky-200 text-sky-800 text-[9px] font-black">
+                                امانی کارفرما (بدون بار مالی)
+                              </span>
+                            )}
+                            {rec.supplySource === 'COST_PLUS_REVOLVING' && (
+                              <span className="mt-1 ml-1 inline-block px-2 py-0.5 rounded-md bg-indigo-50 border border-indigo-200 text-indigo-800 text-[9px] font-black">
+                                خرید تنخواه / مدیریت پیمان
+                              </span>
+                            )}
+                            {rec.isOnSitePayable && onSiteGovernance.isAllowed && rec.supplySource !== 'EMPLOYER_FREE_ISSUE' && (
                               <span className="mt-1 inline-block px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700 text-[9px] font-black">
                                 مشمول پای‌کار
                               </span>
@@ -3077,7 +3305,7 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                               {Math.round(docTotalValue || rec.invoiceAmount || 0).toLocaleString('fa-IR')}{' '}
                               <span className="text-[10px] text-stone-400">ریال</span>
                             </div>
-                            <div className="mt-1">
+                            <div className="mt-1 flex flex-col items-center gap-1">
                               {rec.hasInvoiceVoucher || rec.invoiceNumber ? (
                                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-black">
                                   <Receipt size={11} />
@@ -3086,6 +3314,15 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                               ) : (
                                 <span className="inline-block px-2 py-0.5 rounded-lg bg-stone-100 text-stone-500 text-[10px] font-bold">
                                   بدون ضمیمه فاکتور
+                                </span>
+                              )}
+                              {rec.linkedStatementId && (
+                                <span
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-700 text-[10px] font-black"
+                                  title={`متصل به صورت‌وضعیت شناسه ${rec.linkedStatementId}`}
+                                >
+                                  <CheckCircle2 size={10} />
+                                  تسویه‌شده در ص.و
                                 </span>
                               )}
                             </div>
@@ -3225,11 +3462,26 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                                   <span className="font-black text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-lg">
                                     {(Number(it.quantity) || 0).toLocaleString('fa-IR')} {it.unit}
                                   </span>
-                                  {it.wastageQty ? (
-                                    <span className="text-[10px] font-bold text-rose-600">
-                                      پرت: {it.wastageQty.toLocaleString('fa-IR')}
-                                    </span>
-                                  ) : null}
+                                  {it.wastageQty ? (() => {
+                                    const balRow = balanceByKey.get(makeMaterialSkuKey(it.materialName, it.unit));
+                                    const itemQty = Number(it.quantity) || 0;
+                                    const itemWaste = Number(it.wastageQty) || 0;
+                                    const wastePct = itemQty > 0 ? Math.round((itemWaste / itemQty) * 1000) / 10 : 100;
+                                    const limitPct = balRow?.wastageLimitPercent ?? 5;
+                                    const isExceeded = wastePct > limitPct;
+                                    return (
+                                      <span
+                                        className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                                          isExceeded
+                                            ? 'bg-rose-50 text-rose-700 border-rose-200 font-black'
+                                            : 'bg-stone-50 text-stone-600 border-stone-200'
+                                        }`}
+                                        title={`سقف پرت مجاز: ${limitPct}٪`}
+                                      >
+                                        پرت: {itemWaste.toLocaleString('fa-IR')} ({wastePct.toLocaleString('fa-IR')}٪{isExceeded ? ' ↑' : ''})
+                                      </span>
+                                    );
+                                  })() : null}
                                 </div>
                               </div>
                             ))}
@@ -3630,7 +3882,163 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
 
         {/* --- SUBTAB 4: WAREHOUSE BALANCE + EXPANDABLE KARDEX DRAWER --- */}
         {activeSubTab === 'BALANCE' && (
-          <div className="space-y-3">
+          <div className="space-y-4">
+            {(cbsMaterialRollup.rows.length > 0 || cbsMaterialRollup.revolvingFund.amount > 0) && (
+              <div className="rounded-2xl border border-[#e5ded0] bg-[#fcfbf8] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Layers size={16} className="text-amber-700" />
+                    <div>
+                      <div className="text-xs font-black text-stone-900">
+                        {currentProject?.contractType === 'COST_PLUS'
+                          ? 'پایش بودجه مصالح بر مبنای ساختار شکست هزینه (CBS) و تنخواه مدیریت پیمان'
+                          : 'سهم و رصد هزینه داخلی مصالح نسبت به بسته‌های کاری (CBS / WBS)'}
+                      </div>
+                      <div className="text-[10px] font-bold text-stone-500">
+                        {currentProject?.contractType === 'COST_PLUS'
+                          ? 'مقایسه فاکتورهای مصالح تاییدشده (MRS) و مصرف انبار با بودجه مستقیم هر بسته CBS'
+                          : 'کنترل داخلی بهای مصالح مصرفی پیمانکار نسبت به برآورد بسته‌های ساختار شکست هزینه'}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[10px] font-black">
+                    <span className="px-2.5 py-1 rounded-lg bg-stone-100 text-stone-700 border border-stone-200 tabular-nums">
+                      جمع بودجه CBS: {Math.round(cbsMaterialRollup.totalBudget).toLocaleString('fa-IR')} ریال
+                    </span>
+                    <span className="px-2.5 py-1 rounded-lg bg-amber-50 text-amber-800 border border-amber-200 tabular-nums">
+                      {currentProject?.contractType === 'COST_PLUS' ? 'فاکتور مصالح تاییدشده' : 'هزینه خالص مصرفی'}:{' '}
+                      {Math.round(
+                        currentProject?.contractType === 'COST_PLUS'
+                          ? cbsMaterialRollup.totalInvoicedCost
+                          : cbsMaterialRollup.totalConsumedCost,
+                      ).toLocaleString('fa-IR')}{' '}
+                      ریال
+                    </span>
+                    {cbsMaterialRollup.overBudgetCount > 0 && (
+                      <span className="px-2.5 py-1 rounded-lg bg-rose-50 text-rose-700 border border-rose-200">
+                        {cbsMaterialRollup.overBudgetCount.toLocaleString('fa-IR')} بسته بیش‌برآورد
+                      </span>
+                    )}
+                    {(cbsMaterialRollup.unassignedInvoicedCost > 0 || cbsMaterialRollup.unassignedConsumedCost > 0) && (
+                      <span
+                        className="px-2.5 py-1 rounded-lg bg-sky-50 text-sky-800 border border-sky-200 tabular-nums"
+                        title="مصالحی که کد WBS/CBS آنها ثبت نشده یا با بسته‌های CBS تطبیق نداشته است"
+                      >
+                        تخصیص‌نیافته (بدون کد WBS):{' '}
+                        {Math.round(
+                          currentProject?.contractType === 'COST_PLUS'
+                            ? cbsMaterialRollup.unassignedInvoicedCost
+                            : cbsMaterialRollup.unassignedConsumedCost,
+                        ).toLocaleString('fa-IR')}{' '}
+                        ریال
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {currentProject?.contractType === 'COST_PLUS' && cbsMaterialRollup.revolvingFund.amount > 0 && (
+                  <div
+                    className={`rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[11px] ${
+                      cbsMaterialRollup.revolvingFund.needsReplenishment
+                        ? 'bg-rose-50/80 border-rose-200 text-rose-900'
+                        : 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                    }`}
+                  >
+                    <div className="font-black flex items-center gap-2">
+                      <DollarSign size={14} />
+                      <span>
+                        مصرف زنده تنخواه گردان (فاکتورهای MRS تسویه‌نشده):{' '}
+                        <span className="font-mono">
+                          {Math.round(cbsMaterialRollup.revolvingFund.unbilledMrsCost).toLocaleString('fa-IR')}
+                        </span>{' '}
+                        از{' '}
+                        <span className="font-mono">
+                          {Math.round(cbsMaterialRollup.revolvingFund.amount).toLocaleString('fa-IR')}
+                        </span>{' '}
+                        ریال ({cbsMaterialRollup.revolvingFund.unbilledMrsCount.toLocaleString('fa-IR')} فاکتور آماده فراخوانی)
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <div className="w-28 h-2 rounded-full bg-white/80 border border-stone-200 overflow-hidden">
+                        <div
+                          className={`h-full ${
+                            cbsMaterialRollup.revolvingFund.needsReplenishment ? 'bg-rose-600' : 'bg-emerald-600'
+                          }`}
+                          style={{
+                            width: `${Math.min(100, Math.max(0, cbsMaterialRollup.revolvingFund.usagePercent))}%`,
+                          }}
+                        />
+                      </div>
+                      <span className="font-mono font-black">
+                        {cbsMaterialRollup.revolvingFund.usagePercent.toFixed(1)}٪
+                      </span>
+                      {cbsMaterialRollup.revolvingFund.needsReplenishment && (
+                        <span className="px-2 py-0.5 rounded-md bg-rose-600 text-white text-[10px] font-black">
+                          نیاز به شارژ تنخواه (آستانه {cbsMaterialRollup.revolvingFund.replenishThresholdPercent}٪)
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {cbsMaterialRollup.rows.length > 0 && (
+                  <div className="overflow-x-auto max-h-56 overflow-y-auto rounded-xl border border-[#e5ded0] bg-white">
+                    <table className="w-full text-right border-collapse text-[11px]">
+                      <thead className="bg-[#faf8f4] text-stone-600 text-[10px] font-black border-b border-[#e5ded0] sticky top-0">
+                        <tr>
+                          <th className="p-2.5">کد CBS</th>
+                          <th className="p-2.5">عنوان بسته کاری</th>
+                          <th className="p-2.5 text-center">بودجه بسته (ریال)</th>
+                          <th className="p-2.5 text-center">
+                            {currentProject?.contractType === 'COST_PLUS' ? 'جمع فاکتور MRS' : 'مصرف خالص (MIV-MRV)'}
+                          </th>
+                          <th className="p-2.5 text-center">
+                            {currentProject?.contractType === 'COST_PLUS' ? 'جذب بودجه' : 'سهم مصالح'}
+                          </th>
+                          <th className="p-2.5 text-center">وضعیت</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#ece5d8]">
+                        {cbsMaterialRollup.rows
+                          .filter((r) => r.effectiveCost > 0 || r.budget > 0)
+                          .slice(0, 12)
+                          .map((r) => (
+                            <tr key={r.cbsId} className="hover:bg-[#faf8f4]">
+                              <td className="p-2.5 font-mono font-black text-stone-700">{r.code}</td>
+                              <td className="p-2.5 font-bold text-stone-800">{r.title}</td>
+                              <td className="p-2.5 text-center font-mono tabular-nums text-stone-700">
+                                {Math.round(r.budget).toLocaleString('fa-IR')}
+                              </td>
+                              <td className="p-2.5 text-center font-mono font-black tabular-nums text-amber-800">
+                                {Math.round(r.effectiveCost).toLocaleString('fa-IR')}
+                              </td>
+                              <td className="p-2.5 text-center font-mono font-black tabular-nums">
+                                <span className={r.isOverBudget ? 'text-rose-700' : 'text-emerald-700'}>
+                                  {r.utilizationPercent.toFixed(1)}٪
+                                </span>
+                              </td>
+                              <td className="p-2.5 text-center">
+                                {r.isOverBudget ? (
+                                  <span className="px-2 py-0.5 rounded-md bg-rose-50 text-rose-700 border border-rose-200 text-[10px] font-black">
+                                    بیش‌برآورد
+                                  </span>
+                                ) : r.effectiveCost > 0 ? (
+                                  <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-black">
+                                    در محدوده
+                                  </span>
+                                ) : (
+                                  <span className="text-stone-400 text-[10px]">بدون هزینه</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+
             {filteredBalance.length === 0 ? (
               <div className="py-16 text-center text-stone-400">
                 <Package size={44} className="mx-auto mb-3 opacity-25" />
@@ -3656,8 +4064,13 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                   <tbody className="divide-y divide-[#ece5d8]">
                     {filteredBalance.map((row, idx) => {
                       const isExpanded = expandedKardexKey === row.key;
+                      const netOut = Math.max(0, (Number(row.totalOut) || 0) - (Number(row.totalReturned) || 0));
                       const bomPct =
-                        row.estimatedBoqQty > 0 ? Math.round((row.totalOut / row.estimatedBoqQty) * 100) : null;
+                        row.estimatedBoqQty > 0 ? Math.round((netOut / row.estimatedBoqQty) * 100) : null;
+                      const wastePct =
+                        netOut > 0 ? Math.round((row.wastageQty / netOut) * 1000) / 10 : row.wastageQty > 0 ? 100 : 0;
+                      const wasteLimit = row.wastageLimitPercent ?? 5;
+                      const isWasteExceeded = row.wastageQty > 0 && wastePct > wasteLimit;
                       return (
                         <React.Fragment key={row.key}>
                           <tr className={`transition-colors ${isExpanded ? 'bg-amber-50/50' : 'hover:bg-[#faf8f4]'}`}>
@@ -3681,16 +4094,28 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                                     className={bomPct > 100 ? 'text-rose-600 font-black' : 'text-sky-700'}
                                     title={
                                       row.boqSource === 'LINKED_BOQ'
-                                        ? 'استخراج‌شده از کدهای برآورد BOQ متصل'
+                                        ? 'مصرف خالص (MIV-MRV) در مقایسه با کدهای برآورد BOQ متصل'
                                         : row.boqSource === 'AUTO_ESTIMATE'
-                                          ? 'تطبیق خودکار از جدول برآورد پیمان'
-                                          : 'ثبت‌شده در کاتالوگ مصالح'
+                                          ? 'مصرف خالص (MIV-MRV) در مقایسه با جدول برآورد پیمان'
+                                          : 'مصرف خالص (MIV-MRV) در مقایسه با مقدار ثبت‌شده در کاتالوگ مصالح'
                                     }
                                   >
                                     | مصرف به برآورد: {bomPct.toLocaleString('fa-IR')}٪
                                     {typeof row.boqVarianceQty === 'number' && row.estimatedBoqQty > 0
                                       ? ` (${row.boqVarianceQty < 0 ? `اضافه‌مصرف ${Math.abs(row.boqVarianceQty).toLocaleString('fa-IR')}` : `مانده ${row.boqVarianceQty.toLocaleString('fa-IR')}`})`
                                       : ''}
+                                  </span>
+                                )}
+                                {row.wastageQty > 0 && (
+                                  <span
+                                    className={`px-1.5 rounded border ${
+                                      isWasteExceeded
+                                        ? 'bg-rose-50 text-rose-700 border-rose-200 font-black'
+                                        : 'bg-stone-50 text-stone-600 border-stone-200'
+                                    }`}
+                                    title={`نسبت پرت واقعی به مصرف خالص در برابر سقف مجاز (${wasteLimit}٪)`}
+                                  >
+                                    پرت: {wastePct.toLocaleString('fa-IR')}٪ / سقف {wasteLimit.toLocaleString('fa-IR')}٪
                                   </span>
                                 )}
                                 {row.onSiteEligible && (
@@ -3701,8 +4126,24 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                               </div>
                             </td>
                             <td className="p-3 text-center font-black text-emerald-700 tabular-nums">
-                              {row.approvedIn.toLocaleString('fa-IR')}{' '}
-                              <span className="text-[10px] text-stone-400">{row.unit}</span>
+                              <div>
+                                {row.approvedIn.toLocaleString('fa-IR')}{' '}
+                                <span className="text-[10px] text-stone-400">{row.unit}</span>
+                              </div>
+                              {(row.pendingMrsIn > 0 || row.employerFreeIssueIn > 0) && (
+                                <div className="flex flex-col items-center gap-0.5 mt-1 text-[9px] font-bold">
+                                  {row.pendingMrsIn > 0 && (
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">
+                                      در انتظار تایید: {row.pendingMrsIn.toLocaleString('fa-IR')}
+                                    </span>
+                                  )}
+                                  {row.employerFreeIssueIn > 0 && (
+                                    <span className="px-1.5 py-0.5 rounded bg-violet-50 text-violet-700 border border-violet-200">
+                                      امانی کارفرما: {row.employerFreeIssueIn.toLocaleString('fa-IR')}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                             </td>
                             <td className="p-3 text-center tabular-nums">
                               <div className="flex flex-col items-center gap-0.5 text-[10px] font-bold">
@@ -4078,6 +4519,28 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-4 px-2">
+                <div className="flex items-center gap-2">
+                  <label className="text-xs font-black text-stone-700">منبع تامین مصالح:</label>
+                  <select
+                    value={mrsForm.supplySource || defaultSupplySource}
+                    onChange={(e) => {
+                      const nextSource = e.target.value as MaterialSupplySource;
+                      setMrsForm((p) => ({
+                        ...p,
+                        supplySource: nextSource,
+                        isOnSitePayable:
+                          nextSource === 'EMPLOYER_FREE_ISSUE' || !onSiteGovernance.isAllowed
+                            ? false
+                            : p.isOnSitePayable,
+                      }));
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-white border border-[#e5ded0] text-xs font-bold text-stone-800 outline-none"
+                  >
+                    <option value="CONTRACTOR">تامین توسط پیمانکار (عادی)</option>
+                    <option value="COST_PLUS_REVOLVING">خرید از محل تنخواه / هزینه مستقیم مدیریت پیمان</option>
+                    <option value="EMPLOYER_FREE_ISSUE">مصالح امانی / تحویلی کارفرما (بدون بار مالی پیمانکار)</option>
+                  </select>
+                </div>
                 <label className="flex items-center gap-2 text-xs font-black text-stone-700 cursor-pointer">
                   <input
                     type="checkbox"
@@ -4087,14 +4550,35 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                   />
                   <span>دارای فاکتور رسمی و اسناد مثبته مالی</span>
                 </label>
-                <label className="flex items-center gap-2 text-xs font-black text-stone-700 cursor-pointer">
+                <label
+                  className={`flex items-center gap-2 text-xs font-black ${
+                    !onSiteGovernance.isAllowed || mrsForm.supplySource === 'EMPLOYER_FREE_ISSUE'
+                      ? 'text-stone-400 cursor-not-allowed'
+                      : 'text-stone-700 cursor-pointer'
+                  }`}
+                  title={
+                    !onSiteGovernance.isAllowed
+                      ? onSiteGovernance.reason
+                      : mrsForm.supplySource === 'EMPLOYER_FREE_ISSUE'
+                        ? 'مصالح امانی کارفرما مشمول پرداخت پای‌کار ماده ۳۷ نیست.'
+                        : ''
+                  }
+                >
                   <input
                     type="checkbox"
-                    checked={!!mrsForm.isOnSitePayable}
+                    disabled={!onSiteGovernance.isAllowed || mrsForm.supplySource === 'EMPLOYER_FREE_ISSUE'}
+                    checked={
+                      onSiteGovernance.isAllowed &&
+                      mrsForm.supplySource !== 'EMPLOYER_FREE_ISSUE' &&
+                      !!mrsForm.isOnSitePayable
+                    }
                     onChange={(e) => setMrsForm((p) => ({ ...p, isOnSitePayable: e.target.checked }))}
-                    className="w-4 h-4 accent-amber-600"
+                    className="w-4 h-4 accent-amber-600 disabled:opacity-50"
                   />
-                  <span>مشمول «مصالح پای‌کار» قابل درج در صورت‌وضعیت</span>
+                  <span>
+                    مشمول «مصالح پای‌کار» قابل درج در صورت‌وضعیت
+                    {!onSiteGovernance.isAllowed && ' (در این نوع قرارداد غیرفعال است)'}
+                  </span>
                 </label>
               </div>
 
@@ -5425,11 +5909,12 @@ export const MaterialsControlTab: React.FC<MaterialsControlTabProps> = ({
                           </td>
                           <td className="p-2 text-center">
                             <input
-                              disabled={!canModifyCatalog}
+                              disabled={!canModifyCatalog || !onSiteGovernance.isAllowed}
+                              title={!onSiteGovernance.isAllowed ? onSiteGovernance.reason : undefined}
                               type="checkbox"
-                              checked={!!row.onSiteEligible}
+                              checked={onSiteGovernance.isAllowed && !!row.onSiteEligible}
                               onChange={(e) => upd({ onSiteEligible: e.target.checked })}
-                              className="w-4 h-4 accent-emerald-600"
+                              className="w-4 h-4 accent-emerald-600 disabled:opacity-50"
                             />
                           </td>
                         </tr>

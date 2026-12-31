@@ -191,13 +191,20 @@ export const PlanningContractAdapter = {
       .filter((r) => Boolean(r && typeof r === 'object') && r.status === 'APPROVED')
       .reduce((sum, r) => sum + (Number.isFinite(Number(r.durationDifference)) ? Number(r.durationDifference) : 0), 0);
 
-    const effectiveEotAppliedDays = Math.max(approvedEotDays, contractRevisionDays);
+    const projectRevisionDays = (Array.isArray(project?.revisions) ? project!.revisions : [])
+      .filter((r) => Boolean(r && typeof r === 'object') && (!r.status || r.status === 'APPROVED'))
+      .reduce((sum, r) => sum + (Number.isFinite(Number(r.durationDifference)) ? Number(r.durationDifference) : 0), 0);
+
+    const effectiveRevisionDays = Math.max(contractRevisionDays, projectRevisionDays);
+    const effectiveEotAppliedDays = Math.max(approvedEotDays, effectiveRevisionDays);
     const effectiveEndDate =
-      contract?.currentEndDate && contractRevisionDays >= approvedEotDays
+      contract?.currentEndDate && contractRevisionDays >= effectiveEotAppliedDays && contractRevisionDays > 0
         ? contract.currentEndDate
-        : effectiveEotAppliedDays > 0
-        ? addDaysToShamsiDate(initialEndDate, effectiveEotAppliedDays)
-        : initialEndDate;
+        : project?.endDate && projectRevisionDays > 0 && projectRevisionDays >= effectiveEotAppliedDays && !contract?.initialEndDate
+          ? project.endDate
+          : effectiveEotAppliedDays > 0
+            ? addDaysToShamsiDate(initialEndDate, effectiveEotAppliedDays)
+            : initialEndDate;
 
     const costCeiling =
       legacyState.costCeiling || legacyState.effectiveBAC || legacyState.initialBudget;
@@ -543,10 +550,26 @@ export const PlanningContractAdapter = {
     const mrsList = loadCleanArray<any>('hamyar_mrs').filter(
       (m) => String(m.projectId || '1').trim() === pId,
     );
-    const permits = [
+    const allProjectPermits = [
       ...loadCleanArray<any>('hamyar_hse_work_permits'),
       ...loadCleanArray<any>('hamyar_permits'),
-    ].filter((p) => String(p.projectId || '1').trim() === pId && p.validityStatus !== 'EXPIRED' && p.validityStatus !== 'CLOSED');
+    ].filter((p) => String(p.projectId || '1').trim() === pId);
+
+    const isPermitIssuedActive = (p: any): boolean => {
+      const wfSt = String(p?.workflowStatus || p?.status || '').trim().toUpperCase();
+      const rawStatus = String(p?.status || '').trim().toUpperCase();
+      const val = String(p?.validityStatus || '').trim().toUpperCase();
+      const stage = String(p?.disciplineRoutingStage || '').trim().toUpperCase();
+      if (['SUSPENDED', 'SUSPENDED_SWO', 'EXPIRED', 'CLOSED'].includes(val)) return false;
+      if (p?.closeOut?.isClosed || p?.suspensionReason) return false;
+      if (['DRAFT', 'IN_REVIEW', 'REJECTED', 'SENT_TO_CONSULTANT', 'IN_CONSULTANT_REVIEW'].includes(wfSt)) return false;
+      return (
+        Boolean(p?.isFinalFrozen) ||
+        ['APPROVED', 'APPROVED_FINAL', 'APPROVED_BY_CONSULTANT', 'APPROVED_BY_EMPLOYER', 'ISSUED', 'ACTIVE'].includes(wfSt) ||
+        rawStatus === 'ACTIVE' ||
+        stage === 'ISSUED'
+      );
+    };
 
     const keys = [normKey(node.id), normKey(node.code), normKey(node.cbsNodeId)].filter(Boolean);
     const nodeTitle = normKey(node.title);
@@ -583,13 +606,24 @@ export const PlanningContractAdapter = {
         (Array.isArray(m.items) && m.items.some((it: any) => it.qcStatus === 'REJECTED'));
       return rejected && matches(m);
     }).length;
-    const activePermits = permits.filter(matches).length;
+    const matchedPermits = allProjectPermits.filter(matches);
+    const activePermits = matchedPermits.filter(isPermitIssuedActive).length;
+    const suspendedPermits = matchedPermits.filter((p) => {
+      const val = String(p?.validityStatus || '').trim().toUpperCase();
+      return val === 'SUSPENDED' || val === 'SUSPENDED_SWO' || Boolean(p?.suspensionReason);
+    }).length;
+    const expiredPermits = matchedPermits.filter((p) => {
+      const val = String(p?.validityStatus || '').trim().toUpperCase();
+      return val === 'EXPIRED' && !p?.closeOut?.isClosed;
+    }).length;
 
     const blockerReasons: string[] = [];
     if (openQcNcrs > 0) blockerReasons.push(`${openQcNcrs} عدم انطباق باز کنترل کیفیت (NCR)`);
     if (holdPointRfis > 0) blockerReasons.push(`${holdPointRfis} گیت توقف بازرسی کنترل کیفیت (Hold Point)`);
     if (openHseNcrs > 0) blockerReasons.push(`${openHseNcrs} اخطار ایمنی باز (HSE)`);
     if (blockedMrs > 0) blockerReasons.push(`${blockedMrs} محموله مصالح مردود/قرنطینه (MRS)`);
+    if (suspendedPermits > 0) blockerReasons.push(`${suspendedPermits} مجوز کار متوقف (SWO/Hold)`);
+    if (expiredPermits > 0) blockerReasons.push(`${expiredPermits} مجوز کار منقضی‌شده`);
 
     return {
       openQcNcrs,

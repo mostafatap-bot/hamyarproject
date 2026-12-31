@@ -332,6 +332,29 @@ export default function AdjustmentTab({
     }
   }, [propVariations, selectedProjectId]);
 
+  const effectiveDelayClaims = useMemo(() => {
+    const merged: any[] = [];
+    const seen = new Set<string>();
+    const pushList = (key: string) => {
+      try {
+        const raw = localStorage.getItem(key);
+        const parsed = raw ? JSON.parse(raw) : [];
+        if (Array.isArray(parsed)) {
+          parsed.forEach((c: any) => {
+            if (!c) return;
+            const cid = String(c.id || '').trim();
+            if (cid && seen.has(cid)) return;
+            if (cid) seen.add(cid);
+            merged.push(c);
+          });
+        }
+      } catch {}
+    };
+    pushList('hamyar_delay_claims');
+    pushList('delay_claims_list');
+    return merged;
+  }, [selectedProjectId, cbsSyncVer]);
+
   const isCbsContract = useMemo(() => {
     if (!currentProject) return false;
     const cType = String(currentProject.contractType || '').trim().toUpperCase();
@@ -356,8 +379,12 @@ export default function AdjustmentTab({
   }, [formData.statementId, allCombinedStatements]);
 
   const modalDelayEval = useMemo(
-    () => evaluateStatementDelayStatus(currentProject, selectedStatement),
-    [currentProject, selectedStatement]
+    () =>
+      evaluateStatementDelayStatus(currentProject, selectedStatement, {
+        variations: effectiveVariations,
+        delayClaims: effectiveDelayClaims,
+      }),
+    [currentProject, selectedStatement, effectiveVariations, effectiveDelayClaims]
   );
 
   const isCbsMode = useMemo(() => {
@@ -610,16 +637,23 @@ export default function AdjustmentTab({
     const stmt = allCombinedStatements.find(s => s.id === statementId);
     const empty = {
       chapterMap: new Map<string, number>(),
+      prevCumulativeMap: new Map<string, number>(),
+      currCumulativeMap: new Map<string, number>(),
       rawChapterMap: new Map<string, number>(),
       foreignMap: new Map<string, number>(),
-      voMetaByCode: new Map<string, { isVoNewLeaf: boolean; variationId?: string; baseIndexPeriod?: string; baseIndexOverride?: number }>(),
+      baseChapterMap: new Map<string, number>(),
+      voChapterMap: new Map<string, number>(),
+      voWeightedBaseIndexMap: new Map<string, number>(),
+      voMetaByCode: new Map<string, { isVoNewLeaf: boolean; variationId?: string; baseIndexPeriod?: string; baseIndexOverride?: number; isMixedWithBase?: boolean }>(),
       totalPeriodWork: 0,
       totalEligibleRialWork: 0,
       totalExcludedForeignWork: 0,
+      totalBaseEligibleRialWork: 0,
+      totalVoEligibleRialWork: 0,
       leafCount: 0,
     };
     if (!stmt || !Array.isArray(stmt.values)) return empty;
-    const cfg = resolveCbsAdjustmentConfig(currentProject, recordOverride ?? formData);
+    const cfg = resolveCbsAdjustmentConfig(currentProject, recordOverride ?? formData, { enforceContractTerms: true });
     return computeCbsStatementPeriodBreakdown({
       projectId: String(stmt.projectId || selectedProjectId || ''),
       statement: stmt,
@@ -1034,7 +1068,9 @@ export default function AdjustmentTab({
     isFrozenSnapshot = false
   ): AdjustmentFinancialSnapshot | undefined => {
     if (!record.statementId) return undefined;
-    const cbsCfg = isCbsMode ? resolveCbsAdjustmentConfig(currentProject, record) : null;
+    const cbsCfg = isCbsMode
+      ? resolveCbsAdjustmentConfig(currentProject, record, { enforceContractTerms: true })
+      : null;
     const adjustableFactor = cbsCfg ? cbsCfg.adjustableFactor : 1;
     const coeff = record.coefficient ?? (cbsCfg ? cbsCfg.suggestedDefaultCoeff : 0.95);
     const excludeInvoice = record.excludeInvoiceItems !== false;
@@ -1085,13 +1121,46 @@ export default function AdjustmentTab({
                 selectedCodes,
               })
             : 0;
-        const currCum = breakdown?.currMap.get(compKey) ?? breakdown?.currMap.get(chapterCode) ?? amount;
-        const prevCum = breakdown?.prevMap.get(compKey) ?? breakdown?.prevMap.get(chapterCode) ?? 0;
-        const starredPortion = breakdown?.starredNetMap.get(compKey) ?? breakdown?.starredNetMap.get(chapterCode) ?? 0;
+        const prevCum =
+          isCbsMode && cbsBreakdown
+            ? resolveCbsRootEffectiveAmountFromBreakdown({
+                rootCode: idx.chapterCode,
+                cbsNodes: getProjectCbsNodesList(),
+                projectId: String(selectedProjectId || ''),
+                amountMap: cbsBreakdown.prevCumulativeMap,
+                selectedCodes,
+              })
+            : (breakdown?.prevMap.get(compKey) ?? breakdown?.prevMap.get(chapterCode) ?? 0);
+        const currCum =
+          isCbsMode && cbsBreakdown
+            ? resolveCbsRootEffectiveAmountFromBreakdown({
+                rootCode: idx.chapterCode,
+                cbsNodes: getProjectCbsNodesList(),
+                projectId: String(selectedProjectId || ''),
+                amountMap: cbsBreakdown.currCumulativeMap,
+                selectedCodes,
+              })
+            : (breakdown?.currMap.get(compKey) ?? breakdown?.currMap.get(chapterCode) ?? amount);
+        const normCbsCode = normalizeCbsCodeClean(idx.chapterCode);
+        const voPortion =
+          isCbsMode && cbsBreakdown
+            ? resolveCbsRootEffectiveAmountFromBreakdown({
+                rootCode: idx.chapterCode,
+                cbsNodes: getProjectCbsNodesList(),
+                projectId: String(selectedProjectId || ''),
+                amountMap: cbsBreakdown.voChapterMap,
+                selectedCodes,
+              })
+            : 0;
+        const starredPortion = isCbsMode
+          ? voPortion
+          : (breakdown?.starredNetMap.get(compKey) ?? breakdown?.starredNetMap.get(chapterCode) ?? 0);
         const effectiveStarredBase =
           idx.starredBaseIndex && idx.starredBaseIndex > 0
             ? idx.starredBaseIndex
-            : record.starredBaseIndexOverride;
+            : isCbsMode && cbsBreakdown
+              ? (cbsBreakdown.voWeightedBaseIndexMap.get(normCbsCode) ?? record.starredBaseIndexOverride)
+              : record.starredBaseIndexOverride;
 
         const computed = computeAdjustmentChapterValue({
           amount,
@@ -1152,7 +1221,11 @@ export default function AdjustmentTab({
       totalBaseWorkAmount: Math.round(totalWeightedWork),
       excludedInvoiceAmount: Math.round(breakdown?.excludedInvoiceAmount || 0),
       ...(isCbsMode ? { excludedForeignTotalAmount: Math.round(totalExcludedForeign) } : {}),
-      starredTotalAmount: Math.round(breakdown?.starredAmount || 0),
+      starredTotalAmount: Math.round(
+        isCbsMode && cbsBreakdown
+          ? cbsBreakdown.totalVoEligibleRialWork
+          : (breakdown?.starredAmount || 0)
+      ),
       weightedAverageK,
       weightedIndexGrowthPercent,
       adjustmentMode: cbsCfg ? cbsCfg.mode : 'UNIT_PRICE_INDEX',
@@ -1191,11 +1264,14 @@ export default function AdjustmentTab({
       };
     }
 
-    const cbsCfg = isCbsMode ? resolveCbsAdjustmentConfig(currentProject, record) : null;
+    const cbsCfg = isCbsMode
+      ? resolveCbsAdjustmentConfig(currentProject, record, { enforceContractTerms: true })
+      : null;
     const adjustableFactor = cbsCfg ? cbsCfg.adjustableFactor : 1;
     const coeff = record.coefficient ?? (cbsCfg ? cbsCfg.suggestedDefaultCoeff : 0.95);
     const excludeInvoice = record.excludeInvoiceItems !== false;
     const breakdown = !isCbsMode ? getStatementChapterBreakdown(record.statementId, excludeInvoice) : null;
+    const cbsBreakdown = isCbsMode ? getCbsPeriodBreakdown(record.statementId, record) : null;
     let grossTotal = 0;
     let totalWeightedWork = 0;
     let weightedRawGrowthSum = 0;
@@ -1230,11 +1306,26 @@ export default function AdjustmentTab({
         const compKey = idx.chapterCode.includes('_')
           ? idx.chapterCode
           : makeCompositeChapterKey(idx.discipline || 'CIVIL', idx.chapterCode);
-        const starredPortion = breakdown?.starredNetMap.get(compKey) ?? breakdown?.starredNetMap.get(idx.chapterCode) ?? 0;
+        const normCbsCode = normalizeCbsCodeClean(idx.chapterCode);
+        const voPortion =
+          isCbsMode && cbsBreakdown
+            ? resolveCbsRootEffectiveAmountFromBreakdown({
+                rootCode: idx.chapterCode,
+                cbsNodes: getProjectCbsNodesList(),
+                projectId: String(selectedProjectId || ''),
+                amountMap: cbsBreakdown.voChapterMap,
+                selectedCodes,
+              })
+            : 0;
+        const starredPortion = isCbsMode
+          ? voPortion
+          : (breakdown?.starredNetMap.get(compKey) ?? breakdown?.starredNetMap.get(idx.chapterCode) ?? 0);
         const effectiveStarredBase =
           idx.starredBaseIndex && idx.starredBaseIndex > 0
             ? idx.starredBaseIndex
-            : record.starredBaseIndexOverride;
+            : isCbsMode && cbsBreakdown
+              ? (cbsBreakdown.voWeightedBaseIndexMap.get(normCbsCode) ?? record.starredBaseIndexOverride)
+              : record.starredBaseIndexOverride;
 
         const rowAdj = calculateChapterAdjustmentValue(
           amount,
@@ -1391,7 +1482,12 @@ export default function AdjustmentTab({
       if (!pData) return;
       const projects = JSON.parse(pData);
       const idx = projects.findIndex((p: any) => p.id === selectedProjectId);
-      if (idx !== -1 && projects[idx].approvedAdjustmentAmount !== analytics.totalApprovedAdjustment) {
+      if (idx === -1) return;
+      const prevApproved = Number(projects[idx].approvedAdjustmentAmount || 0);
+      if (isContractAdjustmentDisabled && analytics.totalApprovedAdjustment === 0 && prevApproved === 0) {
+        return;
+      }
+      if (prevApproved !== analytics.totalApprovedAdjustment) {
         projects[idx] = {
           ...projects[idx],
           approvedAdjustmentAmount: analytics.totalApprovedAdjustment,
@@ -1400,7 +1496,7 @@ export default function AdjustmentTab({
         window.dispatchEvent(new Event('projects-updated'));
       }
     } catch (e) {}
-  }, [selectedProjectId, analytics.totalApprovedAdjustment]);
+  }, [selectedProjectId, analytics.totalApprovedAdjustment, isContractAdjustmentDisabled]);
 
   // Helper to get inherited baseIndex map from previous adjustments of the same project
   const getInheritedBaseIndexMap = (): Map<string, number> => {
@@ -1571,7 +1667,10 @@ export default function AdjustmentTab({
 
     const { totalDays: calcDays, quarters } = calculateShamsiPeriodAndQuarters(stmt?.startDate, stmt?.endDate);
     const isMultiQuarter = quarters.length > 1;
-    const delayEval = evaluateStatementDelayStatus(currentProject, stmt);
+    const delayEval = evaluateStatementDelayStatus(currentProject, stmt, {
+      variations: effectiveVariations,
+      delayClaims: effectiveDelayClaims,
+    });
 
     if (stmtIsCbs) {
       let detectedCodes = Array.from(chapterMap.keys()).filter(k => !k.includes('_')).sort();
@@ -1586,7 +1685,7 @@ export default function AdjustmentTab({
       }
       const activeMainRootCodes = getActiveMainRootCodes(allSelectedCodes);
 
-      const cbsCfg = resolveCbsAdjustmentConfig(currentProject, formData);
+      const cbsCfg = resolveCbsAdjustmentConfig(currentProject, formData, { enforceContractTerms: true });
       const cbsBd = getCbsPeriodBreakdown(stmtId, formData);
       setFormData(prev => {
         const basePeriods = isMultiQuarter
@@ -1596,12 +1695,21 @@ export default function AdjustmentTab({
           ...p,
           indices: activeMainRootCodes.map(code => {
             const voMeta = cbsBd.voMetaByCode.get(code);
-            const bIdx = voMeta?.baseIndexOverride ?? inheritedBaseMap.get(code) ?? 100;
+            // C3: If root contains BOTH original baseline work and new VO work, keep original contract baseIndex
+            // and place VO baseIndexOverride in starredBaseIndex so VO portion is calculated separately.
+            const isMixedVo = Boolean(voMeta?.isVoNewLeaf && voMeta.isMixedWithBase);
+            const bIdx = isMixedVo
+              ? (inheritedBaseMap.get(code) ?? 100)
+              : (voMeta?.baseIndexOverride ?? inheritedBaseMap.get(code) ?? 100);
+            const voBaseIdx = isMixedVo
+              ? (voMeta?.baseIndexOverride ?? cbsBd.voWeightedBaseIndexMap.get(code))
+              : undefined;
             return {
               chapterCode: code,
               baseIndex: bIdx,
               performanceIndex: bIdx,
               capIndex: bIdx,
+              ...(voBaseIdx !== undefined && voBaseIdx > 0 ? { starredBaseIndex: voBaseIdx } : {}),
               ...(voMeta?.isVoNewLeaf
                 ? {
                     isStarredCustomBase: true,
@@ -1622,7 +1730,10 @@ export default function AdjustmentTab({
           ...(!editingId
             ? {
                 delayType: delayEval.suggestedDelayType,
-                coefficient: cbsCfg.mode === 'CBS_FORMULA_EPC' ? 1 : delayEval.suggestedCoefficient,
+                coefficient:
+                  cbsCfg.mode === 'CBS_FORMULA_EPC'
+                    ? Math.min(1, cbsCfg.suggestedDefaultCoeff)
+                    : Math.min(1, delayEval.suggestedCoefficient),
               }
             : {}),
           linkedProvisionalAdjustmentId: existingProvisional?.id,
@@ -1728,13 +1839,21 @@ export default function AdjustmentTab({
           const norm = normalizeCbsCodeClean(code);
           const oldIdx = existingMap.get(norm);
           const voMeta = cbsBd.voMetaByCode.get(norm);
-          const baseIdx = oldIdx?.baseIndex ?? voMeta?.baseIndexOverride ?? 100;
+          const isMixedVo = Boolean(voMeta?.isVoNewLeaf && voMeta.isMixedWithBase);
+          const baseIdx = isMixedVo
+            ? (oldIdx?.baseIndex ?? 100)
+            : (oldIdx?.baseIndex ?? voMeta?.baseIndexOverride ?? 100);
+          const syncedStarredBase =
+            oldIdx?.starredBaseIndex ??
+            (isMixedVo ? (voMeta?.baseIndexOverride ?? cbsBd.voWeightedBaseIndexMap.get(norm)) : undefined);
           return {
             chapterCode: norm,
             baseIndex: baseIdx,
             performanceIndex: oldIdx?.performanceIndex ?? baseIdx,
             capIndex: oldIdx?.capIndex ?? oldIdx?.performanceIndex ?? baseIdx,
-            starredBaseIndex: oldIdx?.starredBaseIndex,
+            ...(syncedStarredBase !== undefined && syncedStarredBase > 0
+              ? { starredBaseIndex: syncedStarredBase }
+              : {}),
             ...(voMeta?.isVoNewLeaf
               ? {
                   isStarredCustomBase: true,
@@ -2050,10 +2169,17 @@ export default function AdjustmentTab({
     }>();
 
     const includePeriodTitle = periods.length > 1;
+    const isLumpSum = String(currentProject?.contractType || '').trim().toUpperCase() === 'LUMP_SUM';
     periods.forEach((period) => {
       (period.indices || []).forEach((idx) => {
-        const { disciplineKey, chapterCode } = parseCompositeChapterKey(idx.chapterCode, idx.discipline);
-        const discTitle = idx.disciplineTitle || (KNOWN_DISCIPLINES.find(d => d.key === disciplineKey)?.title || 'عمومی');
+        const parsedKey = parseCompositeChapterKey(idx.chapterCode, idx.discipline);
+        const disciplineKey = isCbsMode ? (idx.discipline || 'CBS') : parsedKey.disciplineKey;
+        const chapterCode = isCbsMode ? String(idx.chapterCode || '').trim() : parsedKey.chapterCode;
+        const discTitle =
+          idx.disciplineTitle ||
+          (isCbsMode
+            ? (isLumpSum ? 'مراحل پرداخت سرجمع' : 'ساختار شکست هزینه (CBS)')
+            : (KNOWN_DISCIPLINES.find(d => d.key === disciplineKey)?.title || 'عمومی'));
         if (!discGroups.has(disciplineKey)) {
           discGroups.set(disciplineKey, {
             disciplineKey,
@@ -2061,7 +2187,14 @@ export default function AdjustmentTab({
             items: [],
           });
         }
-        const amount = getRootEffectiveAmount(idx.chapterCode, formData.statementId!, formData.selectedRootCodes, disciplineKey);
+        const amount = getRootEffectiveAmount(
+          idx.chapterCode,
+          formData.statementId!,
+          formData.selectedRootCodes,
+          disciplineKey,
+          formData.excludeInvoiceItems !== false,
+          formData
+        );
         discGroups.get(disciplineKey)!.items.push({
           chapterCode,
           chapterTitle: idx.chapterTitle || getChapterTitle(chapterCode, disciplineKey),
@@ -2075,7 +2208,10 @@ export default function AdjustmentTab({
       });
     });
 
-    exportAdjustmentTemplateToExcel(projTitle, stmtNum, Array.from(discGroups.values()));
+    exportAdjustmentTemplateToExcel(projTitle, stmtNum, Array.from(discGroups.values()), {
+      isCbsMode,
+      isLumpSum,
+    });
   };
 
   const handleExcelFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -2129,9 +2265,21 @@ export default function AdjustmentTab({
 
         const newIndices = p.indices.map(idx => {
           const { disciplineKey, chapterCode } = parseCompositeChapterKey(idx.chapterCode, idx.discipline);
-          const matched = candidateRows.find(
-            r => cleanChapterCode(r.chapterCode) === chapterCode && (!r.disciplineKey || r.disciplineKey === disciplineKey)
-          ) || candidateRows.find(r => cleanChapterCode(r.chapterCode) === chapterCode);
+          const normIdxCode = normalizeCbsCodeClean(idx.chapterCode);
+          const matched = isCbsMode
+            ? (
+                candidateRows.find(
+                  r => normalizeCbsCodeClean(r.rawChapterCode || r.chapterCode) === normIdxCode
+                ) ||
+                candidateRows.find(
+                  r => cleanChapterCode(r.chapterCode) === chapterCode
+                )
+              )
+            : (
+                candidateRows.find(
+                  r => cleanChapterCode(r.chapterCode) === chapterCode && (!r.disciplineKey || r.disciplineKey === disciplineKey)
+                ) || candidateRows.find(r => cleanChapterCode(r.chapterCode) === chapterCode)
+              );
 
           if (matched) {
             return {
@@ -2225,6 +2373,34 @@ export default function AdjustmentTab({
     const totalDaysVal = Number(formData.totalDays || 0);
     if (!Number.isFinite(totalDaysVal) || totalDaysVal <= 0) {
       setModalValidationError('تعداد کل روزهای دوره کارکرد باید بزرگ‌تر از صفر باشد.');
+      return;
+    }
+
+    const saveCbsCfg = isCbsMode
+      ? resolveCbsAdjustmentConfig(currentProject, formData, { enforceContractTerms: true })
+      : null;
+    const coeffVal = Number(formData.coefficient ?? (saveCbsCfg ? saveCbsCfg.suggestedDefaultCoeff : 0.95));
+    if (!Number.isFinite(coeffVal) || coeffVal <= 0 || coeffVal > 1) {
+      setModalValidationError('ضریب تعدیل باید بزرگ‌تر از صفر و حداکثر ۱٫۰۰ باشد.');
+      return;
+    }
+
+    if (
+      modalDelayEval.status === 'UNAUTHORIZED_DELAY' &&
+      formData.delayType !== 'UNAUTHORIZED_DELAY'
+    ) {
+      setModalValidationError(
+        'طبق تاریخ پایان کارکرد صورت‌وضعیت و مهلت مجاز پیمان (شامل تمدیدها و تغییرات مجاز)، این دوره در تاخیر غیرمجاز قرار دارد و انتخاب وضعیت «در مدت تاخیر غیرمجاز (اعمال سقف شاخص)» الزامی است.'
+      );
+      return;
+    }
+
+    if (
+      formData.delayType === 'UNAUTHORIZED_DELAY' &&
+      (!saveCbsCfg || saveCbsCfg.mode !== 'CBS_FORMULA_EPC') &&
+      coeffVal > 0.95
+    ) {
+      setModalValidationError('در وضعیت تاخیر غیرمجاز (تعدیل شاخصی)، ضریب تعدیل نمی‌تواند بیشتر از ۰٫۹۵ باشد.');
       return;
     }
 
@@ -2413,21 +2589,44 @@ export default function AdjustmentTab({
     setFormData(prev => {
       const isNowMulti = !prev.isMultiPeriod;
       let newPeriods = [...(prev.periods || [])];
+      let nextTotalDays = Number(prev.totalDays || 30);
 
       if (isNowMulti && newPeriods.length < 2) {
         const firstIndices = newPeriods[0]?.indices || [];
-        newPeriods.push({
-          id: createSafeId(),
-          title: 'سه‌ماهه / دوره دوم',
-          days: 0,
-          indices: firstIndices.map(idx => ({ ...idx }))
-        });
+        const stmt = allCombinedStatements.find(s => s.id === prev.statementId);
+        const qInfo =
+          stmt?.startDate && stmt?.endDate
+            ? calculateShamsiPeriodAndQuarters(stmt.startDate, stmt.endDate)
+            : null;
+
+        if (qInfo && qInfo.quarters.length >= 2) {
+          nextTotalDays = qInfo.totalDays;
+          newPeriods = qInfo.quarters.map((q, qIdx) => ({
+            id: qIdx === 0 && newPeriods[0]?.id ? newPeriods[0].id : createSafeId(),
+            title: q.title,
+            days: q.days,
+            indices: firstIndices.map(idx => ({ ...idx })),
+          }));
+        } else {
+          const totalD = Math.max(2, nextTotalDays);
+          const firstHalf = Math.max(1, Math.floor(totalD / 2));
+          const secondHalf = Math.max(1, totalD - firstHalf);
+          nextTotalDays = firstHalf + secondHalf;
+          if (newPeriods[0]) {
+            newPeriods[0] = { ...newPeriods[0], days: firstHalf };
+          }
+          newPeriods.push({
+            id: createSafeId(),
+            title: 'سه‌ماهه / دوره دوم',
+            days: secondHalf,
+            indices: firstIndices.map(idx => ({ ...idx })),
+          });
+        }
       } else if (!isNowMulti && newPeriods.length > 0) {
-        newPeriods = [newPeriods[0]];
-        newPeriods[0].days = prev.totalDays || 30;
+        newPeriods = [{ ...newPeriods[0], days: nextTotalDays }];
       }
 
-      return { ...prev, isMultiPeriod: isNowMulti, periods: newPeriods };
+      return { ...prev, isMultiPeriod: isNowMulti, totalDays: nextTotalDays, periods: newPeriods };
     });
   };
 
@@ -2497,7 +2696,13 @@ export default function AdjustmentTab({
       .reduce((acc, a) => acc + calculateRecordDetailedFinancials(a).netPayableAdjustment, 0);
 
     const cbsNodesForStatutory = isCbsMode ? getProjectCbsNodesList() : undefined;
-    const cbsStatutoryLines = isCbsMode && formData.statementId && cbsNodesForStatutory
+    const cbsBdForLive = isCbsMode && formData.statementId
+      ? getCbsPeriodBreakdown(formData.statementId, formData)
+      : null;
+
+    let cbsPrevCumTotal = 0;
+    let cbsCurrCumTotal = 0;
+    const cbsStatutoryLines = isCbsMode && cbsBdForLive && cbsNodesForStatutory
       ? (() => {
           const parentIds = new Set(cbsNodesForStatutory.map((n: any) => String(n?.parentId || '')).filter(Boolean));
           const leafCodes = new Set(
@@ -2506,22 +2711,117 @@ export default function AdjustmentTab({
               .map((n: any) => normalizeCbsCodeClean(n.code))
               .filter(Boolean)
           );
-          const cbsBdForStat = getCbsPeriodBreakdown(formData.statementId!, formData);
           const lines: Array<{ chapterCode: string; periodWorkAmount: number }> = [];
-          cbsBdForStat.chapterMap.forEach((periodWorkAmount, chapterCode) => {
+          cbsBdForLive.chapterMap.forEach((periodWorkAmount, chapterCode) => {
             if (leafCodes.size === 0 || leafCodes.has(normalizeCbsCodeClean(chapterCode))) {
               lines.push({ chapterCode, periodWorkAmount });
+            }
+          });
+          cbsBdForLive.prevCumulativeMap.forEach((val, code) => {
+            if (leafCodes.size === 0 || leafCodes.has(normalizeCbsCodeClean(code))) {
+              cbsPrevCumTotal += val;
+            }
+          });
+          cbsBdForLive.currCumulativeMap.forEach((val, code) => {
+            if (leafCodes.size === 0 || leafCodes.has(normalizeCbsCodeClean(code))) {
+              cbsCurrCumTotal += val;
             }
           });
           return lines;
         })()
       : undefined;
 
+    if (isCbsMode && cbsBdForLive && cbsCurrCumTotal === 0 && cbsPrevCumTotal === 0) {
+      const roots = getProjectCbsTree();
+      roots.forEach(r => {
+        cbsPrevCumTotal += cbsBdForLive.prevCumulativeMap.get(r.code) || 0;
+        cbsCurrCumTotal += cbsBdForLive.currCumulativeMap.get(r.code) || 0;
+      });
+    }
+
+    const cbsExcludedForeignTotal = cbsBdForLive ? cbsBdForLive.totalExcludedForeignWork : 0;
+    const cbsVoTotal = cbsBdForLive ? cbsBdForLive.totalVoEligibleRialWork : 0;
+
     const statutoryEstimate = computeAdjustmentStatutoryEstimate(
       fin.netPayableAdjustment,
       currentProject,
       isCbsMode ? { chapterLines: cbsStatutoryLines, cbsNodes: cbsNodesForStatutory } : undefined
     );
+
+    const liveCbsCfg = isCbsMode
+      ? resolveCbsAdjustmentConfig(currentProject, formData, { enforceContractTerms: true })
+      : null;
+    const liveCoeff = Number(formData.coefficient ?? (liveCbsCfg ? liveCbsCfg.suggestedDefaultCoeff : 0.95));
+    const periodsList = formData.periods || [];
+    const totalDaysVal = Number(formData.totalDays || 0);
+    const sumPeriodDays = periodsList.reduce((acc, p) => acc + (Number(p.days) || 0), 0);
+    const periodDaysOk = !formData.isMultiPeriod || (totalDaysVal > 0 && sumPeriodDays === totalDaysVal);
+    const delayMatchOk =
+      modalDelayEval.status !== 'UNAUTHORIZED_DELAY' || formData.delayType === 'UNAUTHORIZED_DELAY';
+    const capIndicesOk =
+      formData.delayType !== 'UNAUTHORIZED_DELAY' ||
+      periodsList.every(p =>
+        (p.indices || []).every(idx => Number.isFinite(Number(idx.capIndex)) && Number(idx.capIndex) > 0)
+      );
+    const coeffOk =
+      Number.isFinite(liveCoeff) &&
+      liveCoeff > 0 &&
+      liveCoeff <= 1 &&
+      !(
+        formData.delayType === 'UNAUTHORIZED_DELAY' &&
+        (!liveCbsCfg || liveCbsCfg.mode !== 'CBS_FORMULA_EPC') &&
+        liveCoeff > 0.95
+      );
+    const statementActiveOk = Boolean(
+      currentStmt &&
+      isStatementActiveInChain(currentStmt) &&
+      !currentStmt.isArchived &&
+      currentStmt.isSuperseded !== true
+    );
+    const roundedExpectedProv = Math.round(expectedApprovedProvisionalSum);
+    const provisionalSyncOk =
+      (formData.adjustmentType || 'FINAL') !== 'FINAL' ||
+      roundedExpectedProv <= 0 ||
+      Math.abs(Math.round(Number(formData.deductedProvisionalAmount) || 0) - roundedExpectedProv) <= 1;
+
+    const readinessChecks: Array<{ id: string; label: string; ok: boolean; detail: string }> = [
+      {
+        id: 'stmt',
+        label: 'اعتبار صورت‌وضعیت مرجع',
+        ok: statementActiveOk,
+        detail: statementActiveOk ? 'فعال در زنجیره' : 'بایگانی/نامعتبر',
+      },
+      {
+        id: 'work',
+        label: 'کارکرد مشمول مثبت',
+        ok: fin.totalBaseWorkAmount > 0,
+        detail: fin.totalBaseWorkAmount > 0 ? 'تاییدشده' : 'کارکرد صفر',
+      },
+      {
+        id: 'delay',
+        label: 'زمان‌بندی، تسهیم و سقف شاخص',
+        ok: delayMatchOk && capIndicesOk && periodDaysOk,
+        detail: !delayMatchOk
+          ? 'نیاز به تاخیر غیرمجاز'
+          : !periodDaysOk
+            ? 'عدم تطابق روزها'
+            : !capIndicesOk
+              ? 'نقص شاخص سقف'
+              : 'منطبق',
+      },
+      {
+        id: 'coeff',
+        label: 'سقف قانونی ضریب تعدیل',
+        ok: coeffOk,
+        detail: coeffOk ? `ضریب ${liveCoeff}` : 'خارج از حد مجاز',
+      },
+      {
+        id: 'prov',
+        label: 'تطبیق کسر علی‌الحساب مصوب',
+        ok: provisionalSyncOk,
+        detail: provisionalSyncOk ? 'هم‌تراز' : 'اختلاف با مصوب',
+      },
+    ];
 
     return {
       bd,
@@ -2530,10 +2830,15 @@ export default function AdjustmentTab({
       newCumulativeAdj,
       initialBudget,
       cumulativeRatioToContract: initialBudget > 0 ? (newCumulativeAdj / initialBudget) * 100 : 0,
-      expectedApprovedProvisionalSum: Math.round(expectedApprovedProvisionalSum),
+      expectedApprovedProvisionalSum: roundedExpectedProv,
       statutoryEstimate,
+      cbsPrevCumTotal: Math.round(cbsPrevCumTotal),
+      cbsCurrCumTotal: Math.round(cbsCurrCumTotal),
+      cbsExcludedForeignTotal: Math.round(cbsExcludedForeignTotal),
+      cbsVoTotal: Math.round(cbsVoTotal),
+      readinessChecks,
     };
-  }, [formData, isCbsMode, allCombinedStatements, projectAdjustments, editingId, currentProject, metres]);
+  }, [formData, isCbsMode, allCombinedStatements, projectAdjustments, editingId, currentProject, metres, modalDelayEval]);
 
   return (
     <div className="space-y-6 animate-fadeIn text-right" dir="rtl">
@@ -2546,9 +2851,13 @@ export default function AdjustmentTab({
           <div>
             <div className="flex items-center gap-2.5 flex-wrap">
               <h3 className="text-xl font-black text-stone-900">
-                {isCbsMode
-                  ? 'تعدیل قراردادهای ساختار شکست هزینه / EPC (نشریه ۵۴۹۰)'
-                  : 'تعدیل آحاد بها (بخشنامه ۱۷۳۰۷۳/۱۰۱ سازمان برنامه و بودجه)'}
+                {String(currentProject?.contractType || '').trim().toUpperCase() === 'COST_PLUS'
+                  ? 'بخش تعدیل قرارداد مدیریت پیمان (Cost-Plus)'
+                  : String(currentProject?.contractType || '').trim().toUpperCase() === 'LUMP_SUM'
+                    ? 'تعدیل قرارداد سرجمع (بخشنامه ۶۴۰۵ / ساختار پرداخت)'
+                    : isCbsMode
+                      ? 'تعدیل قراردادهای ساختار شکست هزینه / EPC (نشریه ۵۴۹۰)'
+                      : 'تعدیل آحاد بها (بخشنامه ۱۷۳۰۷۳/۱۰۱ سازمان برنامه و بودجه)'}
               </h3>
               <span className="text-[11px] font-black bg-[#faf8f4] text-amber-800 px-3 py-1 rounded-xl border border-[#e5ded0]">
                 دوره شاخص مبنای پیمان (I₀): {contractBaseIndexPeriod}
@@ -2560,9 +2869,11 @@ export default function AdjustmentTab({
               </span>
             </div>
             <p className="text-xs text-stone-500 font-bold mt-1.5">
-              {isCbsMode
-                ? 'محاسبه تعدیل ریالی مبتنی بر پیشرفت دوره‌ای ساختار شکست هزینه (E/P/C)، کسر بخش ارزی، ضریب ثابت غیرمشمول و پیگیری بسته‌های جدید VO'
-                : 'محاسبه زنجیره‌ای کارکرد فصول به تفکیک رشته‌های فهرست‌بها، تسهیم سه‌ماهه‌های کارکرد، اعمال سقف شاخص تاخیر غیرمجاز و صدور تعدیل علی‌الحساب و قطعی'}
+              {String(currentProject?.contractType || '').trim().toUpperCase() === 'LUMP_SUM'
+                ? 'محاسبه تعدیل ریالی قرارداد سرجمع بر مبنای پیشرفت دوره‌ای مراحل پرداخت (CBS)، کسر بخش ارزی، ضریب ثابت غیرمشمول و بسته‌های جدید VO'
+                : isCbsMode
+                  ? 'محاسبه تعدیل ریالی مبتنی بر پیشرفت دوره‌ای ساختار شکست هزینه (E/P/C)، کسر بخش ارزی، ضریب ثابت غیرمشمول و پیگیری بسته‌های جدید VO'
+                  : 'محاسبه زنجیره‌ای کارکرد فصول به تفکیک رشته‌های فهرست‌بها، تسهیم سه‌ماهه‌های کارکرد، اعمال سقف شاخص تاخیر غیرمجاز و صدور تعدیل علی‌الحساب و قطعی'}
             </p>
           </div>
         </div>
@@ -2589,7 +2900,11 @@ export default function AdjustmentTab({
         <div className="bg-amber-50 border border-amber-300 text-amber-950 p-4 rounded-2xl flex items-center gap-3 text-xs font-black shadow-2xs">
           <ShieldAlert size={20} className="text-amber-700 shrink-0" />
           <span>
-            این قرارداد طبق شرایط پیمان «فاقد تعدیل» ثبت شده است؛ امکان ثبت صورت‌وضعیت تعدیل جدید غیرفعال بوده و سوابق قبلی صرفاً قابل مشاهده هستند.
+            {String(currentProject?.contractType || '').trim().toUpperCase() === 'COST_PLUS'
+              ? 'قراردادهای مدیریت پیمان (Cost-Plus) بر مبنای هزینه واقعی قابل بازپرداخت به همراه حق‌الزحمه تسویه می‌شوند و مشمول تعدیل آحاد بها نیستند؛ امکان صدور سند تعدیل برای این نوع قرارداد غیرفعال است.'
+              : String(currentProject?.contractType || '').trim().toUpperCase() === 'LUMP_SUM'
+                ? 'این قرارداد سرجمع طبق شرایط پیمان به صورت مقطوع بدون تعدیل (FIXED_NO_ADJUSTMENT) تنظیم شده است؛ امکان صدور سند تعدیل جدید غیرفعال بوده و سوابق قبلی صرفاً قابل مشاهده هستند.'
+                : 'این قرارداد طبق شرایط پیمان «فاقد تعدیل» ثبت شده است؛ امکان ثبت صورت‌وضعیت تعدیل جدید غیرفعال بوده و سوابق قبلی صرفاً قابل مشاهده هستند.'}
           </span>
         </div>
       )}
@@ -2746,17 +3061,19 @@ export default function AdjustmentTab({
 
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
             {projectStatements.map((stmt) => {
-              const bd = !isCbsContract ? getStatementChapterBreakdown(stmt.id, true) : null;
-              const stmtNetWork = bd ? Math.round(bd.totalNetPeriod) : 0;
               const linkedAdjs = projectAdjustments.filter(a => a.statementId === stmt.id);
               const finalAdj = linkedAdjs.find(a => (a.adjustmentType || 'FINAL') === 'FINAL' || a.adjustmentType === 'DIFFERENTIAL');
               const provAdj = linkedAdjs.find(a => a.adjustmentType === 'PROVISIONAL');
               const primaryAdj = finalAdj || provAdj;
+              const stmtIsCbs = isCbsContract && Array.isArray((stmt as any).values);
+              const bd = !stmtIsCbs ? getStatementChapterBreakdown(stmt.id, primaryAdj ? primaryAdj.excludeInvoiceItems !== false : true) : null;
+              const stmtNetWork = stmtIsCbs
+                ? Math.round(getCbsPeriodBreakdown(stmt.id, primaryAdj).totalEligibleRialWork)
+                : (bd ? Math.round(bd.totalNetPeriod) : 0);
 
               const isOutOfSync =
                 primaryAdj &&
                 !(primaryAdj.isFinalFrozen && primaryAdj.financialSnapshot?.isFrozenSnapshot) &&
-                !isCbsContract &&
                 primaryAdj.recordedStatementNetAmount !== undefined &&
                 Math.abs(primaryAdj.recordedStatementNetAmount - stmtNetWork) > 10;
 
@@ -2934,12 +3251,14 @@ export default function AdjustmentTab({
             const chainInfo = cumulativeAdjustmentMap.get(adj.id) || { prevCumulativeAdj: 0, currCumulativeAdj: details.netPayableAdjustment };
             const isDrawerOpen = !!expandedAdjustmentIds[adj.id];
             const adjType = adj.adjustmentType || 'FINAL';
-            const breakdown = !isCbsMode && adj.statementId ? getStatementChapterBreakdown(adj.statementId, adj.excludeInvoiceItems !== false) : null;
-            const liveNetWork = breakdown ? Math.round(breakdown.totalNetPeriod) : details.totalBaseWorkAmount;
+            const adjIsCbs = isCbsMode && Boolean(linkedStmt && Array.isArray((linkedStmt as any).values));
+            const breakdown = !adjIsCbs && adj.statementId ? getStatementChapterBreakdown(adj.statementId, adj.excludeInvoiceItems !== false) : null;
+            const liveNetWork = adjIsCbs && adj.statementId
+              ? Math.round(getCbsPeriodBreakdown(adj.statementId, adj).totalEligibleRialWork)
+              : (breakdown ? Math.round(breakdown.totalNetPeriod) : details.totalBaseWorkAmount);
             const hasFrozenSnapshot = Boolean(adj.isFinalFrozen && adj.financialSnapshot?.isFrozenSnapshot);
             const isOutOfSync =
               !hasFrozenSnapshot &&
-              !isCbsContract &&
               adj.recordedStatementNetAmount !== undefined &&
               Math.abs(adj.recordedStatementNetAmount - liveNetWork) > 10;
 
@@ -3180,27 +3499,65 @@ export default function AdjustmentTab({
                                       )
                                     : undefined;
 
+                                  const adjCbsCfg = adjIsCbs
+                                    ? resolveCbsAdjustmentConfig(currentProject, adj, { enforceContractTerms: true })
+                                    : null;
+                                  const adjCbsBd = adjIsCbs && adj.statementId
+                                    ? getCbsPeriodBreakdown(adj.statementId, adj)
+                                    : null;
                                   const amount = snapLine
                                     ? snapLine.periodWorkAmount
-                                    : getRootEffectiveAmount(idx.chapterCode, adj.statementId, adj.selectedRootCodes, disciplineKey, adj.excludeInvoiceItems !== false);
-                                  const currCum = snapLine
-                                    ? snapLine.currCumulativeWork
-                                    : (breakdown?.currMap.get(compKey) ?? breakdown?.currMap.get(chapterCode) ?? amount);
+                                    : getRootEffectiveAmount(idx.chapterCode, adj.statementId, adj.selectedRootCodes, disciplineKey, adj.excludeInvoiceItems !== false, adj);
                                   const prevCum = snapLine
                                     ? snapLine.prevCumulativeWork
-                                    : (breakdown?.prevMap.get(compKey) ?? breakdown?.prevMap.get(chapterCode) ?? 0);
+                                    : adjIsCbs && adjCbsBd
+                                      ? resolveCbsRootEffectiveAmountFromBreakdown({
+                                          rootCode: idx.chapterCode,
+                                          cbsNodes: getProjectCbsNodesList(),
+                                          projectId: String(selectedProjectId || ''),
+                                          amountMap: adjCbsBd.prevCumulativeMap,
+                                          selectedCodes: adj.selectedRootCodes,
+                                        })
+                                      : (breakdown?.prevMap.get(compKey) ?? breakdown?.prevMap.get(chapterCode) ?? 0);
+                                  const currCum = snapLine
+                                    ? snapLine.currCumulativeWork
+                                    : adjIsCbs && adjCbsBd
+                                      ? resolveCbsRootEffectiveAmountFromBreakdown({
+                                          rootCode: idx.chapterCode,
+                                          cbsNodes: getProjectCbsNodesList(),
+                                          projectId: String(selectedProjectId || ''),
+                                          amountMap: adjCbsBd.currCumulativeMap,
+                                          selectedCodes: adj.selectedRootCodes,
+                                        })
+                                      : (breakdown?.currMap.get(compKey) ?? breakdown?.currMap.get(chapterCode) ?? amount);
+                                  const normCbsCode = normalizeCbsCodeClean(idx.chapterCode);
+                                  const voPortion =
+                                    adjIsCbs && adjCbsBd
+                                      ? resolveCbsRootEffectiveAmountFromBreakdown({
+                                          rootCode: idx.chapterCode,
+                                          cbsNodes: getProjectCbsNodesList(),
+                                          projectId: String(selectedProjectId || ''),
+                                          amountMap: adjCbsBd.voChapterMap,
+                                          selectedCodes: adj.selectedRootCodes,
+                                        })
+                                      : 0;
                                   const starredPortion = snapLine
                                     ? snapLine.starredPortionAmount
-                                    : (breakdown?.starredNetMap.get(compKey) ?? breakdown?.starredNetMap.get(chapterCode) ?? 0);
+                                    : adjIsCbs
+                                      ? voPortion
+                                      : (breakdown?.starredNetMap.get(compKey) ?? breakdown?.starredNetMap.get(chapterCode) ?? 0);
                                   const effectiveStarredBase =
                                     snapLine?.starredBaseIndex ??
-                                    (idx.starredBaseIndex && idx.starredBaseIndex > 0 ? idx.starredBaseIndex : adj.starredBaseIndexOverride);
+                                    (idx.starredBaseIndex && idx.starredBaseIndex > 0
+                                      ? idx.starredBaseIndex
+                                      : adjIsCbs && adjCbsBd
+                                        ? (adjCbsBd.voWeightedBaseIndexMap.get(normCbsCode) ?? adj.starredBaseIndexOverride)
+                                        : adj.starredBaseIndexOverride);
                                   const effPerf = snapLine
                                     ? snapLine.effectivePerfIndex
                                     : (adj.delayType === 'UNAUTHORIZED_DELAY' && idx.capIndex && idx.capIndex > 0
                                       ? Math.min(idx.performanceIndex, idx.capIndex)
                                       : idx.performanceIndex);
-                                  const adjCbsCfg = isCbsMode ? resolveCbsAdjustmentConfig(currentProject, adj) : null;
                                   const adjFactor = snapLine?.adjustableFactor ?? (adjCbsCfg ? adjCbsCfg.adjustableFactor : 1);
                                   const effCoeff = adj.coefficient ?? (adjCbsCfg ? adjCbsCfg.suggestedDefaultCoeff : 0.95);
                                   const kFactor = idx.baseIndex > 0 ? (effPerf / idx.baseIndex - 1) * effCoeff * adjFactor : 0;
@@ -3339,9 +3696,18 @@ export default function AdjustmentTab({
                     </option>
                     {projectStatements.map(s => {
                       const isFinal = isStatementEmployerApproved(s);
+                      const projTypeUp = String(currentProject?.contractType || '').trim().toUpperCase();
+                      const stmtBadge =
+                        s.values || s.type === 'CBS'
+                          ? projTypeUp === 'LUMP_SUM'
+                            ? '(سرجمع)'
+                            : projTypeUp === 'COST_PLUS'
+                              ? '(مدیریت پیمان)'
+                              : '(CBS)'
+                          : '(فهرست‌بهایی)';
                       return (
                         <option key={s.id} value={s.id}>
-                          صورت‌وضعیت شماره {s.number} {(s.values || s.type === 'CBS') ? '(CBS)' : '(فهرست‌بهایی)'} — از {s.startDate || '---'} تا {s.endDate || '---'} {isFinal ? '✓ (تایید نهایی کارفرما)' : '⏳ (در گردش)'}
+                          صورت‌وضعیت شماره {s.number} {stmtBadge} — از {s.startDate || '---'} تا {s.endDate || '---'} {isFinal ? '✓ (تایید نهایی کارفرما)' : '⏳ (در گردش)'}
                         </option>
                       );
                     })}
@@ -3416,9 +3782,11 @@ export default function AdjustmentTab({
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-stone-100 pb-3">
                   <h4 className="text-xs font-black text-stone-900 flex items-center gap-2">
                     <ShieldCheck size={17} className="text-amber-600" />
-                    {isCbsMode
-                      ? 'ضوابط تعدیل قرارداد EPC/CBS (وضعیت مجاز زمانی، ضریب فرمول، سقف تاخیر و کسر علی‌الحساب)'
-                      : 'ضوابط قانونی بخشنامه ۱۷۳۰۷۳/۱۰۱ (وضعیت مجاز زمانی، ضریب ۰.۹۵، اقلام فاکتوری و ستاره‌دار)'}
+                    {String(currentProject?.contractType || '').trim().toUpperCase() === 'LUMP_SUM'
+                      ? 'ضوابط تعدیل قرارداد سرجمع (وضعیت مجاز زمانی، ضریب فرمول/شاخص، سقف تاخیر و کسر علی‌الحساب)'
+                      : isCbsMode
+                        ? 'ضوابط تعدیل قرارداد EPC/CBS (وضعیت مجاز زمانی، ضریب فرمول، سقف تاخیر و کسر علی‌الحساب)'
+                        : 'ضوابط قانونی بخشنامه ۱۷۳۰۷۳/۱۰۱ (وضعیت مجاز زمانی، ضریب ۰.۹۵، اقلام فاکتوری و ستاره‌دار)'}
                   </h4>
                   <div className="flex items-center gap-2">
                     <span className="text-[11px] font-bold text-stone-500">دوره شاخص مبنا (I₀):</span>
@@ -3441,7 +3809,15 @@ export default function AdjustmentTab({
                       value={formData.delayType || 'ON_TIME'}
                       onChange={e => {
                         const dt = e.target.value as 'ON_TIME' | 'AUTHORIZED_DELAY' | 'UNAUTHORIZED_DELAY';
-                        const suggestedCoeff = dt === 'AUTHORIZED_DELAY' ? 0.975 : 0.95;
+                        const activeCbsCfg = isCbsMode
+                          ? resolveCbsAdjustmentConfig(currentProject, formData, { enforceContractTerms: true })
+                          : null;
+                        const suggestedCoeff =
+                          activeCbsCfg?.mode === 'CBS_FORMULA_EPC'
+                            ? Math.min(1, activeCbsCfg.suggestedDefaultCoeff)
+                            : dt === 'AUTHORIZED_DELAY'
+                              ? 0.975
+                              : 0.95;
                         setFormData(prev => ({ ...prev, delayType: dt, coefficient: suggestedCoeff }));
                       }}
                       className="w-full p-3 bg-[#faf8f4] border border-[#e5ded0] rounded-2xl text-xs font-black text-stone-800 outline-none focus:border-amber-500"
@@ -3452,7 +3828,7 @@ export default function AdjustmentTab({
                     </select>
                     {modalDelayEval.summaryText && (
                       <div
-                        className={`text-[10px] font-bold px-2.5 py-1.5 rounded-xl border leading-relaxed ${
+                        className={`text-[10px] font-bold px-2.5 py-1.5 rounded-xl border leading-relaxed space-y-1.5 ${
                           modalDelayEval.status === 'UNAUTHORIZED_DELAY' ||
                           (modalDelayEval.status !== 'UNKNOWN' &&
                             (formData.delayType || 'ON_TIME') !== modalDelayEval.suggestedDelayType)
@@ -3462,7 +3838,55 @@ export default function AdjustmentTab({
                             : 'bg-emerald-50 text-emerald-800 border-emerald-200'
                         }`}
                       >
-                        {modalDelayEval.summaryText}
+                        <div>{modalDelayEval.summaryText}</div>
+                        {modalDelayEval.isStraddling && !formData.isMultiPeriod && (formData.periods?.length || 0) === 1 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const basePeriod = formData.periods?.[0];
+                              if (!basePeriod) return;
+                              const totalD = Math.max(2, Number(formData.totalDays || basePeriod.days || 30));
+                              const postRaw =
+                                modalDelayEval.status === 'UNAUTHORIZED_DELAY'
+                                  ? modalDelayEval.overrunDays
+                                  : modalDelayEval.authorizedDelayDays;
+                              const postDays = Math.max(1, Math.min(totalD - 1, postRaw || Math.floor(totalD / 2)));
+                              const preDays = Math.max(1, totalD - postDays);
+                              const boundaryDate =
+                                modalDelayEval.status === 'UNAUTHORIZED_DELAY'
+                                  ? modalDelayEval.extendedEndDate || 'مرز اتمام قانونی'
+                                  : modalDelayEval.initialEndDate || 'مرز اتمام اولیه';
+                              const postLabel =
+                                modalDelayEval.status === 'UNAUTHORIZED_DELAY'
+                                  ? 'بازه پس از مرز (تاخیر غیرمجاز)'
+                                  : 'بازه پس از مرز (تمدید مجاز)';
+                              setFormData(prev => ({
+                                ...prev,
+                                isMultiPeriod: true,
+                                totalDays: totalD,
+                                periods: [
+                                  {
+                                    ...basePeriod,
+                                    id: `${basePeriod.id}_pre`,
+                                    title: `بازه قبل از تاریخ مرز (${boundaryDate})`,
+                                    days: preDays,
+                                    indices: basePeriod.indices.map(ix => ({ ...ix })),
+                                  },
+                                  {
+                                    ...basePeriod,
+                                    id: `${basePeriod.id}_post`,
+                                    title: postLabel,
+                                    days: postDays,
+                                    indices: basePeriod.indices.map(ix => ({ ...ix })),
+                                  },
+                                ],
+                              }));
+                            }}
+                            className="w-full py-1.5 px-2 bg-white/90 hover:bg-stone-900 hover:text-white text-stone-800 border border-current/25 rounded-lg text-[10px] font-black transition-all"
+                          >
+                            تفکیک خودکار به دو بازه (قبل و بعد از تاریخ مرز)
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>
@@ -3646,7 +4070,7 @@ export default function AdjustmentTab({
               {/* CBS Regime, EPC Formula, FX Exclusion & Hierarchical Tree Selection - ONLY for CBS / WBS contracts */}
               {isCbsMode && formData.statementId && (
                 <CbsAdjustmentPanel
-                  cbsCfg={resolveCbsAdjustmentConfig(currentProject, formData)}
+                  cbsCfg={resolveCbsAdjustmentConfig(currentProject, formData, { enforceContractTerms: true })}
                   cbsBd={getCbsPeriodBreakdown(formData.statementId!, formData)}
                   tree={getProjectCbsTree()}
                   selectedRootCodes={formData.selectedRootCodes || []}
@@ -3910,8 +4334,13 @@ export default function AdjustmentTab({
                       const breakdown = !isCbsMode && formData.statementId
                         ? getStatementChapterBreakdown(formData.statementId, formData.excludeInvoiceItems !== false)
                         : null;
+                      const modalCbsBd = isCbsMode && formData.statementId
+                        ? getCbsPeriodBreakdown(formData.statementId, formData)
+                        : null;
                       const ratio = period.days / (formData.totalDays || 1);
-                      const modalCbsCfg = isCbsMode ? resolveCbsAdjustmentConfig(currentProject, formData) : null;
+                      const modalCbsCfg = isCbsMode
+                        ? resolveCbsAdjustmentConfig(currentProject, formData, { enforceContractTerms: true })
+                        : null;
                       const modalAdjustableFactor = modalCbsCfg ? modalCbsCfg.adjustableFactor : 1;
                       const coeff = formData.coefficient ?? (modalCbsCfg ? modalCbsCfg.suggestedDefaultCoeff : 0.95);
 
@@ -3934,13 +4363,46 @@ export default function AdjustmentTab({
                         const { disciplineKey, chapterCode } = parseCompositeChapterKey(idx.chapterCode, idx.discipline);
                         const compKey = makeCompositeChapterKey(disciplineKey, chapterCode);
                         const amount = getRootEffectiveAmount(idx.chapterCode, formData.statementId!, formData.selectedRootCodes, disciplineKey, formData.excludeInvoiceItems !== false, formData);
-                        const currCum = breakdown?.currMap.get(compKey) ?? breakdown?.currMap.get(chapterCode) ?? amount;
-                        const prevCum = breakdown?.prevMap.get(compKey) ?? breakdown?.prevMap.get(chapterCode) ?? 0;
-                        const starredPortion = breakdown?.starredNetMap.get(compKey) ?? breakdown?.starredNetMap.get(chapterCode) ?? 0;
+                        const prevCum =
+                          isCbsMode && modalCbsBd
+                            ? resolveCbsRootEffectiveAmountFromBreakdown({
+                                rootCode: idx.chapterCode,
+                                cbsNodes: getProjectCbsNodesList(),
+                                projectId: String(selectedProjectId || ''),
+                                amountMap: modalCbsBd.prevCumulativeMap,
+                                selectedCodes: formData.selectedRootCodes,
+                              })
+                            : (breakdown?.prevMap.get(compKey) ?? breakdown?.prevMap.get(chapterCode) ?? 0);
+                        const currCum =
+                          isCbsMode && modalCbsBd
+                            ? resolveCbsRootEffectiveAmountFromBreakdown({
+                                rootCode: idx.chapterCode,
+                                cbsNodes: getProjectCbsNodesList(),
+                                projectId: String(selectedProjectId || ''),
+                                amountMap: modalCbsBd.currCumulativeMap,
+                                selectedCodes: formData.selectedRootCodes,
+                              })
+                            : (breakdown?.currMap.get(compKey) ?? breakdown?.currMap.get(chapterCode) ?? amount);
+                        const normCbsCode = normalizeCbsCodeClean(idx.chapterCode);
+                        const voPortion =
+                          isCbsMode && modalCbsBd
+                            ? resolveCbsRootEffectiveAmountFromBreakdown({
+                                rootCode: idx.chapterCode,
+                                cbsNodes: getProjectCbsNodesList(),
+                                projectId: String(selectedProjectId || ''),
+                                amountMap: modalCbsBd.voChapterMap,
+                                selectedCodes: formData.selectedRootCodes,
+                              })
+                            : 0;
+                        const starredPortion = isCbsMode
+                          ? voPortion
+                          : (breakdown?.starredNetMap.get(compKey) ?? breakdown?.starredNetMap.get(chapterCode) ?? 0);
                         const effectiveStarredBase =
                           idx.starredBaseIndex && idx.starredBaseIndex > 0
                             ? idx.starredBaseIndex
-                            : formData.starredBaseIndexOverride;
+                            : isCbsMode && modalCbsBd
+                              ? (modalCbsBd.voWeightedBaseIndexMap.get(normCbsCode) ?? formData.starredBaseIndexOverride)
+                              : formData.starredBaseIndexOverride;
                         const adjVal = calculateChapterAdjustmentValue(
                           amount,
                           idx.baseIndex,
@@ -4097,9 +4559,40 @@ export default function AdjustmentTab({
                                     formData.excludeInvoiceItems !== false,
                                     formData
                                   );
-                                  const currCumAmount = breakdown?.currMap.get(compKey) ?? breakdown?.currMap.get(chapterCode) ?? amount;
-                                  const prevCumAmount = breakdown?.prevMap.get(compKey) ?? breakdown?.prevMap.get(chapterCode) ?? 0;
-                                  const starredPortion = breakdown?.starredNetMap.get(compKey) ?? breakdown?.starredNetMap.get(chapterCode) ?? 0;
+                                  const prevCumAmount =
+                                    isCbsMode && modalCbsBd
+                                      ? resolveCbsRootEffectiveAmountFromBreakdown({
+                                          rootCode: idx.chapterCode,
+                                          cbsNodes: getProjectCbsNodesList(),
+                                          projectId: String(selectedProjectId || ''),
+                                          amountMap: modalCbsBd.prevCumulativeMap,
+                                          selectedCodes: formData.selectedRootCodes,
+                                        })
+                                      : (breakdown?.prevMap.get(compKey) ?? breakdown?.prevMap.get(chapterCode) ?? 0);
+                                  const currCumAmount =
+                                    isCbsMode && modalCbsBd
+                                      ? resolveCbsRootEffectiveAmountFromBreakdown({
+                                          rootCode: idx.chapterCode,
+                                          cbsNodes: getProjectCbsNodesList(),
+                                          projectId: String(selectedProjectId || ''),
+                                          amountMap: modalCbsBd.currCumulativeMap,
+                                          selectedCodes: formData.selectedRootCodes,
+                                        })
+                                      : (breakdown?.currMap.get(compKey) ?? breakdown?.currMap.get(chapterCode) ?? amount);
+                                  const normCbsCode = normalizeCbsCodeClean(idx.chapterCode);
+                                  const voPortion =
+                                    isCbsMode && modalCbsBd
+                                      ? resolveCbsRootEffectiveAmountFromBreakdown({
+                                          rootCode: idx.chapterCode,
+                                          cbsNodes: getProjectCbsNodesList(),
+                                          projectId: String(selectedProjectId || ''),
+                                          amountMap: modalCbsBd.voChapterMap,
+                                          selectedCodes: formData.selectedRootCodes,
+                                        })
+                                      : 0;
+                                  const starredPortion = isCbsMode
+                                    ? voPortion
+                                    : (breakdown?.starredNetMap.get(compKey) ?? breakdown?.starredNetMap.get(chapterCode) ?? 0);
 
                                   const effectivePerfIdx =
                                     formData.delayType === 'UNAUTHORIZED_DELAY' && idx.capIndex && idx.capIndex > 0
@@ -4114,7 +4607,9 @@ export default function AdjustmentTab({
                                   const effectiveStarredBase =
                                     idx.starredBaseIndex && idx.starredBaseIndex > 0
                                       ? idx.starredBaseIndex
-                                      : formData.starredBaseIndexOverride;
+                                      : isCbsMode && modalCbsBd
+                                        ? (modalCbsBd.voWeightedBaseIndexMap.get(normCbsCode) ?? formData.starredBaseIndexOverride)
+                                        : formData.starredBaseIndexOverride;
                                   const adjFactor = idx.baseIndex > 0 ? (effectivePerfIdx / idx.baseIndex - 1) * coeff * modalAdjustableFactor : 0;
                                   const adjVal = calculateChapterAdjustmentValue(
                                     amount,
@@ -4161,7 +4656,7 @@ export default function AdjustmentTab({
                                         {Math.abs(starredPortion) > 0 && (
                                           <div className="flex flex-wrap items-center gap-2 mt-1">
                                             <span className="text-[9px] text-amber-700 font-bold">
-                                              شامل {Math.round(starredPortion).toLocaleString('fa-IR')} ریال ردیف ستاره‌دار
+                                              شامل {Math.round(starredPortion).toLocaleString('fa-IR')} ریال {isCbsMode ? 'بسته جدید VO' : 'ردیف ستاره‌دار'}
                                             </span>
                                             <label className="inline-flex items-center gap-1 text-[9px] font-black text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-1.5 py-0.5">
                                               <span>I₀*:</span>
@@ -4179,7 +4674,11 @@ export default function AdjustmentTab({
                                                   )
                                                 }
                                                 className="w-16 bg-white border border-amber-300 rounded px-1 py-0.5 text-center font-mono text-[10px] font-black text-amber-950 outline-none focus:border-amber-600 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
-                                                title="شاخص مبنای اختصاصی اقلام ستاره‌دار همین فصل (I₀*)"
+                                                title={
+                                                  isCbsMode
+                                                    ? 'شاخص مبنای اختصاصی بسته جدید دستور تغییر (I₀*)'
+                                                    : 'شاخص مبنای اختصاصی اقلام ستاره‌دار همین فصل (I₀*)'
+                                                }
                                               />
                                             </label>
                                           </div>
@@ -4363,7 +4862,11 @@ export default function AdjustmentTab({
                             پیش‌نمایش زنده برگ روکش مالی صورت‌وضعیت تعدیل شماره {formData.number || 'جدید'}
                           </h4>
                           <span className="text-[10px] font-black bg-emerald-50 text-emerald-800 px-2.5 py-0.5 rounded-lg border border-emerald-200">
-                            منطبق با بخشنامه ۱۷۳۰۷۳/۱۰۱ سازمان برنامه و بودجه
+                            {String(currentProject?.contractType || '').trim().toUpperCase() === 'LUMP_SUM'
+                              ? 'منطبق با بخشنامه ۶۴۰۵ سرجمع'
+                              : isCbsMode
+                                ? 'منطبق با نشریه ۵۴۹۰ (EPC/CBS)'
+                                : 'منطبق با بخشنامه ۱۷۳۰۷۳/۱۰۱ سازمان برنامه و بودجه'}
                           </span>
                         </div>
                         <p className="text-[11px] font-bold text-stone-500 mt-0.5">
@@ -4395,13 +4898,19 @@ export default function AdjustmentTab({
                         <div className="flex justify-between">
                           <span>کارکرد تجمعی فعلی (Mₙ):</span>
                           <span className="font-mono text-stone-800">
-                            {Math.round(modalLiveFinancials.bd?.totalCurrCumulative ?? modalLiveFinancials.fin.totalBaseWorkAmount).toLocaleString('fa-IR')}
+                            {Math.round(
+                              modalLiveFinancials.bd?.totalCurrCumulative ??
+                                (isCbsMode ? modalLiveFinancials.cbsCurrCumTotal : modalLiveFinancials.fin.totalBaseWorkAmount)
+                            ).toLocaleString('fa-IR')}
                           </span>
                         </div>
                         <div className="flex justify-between">
                           <span>کارکرد تجمعی قبلی (Mₙ₋₁):</span>
                           <span className="font-mono text-stone-500">
-                            ({Math.round(modalLiveFinancials.bd?.totalPrevCumulative ?? 0).toLocaleString('fa-IR')})
+                            ({Math.round(
+                              modalLiveFinancials.bd?.totalPrevCumulative ??
+                                (isCbsMode ? modalLiveFinancials.cbsPrevCumTotal : 0)
+                            ).toLocaleString('fa-IR')})
                           </span>
                         </div>
                         {modalLiveFinancials.bd && modalLiveFinancials.bd.excludedInvoiceAmount > 0 && (
@@ -4409,6 +4918,22 @@ export default function AdjustmentTab({
                             <span>کسر اقلام فاکتوری دوره:</span>
                             <span className="font-mono">
                               ({Math.round(modalLiveFinancials.bd.excludedInvoiceAmount).toLocaleString('fa-IR')})
+                            </span>
+                          </div>
+                        )}
+                        {isCbsMode && modalLiveFinancials.cbsExcludedForeignTotal > 0 && (
+                          <div className="flex justify-between text-rose-700">
+                            <span>کسر بخش ارزی دوره:</span>
+                            <span className="font-mono">
+                              ({modalLiveFinancials.cbsExcludedForeignTotal.toLocaleString('fa-IR')})
+                            </span>
+                          </div>
+                        )}
+                        {isCbsMode && modalLiveFinancials.cbsVoTotal > 0 && (
+                          <div className="flex justify-between text-amber-800">
+                            <span>سهم بسته‌های جدید VO (I₀*):</span>
+                            <span className="font-mono">
+                              {modalLiveFinancials.cbsVoTotal.toLocaleString('fa-IR')}
                             </span>
                           </div>
                         )}
@@ -4591,6 +5116,44 @@ export default function AdjustmentTab({
                             {modalLiveFinancials.statutoryEstimate.estimatedNetCashPayable.toLocaleString('fa-IR')} ریال
                           </span>
                         </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Pre-Submission Readiness Strip */}
+                  {modalLiveFinancials.readinessChecks && modalLiveFinancials.readinessChecks.length > 0 && (
+                    <div className="bg-white p-3.5 rounded-2xl border border-[#e5ded0] space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-black text-stone-800">
+                          چک‌لیست کنترل آمادگی پیش از ثبت و ارسال سند
+                        </span>
+                        <span
+                          className={`text-[10px] font-black px-2 py-0.5 rounded-lg border ${
+                            modalLiveFinancials.readinessChecks.every(c => c.ok)
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              : 'bg-rose-50 text-rose-700 border-rose-200'
+                          }`}
+                        >
+                          {modalLiveFinancials.readinessChecks.filter(c => c.ok).length.toLocaleString('fa-IR')} از{' '}
+                          {modalLiveFinancials.readinessChecks.length.toLocaleString('fa-IR')} کنترل تاییدشده
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+                        {modalLiveFinancials.readinessChecks.map(chk => (
+                          <div
+                            key={chk.id}
+                            className={`px-2.5 py-2 rounded-xl border text-[10px] flex items-center justify-between gap-1.5 ${
+                              chk.ok
+                                ? 'bg-emerald-50/50 border-emerald-200/80 text-emerald-900'
+                                : 'bg-rose-50/70 border-rose-200 text-rose-800'
+                            }`}
+                          >
+                            <span className="font-black truncate" title={chk.label}>
+                              {chk.label}
+                            </span>
+                            <span className="font-bold shrink-0">{chk.detail}</span>
+                          </div>
+                        ))}
                       </div>
                     </div>
                   )}

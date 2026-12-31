@@ -23,6 +23,7 @@ import {
 import {
   compareStatementsSequence,
   computeAdjustmentChapterValue,
+  computeCostPlusFixedMonthlyFeeForStatement,
   computeRevisedContractBudget,
   computeStatementCustomLines,
   computeStatementMaterialsOnSiteAmount,
@@ -751,11 +752,12 @@ export const computeStatementWorkspace = (
 
       rowMetres.forEach((m) => {
         const up = getRowEffectivePrice(m);
-        const mult = isCbs
-          ? 1
-          : getMultipliers(m.itemCode, m.itemType, m.independentCoefficient, {
-              isUnbudgetedBasePriceListItem: isRowUnbudgetedBase(m),
-            }).total || 1;
+        const mult =
+          isCbs && project?.contractType !== 'COST_PLUS'
+            ? 1
+            : getMultipliers(m.itemCode, m.itemType, m.independentCoefficient, {
+                isUnbudgetedBasePriceListItem: isRowUnbudgetedBase(m),
+              }).total || 1;
         const effQty = Number(m.partialTotal || 0);
         const cQty = m.contractorTotal !== undefined ? Number(m.contractorTotal) : effQty;
         const consQty = m.consultantTotal !== undefined ? Number(m.consultantTotal) : cQty;
@@ -844,13 +846,42 @@ export const computeStatementWorkspace = (
       snap && Number.isFinite(snap.cumulativeGross),
     );
 
+    const priorActiveForCustom = projStmtsActiveChain.filter(
+      (s) => s.id !== stmt.id && compareStatementsSequence(s, stmt) < 0,
+    );
+
+    const isCostPlusProj = project?.contractType === 'COST_PLUS';
+    let prevFixedMonthlyFee = 0;
+    let periodFixedMonthlyFee = 0;
+    if (isCostPlusProj && !isFromFinancialSnapshot) {
+      periodFixedMonthlyFee = computeCostPlusFixedMonthlyFeeForStatement(
+        project,
+        stmt,
+        currT.totalCoeff - prevT.totalCoeff !== 0 ||
+          (Array.isArray(stmt.selectedMinuteIds) && stmt.selectedMinuteIds.length > 0),
+      );
+      priorActiveForCustom.forEach((ps) => {
+        const psSt = String(ps.status || '').toUpperCase();
+        if (psSt !== 'DRAFT' && psSt !== 'REJECTED') {
+          prevFixedMonthlyFee += computeCostPlusFixedMonthlyFeeForStatement(
+            project,
+            ps,
+            Number(ps.periodAmount ?? ps.cumulativeAmount ?? 0) !== 0 ||
+              (Array.isArray(ps.selectedMinuteIds) && ps.selectedMinuteIds.length > 0),
+          );
+        }
+      });
+    }
+
     // NO Math.max(0, ...) clamping: preserve true positive or negative period corrections!
     const previousRaw = isFromFinancialSnapshot ? snap!.previousRaw : prevT.totalRaw;
     const cumulativeRaw = isFromFinancialSnapshot ? snap!.cumulativeRaw : currT.totalRaw;
     const periodRaw = isFromFinancialSnapshot ? snap!.periodRaw : cumulativeRaw - previousRaw;
 
-    const previousCoeff = isFromFinancialSnapshot ? snap!.previousGross : prevT.totalCoeff;
-    const cumulativeCoeff = isFromFinancialSnapshot ? snap!.cumulativeGross : currT.totalCoeff;
+    const previousCoeff = isFromFinancialSnapshot ? snap!.previousGross : prevT.totalCoeff + prevFixedMonthlyFee;
+    const cumulativeCoeff = isFromFinancialSnapshot
+      ? snap!.cumulativeGross
+      : currT.totalCoeff + prevFixedMonthlyFee + periodFixedMonthlyFee;
     const periodCoeff = isFromFinancialSnapshot ? snap!.periodGross : cumulativeCoeff - previousCoeff;
 
     const contractor = isFromFinancialSnapshot
@@ -875,9 +906,6 @@ export const computeStatementWorkspace = (
           cumulative: currT.employerCoeff,
         };
 
-    const priorActiveForCustom = projStmtsActiveChain.filter(
-      (s) => s.id !== stmt.id && compareStatementsSequence(s, stmt) < 0,
-    );
     const prevCustomAgg = priorActiveForCustom.reduce(
       (acc, ps) => {
         const c = computeStatementCustomLines(ps);
@@ -889,12 +917,21 @@ export const computeStatementWorkspace = (
     );
     const currCustom = computeStatementCustomLines(stmt);
 
+    const prevMgmtFeeForStat = isCostPlusProj
+      ? Math.round(Math.max(0, previousCoeff - previousRaw))
+      : undefined;
+    const cumMgmtFeeForStat = isCostPlusProj
+      ? Math.round(Math.max(0, cumulativeCoeff - cumulativeRaw))
+      : undefined;
+
     const statutory = isFromFinancialSnapshot
       ? null
       : computeStatementStatutoryBreakdown({
           project,
           previousGross: previousCoeff,
           cumulativeGross: cumulativeCoeff,
+          previousManagementFee: prevMgmtFeeForStat,
+          cumulativeManagementFee: cumMgmtFeeForStat,
           statementType: stmt.statementType,
           applyStatutoryDeductions: stmt.applyStatutoryDeductions !== false,
           applyVat: stmt.applyVat !== false,
@@ -2291,6 +2328,7 @@ const renderWaterfallSettlementTable = (
       <div class="sub-note-bar" style="border-top:none; padding:6px 10px; font-weight:700;">
         مبلغ خالص قابل پرداخت دوره جاری به حروف: <span style="color:#0f172a; font-weight:800;">${escapeHtml(numberToPersianWords(bd.periodNetPayable, currency))}</span>
         ${!bd.applyDeductions ? ' <span style="color:#b45309;">(تنظیم‌شده در حالت بدون اعمال کسورات قانونی)</span>' : ''}
+        ${project?.contractType === 'COST_PLUS' && (project as any)?.costPlusTerms?.deductionsOnFeeOnly ? ' <span style="color:#0369a1;">(مبنای محاسبه کسورات قانونی و ارزش افزوده صرفاً حق‌الزحمه مدیریت پیمان)</span>' : ''}
         ${bd.isFromFinancialSnapshot ? ' <span style="color:#047857;">(استناد به مبالغ منجمدشده تایید نهایی)</span>' : ''}
       </div>
     </section>

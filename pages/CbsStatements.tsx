@@ -42,7 +42,8 @@ import {
   CheckSquare,
   ChevronLeft,
   FolderKanban,
-  Sparkles
+  Sparkles,
+  Package
 } from 'lucide-react';
 import { Project, WorkflowStatus, WorkflowAction, WorkflowEvent, Statement, DailyReport } from '../types';
 import { MOCK_PROJECTS } from '../constants';
@@ -58,7 +59,20 @@ import { formatUserDisplayFormal, resolveFullUserIdentity, formatSignatureDate }
 import { WorkflowHistoryParticipants, SignaturePreviewCard } from '../src/components/common/WorkflowIdentityBadges';
 import { ShamsiDatePicker } from '../components/ShamsiDatePicker';
 import { areDocsLockedForSender, escapeHtml } from '../services/officialReportTemplate';
-import { syncProjectMappingToCbsNodes } from '../utils/cbsSync';
+import {
+  extractCostPlusReimbursableMrsForStatement,
+  isMaterialDocApproved,
+  isMaterialDocRejected,
+  normalizeInvoiceRef,
+} from '../services/materialsInventoryEngine';
+import {
+  normalizeCbsCode,
+  resolveCostPlusNodeFeeInfo,
+  resolveEffectiveGmpCeiling,
+  syncProjectMappingToCbsNodes,
+} from '../utils/cbsSync';
+import { calculateShamsiDayDiff } from '../utils/dateUtils';
+import { normalizeShamsiDateForCompare } from '../services/financialCalculationEngine';
 import CbsStatementsOfficialPrintModal from '../src/components/technical-office/CbsStatementsOfficialPrintModal';
 import type { CbsStatementReportKind } from '../services/cbsReportTemplate';
 import { WorkflowCustodyBadge, WorkflowActionToolbar } from '../src/components/workflow/WorkflowCustodyBadge';
@@ -127,6 +141,11 @@ interface CbsStatement {
   previousAmount?: number;
   grossAmount?: number;
   cumulativeAmount?: number;
+  managementFeeAmount?: number;
+  prevManagementFeeAmount?: number;
+  cumulativeManagementFeeAmount?: number;
+  effectivePeriodGrossAmount?: number;
+  cumulativeEffectiveGrossAmount?: number;
   totalDeductions?: number;
   vatAmount?: number;
   netAmount?: number;
@@ -366,12 +385,16 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     window.addEventListener('storage', syncCrossRefs);
     window.addEventListener('focus', syncCrossRefs);
     window.addEventListener('hamyar-materials-extra-updated', syncCrossRefs);
+    window.addEventListener('mrs-updated', syncCrossRefs);
+    window.addEventListener('materials-updated', syncCrossRefs);
     window.addEventListener('qc-updated', syncCrossRefs);
     window.addEventListener('hse-records-updated', syncCrossRefs);
     return () => {
       window.removeEventListener('storage', syncCrossRefs);
       window.removeEventListener('focus', syncCrossRefs);
       window.removeEventListener('hamyar-materials-extra-updated', syncCrossRefs);
+      window.removeEventListener('mrs-updated', syncCrossRefs);
+      window.removeEventListener('materials-updated', syncCrossRefs);
       window.removeEventListener('qc-updated', syncCrossRefs);
       window.removeEventListener('hse-records-updated', syncCrossRefs);
     };
@@ -575,26 +598,36 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
   }, [selectedProjectId, currentProject]);
   
   const projectNodes = useMemo<CbsNode[]>(() => {
-    const wbsMap = new Map<string, any>();
-    (currentProject?.wbsScheduleMapping || []).forEach(w => {
-      if (w.cbsCode) wbsMap.set(String(w.cbsCode).trim(), w);
+    const mappingByCode = new Map<string, any>();
+    ((currentProject as any)?.cbsMapping || []).forEach((m: any) => {
+      const k = normalizeCbsCode(m?.cbsCode || m?.wbsCode);
+      if (k && !mappingByCode.has(k)) mappingByCode.set(k, m);
     });
-    const defaultFee = Number(
-      (currentProject as any)?.costPlusTerms?.baseManagementFeePercent ??
-      (currentProject as any)?.costPlusTerms?.managementFeePercent ??
-      12
-    );
+    (currentProject?.wbsScheduleMapping || []).forEach((w: any) => {
+      const k = normalizeCbsCode(w?.cbsCode || w?.wbsCode);
+      if (k && !mappingByCode.has(k)) mappingByCode.set(k, w);
+    });
+    const isCostPlusContract = currentProject?.contractType === 'COST_PLUS';
 
     return nodes
       .filter(n => String(n.projectId) === String(selectedProjectId))
       .map(n => {
-        const wbs = wbsMap.get(String(n.code || '').trim());
+        const mapRow = mappingByCode.get(normalizeCbsCode(n.code));
+        const isFeeExempt = Boolean((n as any).isFeeExempt || mapRow?.isFeeExempt);
+        const costCategory = (n as any).costCategory || mapRow?.costCategory;
+        const resolvedFeePct = isCostPlusContract
+          ? resolveCostPlusNodeFeeInfo(
+              { ...n, isFeeExempt, costCategory },
+              currentProject,
+              mapRow,
+            ).feePercent
+          : 0;
         return {
           ...n,
-          milestoneCondition: n.milestoneCondition || wbs?.milestoneCondition || (currentProject?.contractType === 'LUMP_SUM' ? 'تحویل و تایید صورت‌جلسه انجام مرحله' : ''),
-          costPlusFeePercent: n.costPlusFeePercent !== undefined
-            ? Number(n.costPlusFeePercent)
-            : (wbs?.costPlusFeePercent !== undefined ? Number(wbs.costPlusFeePercent) : defaultFee)
+          isFeeExempt,
+          costCategory,
+          milestoneCondition: n.milestoneCondition || mapRow?.milestoneCondition || (currentProject?.contractType === 'LUMP_SUM' ? 'تحویل و تایید صورت‌جلسه انجام مرحله' : ''),
+          costPlusFeePercent: resolvedFeePct,
         };
       })
       .sort((a, b) => (a.code || '').localeCompare(b.code || '', undefined, { numeric: true, sensitivity: 'base' }));
@@ -835,7 +868,88 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     return calcMap;
   }, [projectNodes]);
 
-  // Comprehensive Metrics Calculation (Real-time and Historical) using rolled-up budgets
+  // C5: Contract-aware cumulative ceiling per leaf (Cost-Plus allows overruns up to 500% bounded by GMP on total; Lump-Sum/CBS allows +25% variations)
+  const maxCumPctPerNode = currentProject?.contractType === 'COST_PLUS' ? 500 : 125;
+
+  // C3: Single authoritative direct-cost budget map (normalizing Cost-Plus FEE_INCLUSIVE / directCostAmount / legacy fee-inclusive trees)
+  const effectiveDirectBudgets = useMemo<Record<string, number>>(() => {
+    const map: Record<string, number> = {};
+    if (projectNodes.length === 0) return map;
+
+    const isCostPlusProj = currentProject?.contractType === 'COST_PLUS';
+    const leafNodesOnly = projectNodes.filter(n => !projectNodes.some(c => c.parentId === n.id));
+    const rawLeafBudgetSum = leafNodesOnly.reduce(
+      (s, n) => s + (cbsCalculatedValues[n.id]?.budget ?? Number(n.budget || 0)),
+      0
+    );
+    const isLegacyFeeInclusiveNodes = Boolean(
+      isCostPlusProj &&
+      leafNodesOnly.length > 0 &&
+      leafNodesOnly.every((n: any) => !n.costPlusBudgetMode && n.directCostAmount === undefined) &&
+      Number(currentProject?.baseBudget || 0) > 0 &&
+      Number(currentProject?.initialBudget || 0) > Number(currentProject?.baseBudget || 0) &&
+      Math.abs(rawLeafBudgetSum - Number(currentProject?.initialBudget || 0)) <=
+        Math.max(1000, Number(currentProject?.initialBudget || 0) * 0.005)
+    );
+
+    const resolveNodeDirect = (nodeId: string, visited = new Set<string>()): number => {
+      if (map[nodeId] !== undefined) return map[nodeId];
+      if (visited.has(nodeId)) return 0;
+      visited.add(nodeId);
+
+      const node = projectNodes.find(n => n.id === nodeId);
+      if (!node) return 0;
+
+      const children = projectNodes.filter(c => c.parentId === nodeId);
+      if (children.length === 0) {
+        const rawEffBgt = cbsCalculatedValues[node.id]?.budget ?? Number(node.budget || 0);
+        if (!isCostPlusProj) {
+          map[nodeId] = rawEffBgt;
+          return rawEffBgt;
+        }
+        const nodeFeePct = resolveCostPlusNodeFeeInfo(node, currentProject).feePercent;
+        const directBgt =
+          (node as any).directCostAmount !== undefined && Number.isFinite(Number((node as any).directCostAmount))
+            ? Math.max(0, Number((node as any).directCostAmount))
+            : ((node as any).costPlusBudgetMode === 'FEE_INCLUSIVE' || isLegacyFeeInclusiveNodes) && nodeFeePct > 0
+              ? Math.round(rawEffBgt / (1 + nodeFeePct / 100))
+              : rawEffBgt;
+        map[nodeId] = directBgt;
+        return directBgt;
+      }
+
+      const childSum = children.reduce((sum, ch) => sum + resolveNodeDirect(ch.id, new Set(visited)), 0);
+      const fallback = cbsCalculatedValues[node.id]?.budget ?? Number(node.budget || 0);
+      const val = childSum > 0 ? childSum : fallback;
+      map[nodeId] = val;
+      return val;
+    };
+
+    projectNodes.forEach(n => resolveNodeDirect(n.id));
+    return map;
+  }, [projectNodes, cbsCalculatedValues, currentProject]);
+
+  // C3: Single authoritative FIXED_FEE_PLUS_PERCENT pro-rata monthly fee calculator (supports startDate/endDate & periodStartDate/periodEndDate)
+  const computeFixedMonthlyFeeForStmt = useCallback((st: any, hasActivity: boolean): number => {
+    if (currentProject?.contractType !== 'COST_PLUS') return 0;
+    const cpTerms: any = (currentProject as any)?.costPlusTerms || {};
+    if (cpTerms.feeModel !== 'FIXED_FEE_PLUS_PERCENT') return 0;
+    const monthlyFee = Math.max(0, Number(cpTerms.fixedMonthlyFeeAmount || 0));
+    if (monthlyFee <= 0) return 0;
+
+    const sStart = String(st?.startDate || st?.periodStartDate || st?.periodStart || '').trim();
+    const sEnd = String(st?.endDate || st?.periodEndDate || st?.periodEnd || '').trim();
+    if (sStart && sEnd) {
+      const days = calculateShamsiDayDiff(sStart, sEnd);
+      if (Number.isFinite(days) && days > 0) {
+        const months = Math.min(60, days / 30);
+        return Math.round(monthlyFee * months);
+      }
+    }
+    return hasActivity ? Math.round(monthlyFee) : 0;
+  }, [currentProject]);
+
+  // Comprehensive Metrics Calculation (Real-time and Historical) using rolled-up direct budgets
   const nodeMetrics = useMemo(() => {
     if (!activeStatement || projectNodes.length === 0) return {};
 
@@ -913,7 +1027,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         empQ: 0
       };
 
-      const effNodeBudget = cbsCalculatedValues[node.id]?.budget ?? Number(node.budget || 0);
+      const effNodeBudget = effectiveDirectBudgets[node.id] ?? cbsCalculatedValues[node.id]?.budget ?? Number(node.budget || 0);
       const children = projectNodes.filter(n => n.parentId === nodeId);
       let prev = 0;
       let last = 0;
@@ -936,7 +1050,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
             prevQty += (v.currentQuantity || 0);
           }
         });
-        prev = Math.min(100, Math.max(0, prev));
+        prev = Math.min(maxCumPctPerNode, Math.max(0, prev));
         
         // Value from immediately preceding statement (for Last Period column)
         if (lastStatement) {
@@ -969,7 +1083,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
 
         children.forEach(child => {
           const res = calculate(child.id);
-          const childBgt = cbsCalculatedValues[child.id]?.budget ?? Number(child.budget || 0);
+          const childBgt = effectiveDirectBudgets[child.id] ?? cbsCalculatedValues[child.id]?.budget ?? Number(child.budget || 0);
           totalPrevVal += (res.prev / 100) * childBgt;
           totalLastVal += (res.last / 100) * childBgt;
           totalCurrVal += (res.curr / 100) * childBgt;
@@ -1009,7 +1123,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         currQty = nodeCurrQty;
       }
 
-      const totalCum = Math.min(100, prev + curr);
+      const totalCum = Math.min(maxCumPctPerNode, Math.max(0, prev + curr));
       const prevVal = Math.round((prev / 100) * effNodeBudget);
       const currVal = Math.round((curr / 100) * effNodeBudget);
       const cumVal = Math.round((totalCum / 100) * effNodeBudget);
@@ -1027,13 +1141,13 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         prevCumulativeQuantity: prevQty,
         totalCumulativeQuantity: prevQty + currQty,
         contractorPercent: contP,
-        contractorCumulativePercent: Math.min(100, prev + contP),
+        contractorCumulativePercent: Math.min(maxCumPctPerNode, Math.max(0, prev + contP)),
         contractorQuantity: contQ,
         consultantPercent: consP,
-        consultantCumulativePercent: Math.min(100, prev + consP),
+        consultantCumulativePercent: Math.min(maxCumPctPerNode, Math.max(0, prev + consP)),
         consultantQuantity: consQ,
         employerPercent: empP,
-        employerCumulativePercent: Math.min(100, prev + empP),
+        employerCumulativePercent: Math.min(maxCumPctPerNode, Math.max(0, prev + empP)),
         employerQuantity: empQ,
         contractorValue: Math.round((contP / 100) * effNodeBudget),
         consultantValue: Math.round((consP / 100) * effNodeBudget),
@@ -1059,7 +1173,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     rootNodes.forEach(rn => calculate(rn.id));
 
     return metrics;
-  }, [activeStatement, projectStatements, projectNodes, cbsCalculatedValues]);
+  }, [activeStatement, projectStatements, projectNodes, cbsCalculatedValues, effectiveDirectBudgets, maxCumPctPerNode]);
 
   // Helper to calculate statutory deductions for any gross amount based on currentProject financial settings
   const computeContractDeductions = useCallback((
@@ -1074,10 +1188,13 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
 
     const isCostPlus = currentProject?.contractType === 'COST_PLUS';
     const managementFeePercent = isCostPlus
-      ? Number(
-          (currentProject as any)?.costPlusTerms?.baseManagementFeePercent ??
-          (currentProject as any)?.costPlusTerms?.managementFeePercent ??
-          12
+      ? Math.max(
+          0,
+          Number(
+            (currentProject as any)?.costPlusTerms?.baseManagementFeePercent ??
+            (currentProject as any)?.costPlusTerms?.managementFeePercent ??
+            0
+          )
         )
       : 0;
 
@@ -1092,6 +1209,11 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     const effectivePeriodGross = periodGross + managementFeeAmount;
     const effectivePrevGross = prevGross + prevManagementFeeAmount;
     const cumulativeGross = effectivePrevGross + effectivePeriodGross;
+
+    const deductionsOnFeeOnly = Boolean(isCostPlus && (currentProject as any)?.costPlusTerms?.deductionsOnFeeOnly);
+    const dedBasisPeriod = deductionsOnFeeOnly ? managementFeeAmount : effectivePeriodGross;
+    const dedBasisPrev = deductionsOnFeeOnly ? prevManagementFeeAmount : effectivePrevGross;
+    const dedBasisCum = dedBasisPrev + dedBasisPeriod;
 
     const retentionPct = currentProject?.goodPerformanceRetentionPercent !== undefined
       ? Number(currentProject.goodPerformanceRetentionPercent)
@@ -1109,24 +1231,24 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       Math.round(((currentProject?.initialBudget || 0) * Number(currentProject?.advancePaymentPercent || 0)) / 100)
     );
 
-    const rawPrevAdvance = applyDedFlag ? Math.round((effectivePrevGross * advanceDedPct) / 100) : 0;
-    const rawCumAdvance = applyDedFlag ? Math.round((cumulativeGross * advanceDedPct) / 100) : 0;
+    const rawPrevAdvance = applyDedFlag ? Math.round((dedBasisPrev * advanceDedPct) / 100) : 0;
+    const rawCumAdvance = applyDedFlag ? Math.round((dedBasisCum * advanceDedPct) / 100) : 0;
     const cappedPrevAdvance = totalAdvanceGranted > 0 ? Math.min(totalAdvanceGranted, rawPrevAdvance) : rawPrevAdvance;
     const cumAdvanceAmortization = totalAdvanceGranted > 0 ? Math.min(totalAdvanceGranted, rawCumAdvance) : rawCumAdvance;
     const advanceDedAmount = applyDedFlag ? Math.max(0, cumAdvanceAmortization - cappedPrevAdvance) : 0;
 
-    const retentionAmount = applyDedFlag ? Math.round((effectivePeriodGross * retentionPct) / 100) : 0;
-    const insuranceAmount = applyDedFlag ? Math.round((effectivePeriodGross * insurancePct) / 100) : 0;
-    const taxAmount = applyDedFlag ? Math.round((effectivePeriodGross * taxPct) / 100) : 0;
+    const retentionAmount = applyDedFlag ? Math.round((dedBasisPeriod * retentionPct) / 100) : 0;
+    const insuranceAmount = applyDedFlag ? Math.round((dedBasisPeriod * insurancePct) / 100) : 0;
+    const taxAmount = applyDedFlag ? Math.round((dedBasisPeriod * taxPct) / 100) : 0;
     const totalDeductions = retentionAmount + insuranceAmount + taxAmount + advanceDedAmount;
-    const vatAmount = applyVatFlag ? Math.round((effectivePeriodGross * vatPct) / 100) : 0;
+    const vatAmount = applyVatFlag ? Math.round((dedBasisPeriod * vatPct) / 100) : 0;
     const netPayable = Math.round(effectivePeriodGross - totalDeductions + vatAmount);
 
-    const cumPerformanceBond = applyDedFlag ? Math.round((cumulativeGross * retentionPct) / 100) : 0;
-    const cumInsurance = applyDedFlag ? Math.round((cumulativeGross * insurancePct) / 100) : 0;
-    const cumWithholdingTax = applyDedFlag ? Math.round((cumulativeGross * taxPct) / 100) : 0;
+    const cumPerformanceBond = applyDedFlag ? Math.round((dedBasisCum * retentionPct) / 100) : 0;
+    const cumInsurance = applyDedFlag ? Math.round((dedBasisCum * insurancePct) / 100) : 0;
+    const cumWithholdingTax = applyDedFlag ? Math.round((dedBasisCum * taxPct) / 100) : 0;
     const cumTotalDeductions = cumPerformanceBond + cumInsurance + cumWithholdingTax + cumAdvanceAmortization;
-    const cumVatAmount = applyVatFlag ? Math.round((cumulativeGross * vatPct) / 100) : 0;
+    const cumVatAmount = applyVatFlag ? Math.round((dedBasisCum * vatPct) / 100) : 0;
     const cumNetPayable = Math.round(cumulativeGross - cumTotalDeductions + cumVatAmount);
 
     const totalAdvanceGrantedVal = Number(totalAdvanceGranted || 0);
@@ -1187,30 +1309,34 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     let currentTotal = 0;
     let weightedProgress = 0;
     let periodFeeSum = 0;
-    const defaultBaseFeePct = Number(
-      (currentProject as any)?.costPlusTerms?.baseManagementFeePercent ??
-      (currentProject as any)?.costPlusTerms?.managementFeePercent ??
-      12
-    );
+    const isCostPlusProj = currentProject?.contractType === 'COST_PLUS';
 
     statement.values.forEach(v => {
       const node = projectNodes.find(n => n.id === v.cbsId);
       if (node) {
         const isLeaf = !projectNodes.some(child => child.parentId === node.id);
         if (isLeaf) {
-          const effBgt = cbsCalculatedValues[node.id]?.budget ?? Number(node.budget || 0);
+          const effBgt = effectiveDirectBudgets[node.id] ?? cbsCalculatedValues[node.id]?.budget ?? Number(node.budget || 0);
           const effW = cbsCalculatedValues[node.id]?.weightPercent ?? Number(node.weightPercent || 0);
           const val = ((v.currentProgressPercent || 0) / 100) * effBgt;
-          const nodeFeePct = node.costPlusFeePercent !== undefined ? Number(node.costPlusFeePercent) : defaultBaseFeePct;
+          const nodeFeePct = isCostPlusProj
+            ? resolveCostPlusNodeFeeInfo(node, currentProject).feePercent
+            : 0;
           currentTotal += val;
-          periodFeeSum += (val * nodeFeePct) / 100;
+          if (isCostPlusProj) {
+            periodFeeSum += (val * nodeFeePct) / 100;
+          }
           weightedProgress += ((v.currentProgressPercent || 0) * effW) / 100;
         }
       }
     });
 
+    if (isCostPlusProj) {
+      periodFeeSum += computeFixedMonthlyFeeForStmt(statement, currentTotal !== 0);
+    }
+
     return { currentTotal: Math.round(currentTotal), weightedProgress, periodFeeSum };
-  }, [projectNodes, cbsCalculatedValues, currentProject]);
+  }, [projectNodes, cbsCalculatedValues, effectiveDirectBudgets, currentProject, computeFixedMonthlyFeeForStmt]);
 
   // Stats for the active statement (Details Tab) including previous, cumulative, and statutory deductions
   const stats = useMemo(() => {
@@ -1247,11 +1373,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     let completedMilestonesCount = 0;
     let totalLeafCount = 0;
 
-    const defaultBaseFeePct = Number(
-      (currentProject as any)?.costPlusTerms?.baseManagementFeePercent ??
-      (currentProject as any)?.costPlusTerms?.managementFeePercent ??
-      12
-    );
+    const isCostPlusProj = currentProject?.contractType === 'COST_PLUS';
 
     projectNodes.forEach(node => {
       const isLeaf = !projectNodes.some(n => n.parentId === node.id);
@@ -1259,7 +1381,9 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         totalLeafCount += 1;
         const m = nodeMetrics[node.id];
         const effW = cbsCalculatedValues[node.id]?.weightPercent ?? Number(node.weightPercent || 0);
-        const nodeFeePct = node.costPlusFeePercent !== undefined ? Number(node.costPlusFeePercent) : defaultBaseFeePct;
+        const nodeFeePct = isCostPlusProj
+          ? resolveCostPlusNodeFeeInfo(node, currentProject).feePercent
+          : 0;
         if (m) {
           previousTotal += m.prevCumulativeValue || 0;
           previousWeightedProgress += ((m.prevCumulativePercent || 0) * effW) / 100;
@@ -1272,8 +1396,10 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
           employerTotal += m.employerValue || 0;
           employerProgress += ((m.employerPercent || 0) * effW) / 100;
 
-          periodFeeSum += ((m.currentPeriodValue || 0) * nodeFeePct) / 100;
-          prevFeeSum += ((m.prevCumulativeValue || 0) * nodeFeePct) / 100;
+          if (isCostPlusProj) {
+            periodFeeSum += ((m.currentPeriodValue || 0) * nodeFeePct) / 100;
+            prevFeeSum += ((m.prevCumulativeValue || 0) * nodeFeePct) / 100;
+          }
           if ((m.totalCumulativePercent || 0) >= 99.9) {
             completedMilestonesCount += 1;
           }
@@ -1281,8 +1407,27 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       }
     });
 
+    if (isCostPlusProj) {
+      periodFeeSum += computeFixedMonthlyFeeForStmt(activeStatement, currentTotal !== 0);
+      const activeNum = parsePersianInt(activeStatement.number) || 1;
+      projectStatements.forEach(ps => {
+        const stUp = String(ps.status || '').toUpperCase();
+        if (
+          ps.id !== activeStatement.id &&
+          parsePersianInt(ps.number) < activeNum &&
+          stUp !== WorkflowStatus.DRAFT &&
+          stUp !== 'DRAFT' &&
+          stUp !== WorkflowStatus.REJECTED &&
+          stUp !== 'REJECTED'
+        ) {
+          const psHasAct = (ps.values || []).some(v => Number(v.currentProgressPercent || 0) !== 0);
+          prevFeeSum += computeFixedMonthlyFeeForStmt(ps, psHasAct);
+        }
+      });
+    }
+
     const cumulativeTotal = previousTotal + currentTotal;
-    const cumulativeProgress = Math.min(100, previousWeightedProgress + totalWeightedProgress);
+    const cumulativeProgress = Math.max(0, previousWeightedProgress + totalWeightedProgress);
 
     return {
       previousTotal: Math.round(previousTotal),
@@ -1304,7 +1449,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         applyVat: activeStatement.applyVat !== false,
       })
     };
-  }, [nodeMetrics, projectNodes, activeStatement, cbsCalculatedValues, computeContractDeductions, currentProject, stmtShowDeductions]);
+  }, [nodeMetrics, projectNodes, projectStatements, activeStatement, cbsCalculatedValues, computeContractDeductions, computeFixedMonthlyFeeForStmt, currentProject, stmtShowDeductions]);
 
   // Rich Financial Cover Sheet, Multi-Party Totals, Root Section Breakdown & Active Leaf Items per Statement
   const getCbsStmtFinancialBreakdown = useCallback((statement: CbsStatement, respectGlobalToggle = true) => {
@@ -1320,12 +1465,6 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         st !== 'REJECTED'
       );
     });
-
-    const defaultBaseFeePct = Number(
-      (currentProject as any)?.costPlusTerms?.baseManagementFeePercent ??
-      (currentProject as any)?.costPlusTerms?.managementFeePercent ??
-      12
-    );
 
     let prevGross = 0;
     let periodGross = 0;
@@ -1349,24 +1488,30 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       milestoneNote?: string;
     }>();
 
+    const isCostPlusProj = currentProject?.contractType === 'COST_PLUS';
+    const resolveLeafFeePct = (node: any): number => {
+      if (!isCostPlusProj) return 0;
+      return resolveCostPlusNodeFeeInfo(node, currentProject).feePercent;
+    };
+
     projectNodes.forEach(node => {
       const isLeaf = !projectNodes.some(c => c.parentId === node.id);
       if (!isLeaf) return;
 
-      const effBgt = cbsCalculatedValues[node.id]?.budget ?? Number(node.budget || 0);
+      const effBgt = effectiveDirectBudgets[node.id] ?? cbsCalculatedValues[node.id]?.budget ?? Number(node.budget || 0);
       const effW = cbsCalculatedValues[node.id]?.weightPercent ?? Number(node.weightPercent || 0);
-      const nodeFeePct = node.costPlusFeePercent !== undefined ? Number(node.costPlusFeePercent) : defaultBaseFeePct;
+      const nodeFeePct = resolveLeafFeePct(node);
 
       let nPrevPct = 0;
       prevStmts.forEach(ps => {
         const pv = ps.values.find(v => v.cbsId === node.id);
         if (pv) nPrevPct += Number(pv.currentProgressPercent || 0);
       });
-      nPrevPct = Math.min(100, Math.max(0, nPrevPct));
+      nPrevPct = Math.min(maxCumPctPerNode, Math.max(0, nPrevPct));
 
       const sv = statement.values.find(v => v.cbsId === node.id);
       const nCurrPct = sv ? Number(sv.currentProgressPercent || 0) : 0;
-      const nCumPct = Math.min(100, nPrevPct + nCurrPct);
+      const nCumPct = Math.min(maxCumPctPerNode, Math.max(0, nPrevPct + nCurrPct));
 
       const nContPct = sv?.contractorProgressPercent !== undefined ? Number(sv.contractorProgressPercent) : nCurrPct;
       const nConsPct = sv?.consultantProgressPercent !== undefined ? Number(sv.consultantProgressPercent) : nContPct;
@@ -1378,8 +1523,10 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
 
       prevGross += nPrevVal;
       periodGross += nCurrVal;
-      prevFeeSum += (nPrevVal * nodeFeePct) / 100;
-      periodFeeSum += (nCurrVal * nodeFeePct) / 100;
+      if (isCostPlusProj) {
+        prevFeeSum += (nPrevVal * nodeFeePct) / 100;
+        periodFeeSum += (nCurrVal * nodeFeePct) / 100;
+      }
       prevWeightedProg += (nPrevPct * effW) / 100;
       periodWeightedProg += (nCurrPct * effW) / 100;
 
@@ -1399,6 +1546,14 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         milestoneNote: sv?.milestoneNote,
       });
     });
+
+    if (isCostPlusProj) {
+      periodFeeSum += computeFixedMonthlyFeeForStmt(statement, periodGross !== 0);
+      prevStmts.forEach((ps) => {
+        const psHasAct = (ps.values || []).some((v) => Number(v.currentProgressPercent || 0) !== 0);
+        prevFeeSum += computeFixedMonthlyFeeForStmt(ps, psHasAct);
+      });
+    }
 
     const applyDed = (respectGlobalToggle ? stmtShowDeductions : true) && statement.applyStatutoryDeductions !== false;
     const applyVat = statement.applyVat !== false;
@@ -1433,7 +1588,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     const outCumProgPct =
       hasValidSnap && Number.isFinite(Number(snap.cumulativeProgressPercent))
         ? Number(snap.cumulativeProgressPercent)
-        : Math.min(100, prevWeightedProg + periodWeightedProg);
+        : Math.max(0, prevWeightedProg + periodWeightedProg);
 
     const deductions = hasValidSnap
       ? (() => {
@@ -1482,6 +1637,16 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
           const rVat = snap.rates?.vatPercent ?? baseDeductions.vatPercent;
           const rMgmt = snap.rates?.managementFeePercent ?? baseDeductions.managementFeePercent;
 
+          const snapPrevMgmtFee = Number.isFinite(Number(snap.prevManagementFeeAmount))
+            ? Math.round(Number(snap.prevManagementFeeAmount))
+            : baseDeductions.prevManagementFeeAmount;
+          const snapCumMgmtFee = Number.isFinite(Number(snap.cumulativeManagementFeeAmount))
+            ? Math.round(Number(snap.cumulativeManagementFeeAmount))
+            : snapPrevMgmtFee + snapMgmtFee;
+          const snapCumEffGross = Number.isFinite(Number(snap.cumulativeEffectiveGrossAmount))
+            ? Math.round(Number(snap.cumulativeEffectiveGrossAmount))
+            : baseDeductions.effectivePrevGross + snapEffPeriodGross;
+
           return {
             ...baseDeductions,
             applyDed: snap.applyStatutoryDeductions !== undefined ? Boolean(snap.applyStatutoryDeductions) : baseDeductions.applyDed,
@@ -1489,11 +1654,12 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
             totalDedPct: rPerf + rIns + rTax + rAdv,
             managementFeePercent: rMgmt,
             managementFeeAmount: snapMgmtFee,
-            cumManagementFeeAmount: baseDeductions.prevManagementFeeAmount + snapMgmtFee,
+            prevManagementFeeAmount: snapPrevMgmtFee,
+            cumManagementFeeAmount: snapCumMgmtFee,
             effectivePeriodGross: snapEffPeriodGross,
             previousGross: outPrevGross,
             periodGross: outPeriodGross,
-            cumulativeGross: baseDeductions.effectivePrevGross + snapEffPeriodGross,
+            cumulativeGross: snapCumEffGross,
             retentionPct: rPerf,
             insurancePct: rIns,
             taxPct: rTax,
@@ -1540,7 +1706,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     const rootChapters = projectNodes
       .filter(n => !n.parentId)
       .map(root => {
-        const effRootBudget = cbsCalculatedValues[root.id]?.budget ?? Number(root.budget || 0);
+        const effRootBudget = effectiveDirectBudgets[root.id] ?? cbsCalculatedValues[root.id]?.budget ?? Number(root.budget || 0);
         const effRootWeight = cbsCalculatedValues[root.id]?.weightPercent ?? Number(root.weightPercent || 0);
         const leafIds = collectLeafIds(root.id);
         let rootPrev = 0;
@@ -1551,7 +1717,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
           if (st) {
             rootPrev += st.prevVal;
             rootCurr += st.currVal;
-            if (st.currPct > 0) activeLeafCount += 1;
+            if (st.currPct !== 0) activeLeafCount += 1;
           }
         });
         const rootCum = rootPrev + rootCurr;
@@ -1567,16 +1733,16 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
           periodAmount: Math.round(rootCurr),
           cumulativeAmount: Math.round(rootCum),
           periodPct: effRootBudget > 0 ? (rootCurr / effRootBudget) * 100 : 0,
-          cumulativePct: effRootBudget > 0 ? Math.min(100, (rootCum / effRootBudget) * 100) : 0,
+          cumulativePct: effRootBudget > 0 ? Math.max(0, (rootCum / effRootBudget) * 100) : 0,
         };
       });
 
-    // Active Leaf Items in this Period
+    // Active Leaf Items in this Period (including negative rectification items)
     const activeLeafItems = projectNodes
       .filter(node => !projectNodes.some(c => c.parentId === node.id))
       .map(node => {
         const st = leafPerNodeStats.get(node.id);
-        if (!st || st.currPct <= 0) return null;
+        if (!st || st.currPct === 0) return null;
         return {
           id: node.id,
           code: node.code,
@@ -1612,7 +1778,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       rootChapters,
       activeLeafItems,
     };
-  }, [projectStatements, currentProject, projectNodes, cbsCalculatedValues, computeContractDeductions, stmtShowDeductions]);
+  }, [projectStatements, currentProject, projectNodes, cbsCalculatedValues, effectiveDirectBudgets, maxCumPctPerNode, computeFixedMonthlyFeeForStmt, computeContractDeductions, stmtShowDeductions]);
 
   // Real-time summary statistics for the history section (strictly excluding DRAFT & REJECTED; certified preferred)
   const historyStats = useMemo(() => {
@@ -1822,10 +1988,51 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
   }, [activeStatement, qcGateMap]);
 
   // Cost-Plus MRS Invoiced Vouchers & Ceiling / Revolving Fund metrics
+  const costPlusClaimedInvoiceMap = useMemo<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    if (currentProject?.contractType !== 'COST_PLUS') return map;
+    const activeId = String(activeStatement?.id || '').trim();
+    projectStatements.forEach((st) => {
+      if (!st || (st as any).isArchived) return;
+      if (activeId && String(st.id).trim() === activeId) return;
+      const statusUpper = String(st.status || '').trim().toUpperCase();
+      if (statusUpper === WorkflowStatus.REJECTED || statusUpper === 'REJECTED') return;
+      (st.values || []).forEach((v) => {
+        if (Math.abs(Number(v.currentProgressPercent || 0)) <= 0.0001) return;
+        const rawRef = String(v.invoiceReference || '').trim();
+        if (!rawRef) return;
+        rawRef
+          .split(/[,،;|\n]+/)
+          .map((tok) => normalizeInvoiceRef(tok))
+          .filter(Boolean)
+          .forEach((normTok) => {
+            if (!map[normTok]) {
+              map[normTok] = String(st.number || st.id);
+            }
+          });
+      });
+    });
+    return map;
+  }, [currentProject?.contractType, projectStatements, activeStatement?.id]);
+
   const costPlusVouchers = useMemo(() => {
+    const activeId = String(activeStatement?.id || '').trim();
     return mrsRecords
-      .filter((m: any) => String(m.projectId) === String(selectedProjectId))
+      .filter((m: any) => m && !m.isArchived && String(m.projectId) === String(selectedProjectId))
+      .filter((m: any) => isMaterialDocApproved(m) && !isMaterialDocRejected(m))
+      .filter((m: any) => m.supplySource !== 'EMPLOYER_FREE_ISSUE')
+      .filter((m: any) => {
+        const qc = String(m.qcStatus || '').toUpperCase();
+        return qc !== 'REJECTED' && qc !== 'PENDING_LAB';
+      })
       .filter((m: any) => m.hasInvoiceVoucher || m.invoiceNumber)
+      .filter((m: any) => {
+        const linked = String(m.linkedStatementId || '').trim();
+        if (linked && (!activeId || linked !== activeId)) return false;
+        const normRef = normalizeInvoiceRef(m.invoiceNumber || m.serialNumber || m.id);
+        if (normRef && costPlusClaimedInvoiceMap[normRef]) return false;
+        return true;
+      })
       .map((m: any) => {
         const ref = m.invoiceNumber || m.serialNumber || m.id;
         const vendor = m.supplierName ? ` — ${m.supplierName}` : '';
@@ -1835,23 +2042,56 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
           label: `${ref}${vendor}${amt}`,
         };
       });
-  }, [mrsRecords, selectedProjectId, activeCurrency]);
+  }, [mrsRecords, selectedProjectId, activeCurrency, activeStatement?.id, costPlusClaimedInvoiceMap]);
+
+  const costPlusUnbilledMrsSummary = useMemo(() => {
+    if (currentProject?.contractType !== 'COST_PLUS' || !selectedProjectId) return null;
+    const realActiveId =
+      activeStatement?.id && activeStatement.id !== 'TEMP_DRAFT' ? activeStatement.id : undefined;
+    return extractCostPlusReimbursableMrsForStatement({
+      projectId: selectedProjectId,
+      project: currentProject,
+      mrsList: mrsRecords,
+      cbsNodes: projectNodes,
+      alreadyClaimedInvoiceRefs: new Set(Object.keys(costPlusClaimedInvoiceMap)),
+      statementId: realActiveId,
+    });
+  }, [currentProject?.contractType, selectedProjectId, mrsRecords, projectNodes, costPlusClaimedInvoiceMap, activeStatement?.id]);
 
   const costPlusCeilingMetrics = useMemo(() => {
     const terms: any = (currentProject as any)?.costPlusTerms || {};
     const revolvingFund = Number(terms.revolvingFundAmount || 0);
-    const ceilingBudget = Number(terms.estimatedCeiling || terms.maxCostCeiling || currentProject?.initialBudget || historyStats.totalContract || 0);
+    const revolvingFundReplenishPercent = Number(terms.revolvingFundReplenishPercent ?? 70);
+    const effectiveGmp = resolveEffectiveGmpCeiling(currentProject);
+    const ceilingBudget =
+      effectiveGmp > 0
+        ? effectiveGmp
+        : Number(terms.estimatedCeiling || terms.maxCostCeiling || currentProject?.initialBudget || historyStats.totalContract || 0);
     const cumWithFee = summaryStats.deductions.cumulativeGross || 0;
     const consumedPct = ceilingBudget > 0 ? (cumWithFee / ceilingBudget) * 100 : 0;
+    const periodDirectCost = Math.max(0, Number(summaryStats.grossValueThisPeriod || 0));
+    const unbilledRevolvingMrsCost = Math.max(0, Number(costPlusUnbilledMrsSummary?.revolvingFundDirectCost || 0));
+    const unbilledEligibleMrsCount = Number(costPlusUnbilledMrsSummary?.eligibleCount || 0);
+    const effectiveRevolvingUsageCost = Math.max(periodDirectCost, unbilledRevolvingMrsCost);
+    const revolvingUsagePct = revolvingFund > 0 ? (effectiveRevolvingUsageCost / revolvingFund) * 100 : 0;
+    const needsRevolvingReplenishment =
+      revolvingFund > 0 && revolvingUsagePct >= revolvingFundReplenishPercent;
     return {
       revolvingFund,
+      revolvingFundReplenishPercent,
+      revolvingUsagePct,
+      unbilledRevolvingMrsCost,
+      unbilledEligibleMrsCount,
+      needsRevolvingReplenishment,
+      deductionsOnFeeOnly: Boolean(terms.deductionsOnFeeOnly),
       ceilingBudget,
+      hasGmpCeiling: effectiveGmp > 0,
       cumWithFee,
       consumedPct,
       isWarning90: consumedPct >= 90 && consumedPct <= 100,
       isOverCeiling: consumedPct > 100,
     };
-  }, [currentProject, historyStats.totalContract, summaryStats.deductions.cumulativeGross]);
+  }, [currentProject, historyStats.totalContract, summaryStats.deductions.cumulativeGross, summaryStats.grossValueThisPeriod, costPlusUnbilledMrsSummary]);
 
   const costPlusMissingVoucherCount = useMemo(() => {
     if (currentProject?.contractType !== 'COST_PLUS' || !activeStatement) return 0;
@@ -2152,6 +2392,8 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         Number.isFinite(Number(snap.periodNetPayable))
       );
 
+      const isCostPlusProj = currentProject?.contractType === 'COST_PLUS';
+
       if (hasFrozenSnap) {
         const snapGross = Math.round(Number(snap.periodGrossAmount));
         const snapPrev = Number.isFinite(Number(snap.previousGrossAmount))
@@ -2163,17 +2405,33 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         const snapDed = Math.round(Number(snap.periodTotalDeductions ?? snap.totalDeductions ?? st.totalDeductions ?? 0));
         const snapVat = Math.round(Number(snap.periodVat ?? snap.vatAmount ?? st.vatAmount ?? 0));
         const snapNet = Math.round(Number(snap.periodNetPayable));
-        const snapFee = Math.round(Number(snap.managementFeeAmount ?? 0));
+        const snapFee = isCostPlusProj ? Math.round(Number(snap.managementFeeAmount ?? 0)) : 0;
+        const snapPrevFee = isCostPlusProj
+          ? Number.isFinite(Number(snap.prevManagementFeeAmount))
+            ? Math.round(Number(snap.prevManagementFeeAmount))
+            : Math.round(runningFeeSum)
+          : 0;
+        const snapCumFee = isCostPlusProj
+          ? Number.isFinite(Number(snap.cumulativeManagementFeeAmount))
+            ? Math.round(Number(snap.cumulativeManagementFeeAmount))
+            : snapPrevFee + snapFee
+          : 0;
+        const snapEffPeriodGross = Number.isFinite(Number(snap.effectivePeriodGrossAmount))
+          ? Math.round(Number(snap.effectivePeriodGrossAmount))
+          : snapGross + snapFee;
+        const snapCumEffGross = Number.isFinite(Number(snap.cumulativeEffectiveGrossAmount))
+          ? Math.round(Number(snap.cumulativeEffectiveGrossAmount))
+          : snapCum + snapCumFee;
         const snapPeriodProg = Number.isFinite(Number(snap.periodProgressPercent))
           ? Number(snap.periodProgressPercent)
           : Number(st.periodProgressPercent || 0);
         const snapCumProg = Number.isFinite(Number(snap.cumulativeProgressPercent))
           ? Number(snap.cumulativeProgressPercent)
-          : Number(Math.min(100, runningProg + snapPeriodProg).toFixed(2));
+          : Number(Math.max(0, runningProg + snapPeriodProg).toFixed(2));
 
         if (isCountable) {
           runningGross += snapGross;
-          runningProg = Math.min(100, runningProg + snapPeriodProg);
+          runningProg = Math.max(0, runningProg + snapPeriodProg);
           runningFeeSum += snapFee;
         }
 
@@ -2181,6 +2439,11 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
           previousAmount: snapPrev,
           grossAmount: snapGross,
           cumulativeAmount: snapCum,
+          managementFeeAmount: snapFee,
+          prevManagementFeeAmount: snapPrevFee,
+          cumulativeManagementFeeAmount: snapCumFee,
+          effectivePeriodGrossAmount: snapEffPeriodGross,
+          cumulativeEffectiveGrossAmount: snapCumEffGross,
           totalDeductions: snapDed,
           vatAmount: snapVat,
           netAmount: snapNet,
@@ -2193,6 +2456,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
 
       const { currentTotal, weightedProgress, periodFeeSum } = getStatementStats(st);
       const prevAmt = runningGross;
+      const prevFeeAmt = runningFeeSum;
       const deds = computeContractDeductions(currentTotal, runningGross, periodFeeSum, runningFeeSum, {
         applyDeductions: st.applyStatutoryDeductions !== false,
         applyVat: st.applyVat !== false,
@@ -2200,20 +2464,30 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
 
       if (isCountable) {
         runningGross += currentTotal;
-        runningProg = Math.min(100, runningProg + weightedProgress);
+        runningProg = Math.max(0, runningProg + weightedProgress);
         runningFeeSum += periodFeeSum;
       }
+
+      const directCum = Math.round(isCountable ? runningGross : prevAmt + currentTotal);
+      const cumFeeAmt = isCostPlusProj
+        ? Math.round(isCountable ? runningFeeSum : prevFeeAmt + deds.managementFeeAmount)
+        : 0;
 
       summaryMap.set(st.id, {
         previousAmount: Math.round(prevAmt),
         grossAmount: Math.round(currentTotal),
-        cumulativeAmount: Math.round(isCountable ? runningGross : prevAmt + currentTotal),
+        cumulativeAmount: directCum,
+        managementFeeAmount: isCostPlusProj ? deds.managementFeeAmount : 0,
+        prevManagementFeeAmount: isCostPlusProj ? Math.round(prevFeeAmt) : 0,
+        cumulativeManagementFeeAmount: cumFeeAmt,
+        effectivePeriodGrossAmount: deds.effectivePeriodGross,
+        cumulativeEffectiveGrossAmount: Math.round(directCum + cumFeeAmt),
         totalDeductions: deds.totalDeductions,
         vatAmount: deds.vatAmount,
         netAmount: deds.netPayable,
         netPayableAmount: deds.netPayable,
         periodProgressPercent: Number(weightedProgress.toFixed(2)),
-        cumulativeProgressPercent: Number((isCountable ? runningProg : Math.min(100, runningProg + weightedProgress)).toFixed(2))
+        cumulativeProgressPercent: Number((isCountable ? runningProg : Math.max(0, runningProg + weightedProgress)).toFixed(2))
       } as any);
     });
 
@@ -2224,6 +2498,93 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
 
     setAllStatements(enrichedAll);
     localStorage.setItem('hamyar_cbs_statements', JSON.stringify(enrichedAll));
+
+    // H3: Bidirectional mirror sync from hamyar_cbs_statements back to any matching record in hamyar_statements
+    // so TechnicalOffice, Adjustments, Payments, and Dashboard never hold stale workflow status or totals.
+    try {
+      const regRaw = localStorage.getItem('hamyar_statements');
+      const regList: any[] = regRaw ? JSON.parse(regRaw) : [];
+      if (Array.isArray(regList) && regList.length > 0 && selectedProjectId) {
+        const projEnriched = enrichedAll.filter(
+          (s) => String(s.projectId) === String(selectedProjectId),
+        );
+        let regChanged = false;
+        const nextReg = regList.map((reg: any) => {
+          if (!reg || String(reg.projectId) !== String(selectedProjectId)) return reg;
+          const regNum = parsePersianInt(reg.number);
+          const matchedCbs = projEnriched.find(
+            (cs) =>
+              String(cs.id) === String(reg.id) ||
+              (regNum > 0 && parsePersianInt(cs.number) === regNum),
+          );
+          if (!matchedCbs) return reg;
+          const isCostPlusMirror = currentProject?.contractType === 'COST_PLUS';
+          const cbsSnap: any = (matchedCbs as any).financialSnapshot;
+          const mirrorPeriodAmt =
+            cbsSnap && Number.isFinite(Number(cbsSnap.effectivePeriodGrossAmount))
+              ? Math.round(Number(cbsSnap.effectivePeriodGrossAmount))
+              : cbsSnap && Number.isFinite(Number(cbsSnap.periodGrossAmount))
+                ? Math.round(Number(cbsSnap.periodGrossAmount) + (isCostPlusMirror ? Number(cbsSnap.managementFeeAmount || 0) : 0))
+                : Math.round(Number((matchedCbs as any).effectivePeriodGrossAmount ?? (Number((matchedCbs as any).grossAmount ?? 0) + (isCostPlusMirror ? Number((matchedCbs as any).managementFeeAmount || 0) : 0))));
+          const mirrorCumAmt =
+            isCostPlusMirror && Number.isFinite(Number((matchedCbs as any).cumulativeEffectiveGrossAmount))
+              ? Math.round(Number((matchedCbs as any).cumulativeEffectiveGrossAmount))
+              : cbsSnap && Number.isFinite(Number(cbsSnap.cumulativeEffectiveGrossAmount))
+                ? Math.round(Number(cbsSnap.cumulativeEffectiveGrossAmount))
+                : cbsSnap && Number.isFinite(Number(cbsSnap.cumulativeGrossAmount))
+                  ? Math.round(
+                      Number(cbsSnap.cumulativeGrossAmount) +
+                        (isCostPlusMirror
+                          ? Number(cbsSnap.cumulativeManagementFeeAmount ?? (matchedCbs as any).cumulativeManagementFeeAmount ?? 0)
+                          : 0),
+                    )
+                  : Math.round(
+                      Number((matchedCbs as any).cumulativeAmount ?? reg.cumulativeAmount ?? 0) +
+                        (isCostPlusMirror ? Number((matchedCbs as any).cumulativeManagementFeeAmount ?? 0) : 0),
+                    );
+          const mirrorNetAmt =
+            cbsSnap && Number.isFinite(Number(cbsSnap.periodNetPayable))
+              ? Math.round(Number(cbsSnap.periodNetPayable))
+              : Math.round(Number((matchedCbs as any).netPayableAmount ?? (matchedCbs as any).netAmount ?? reg.netPayableAmount ?? 0));
+
+          const nextRec = {
+            ...reg,
+            status: matchedCbs.status,
+            isFinalFrozen: Boolean(matchedCbs.isFinalFrozen),
+            frozenAt: (matchedCbs as any).frozenAt ?? reg.frozenAt,
+            frozenBy: (matchedCbs as any).frozenBy ?? reg.frozenBy,
+            currentOrgId: matchedCbs.currentOrgId ?? reg.currentOrgId,
+            assigneeId: matchedCbs.assigneeId ?? reg.assigneeId,
+            assigneeName: matchedCbs.assigneeName ?? reg.assigneeName,
+            workflowHistory: Array.isArray(matchedCbs.workflowHistory) && matchedCbs.workflowHistory.length >= (Array.isArray(reg.workflowHistory) ? reg.workflowHistory.length : 0)
+              ? matchedCbs.workflowHistory
+              : reg.workflowHistory,
+            selectedMinuteIds:
+              Array.isArray(matchedCbs.selectedMinuteIds) && matchedCbs.selectedMinuteIds.length > 0
+                ? matchedCbs.selectedMinuteIds
+                : reg.selectedMinuteIds,
+            applyStatutoryDeductions: matchedCbs.applyStatutoryDeductions,
+            applyVat: matchedCbs.applyVat,
+            periodAmount: mirrorPeriodAmt,
+            cumulativeAmount: mirrorCumAmt,
+            managementFeeAmount: isCostPlusMirror ? Number((matchedCbs as any).managementFeeAmount ?? cbsSnap?.managementFeeAmount ?? 0) : 0,
+            cumulativeManagementFeeAmount: isCostPlusMirror ? Number((matchedCbs as any).cumulativeManagementFeeAmount ?? cbsSnap?.cumulativeManagementFeeAmount ?? 0) : 0,
+            effectivePeriodGrossAmount: mirrorPeriodAmt,
+            cumulativeEffectiveGrossAmount: mirrorCumAmt,
+            netPayableAmount: mirrorNetAmt,
+            updatedAt: Math.max(Number(matchedCbs.updatedAt || 0), Number(reg.updatedAt || 0), Date.now()),
+          };
+          if (JSON.stringify(nextRec) !== JSON.stringify(reg)) {
+            regChanged = true;
+          }
+          return nextRec;
+        });
+        if (regChanged) {
+          localStorage.setItem('hamyar_statements', JSON.stringify(nextReg));
+          window.dispatchEvent(new Event('statements-updated'));
+        }
+      }
+    } catch {}
 
     // Sync cumulative actualProgress per CBS code to hamyar_planning_activities (strictly from approved/frozen statements)
     try {
@@ -2238,7 +2599,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
           statusUpper === 'PAID';
         if (!isCertified || statusUpper === WorkflowStatus.REJECTED || statusUpper === 'REJECTED') return;
         (st.values || []).forEach(v => {
-          cumByNodeId[v.cbsId] = Math.min(100, (cumByNodeId[v.cbsId] || 0) + Number(v.currentProgressPercent || 0));
+          cumByNodeId[v.cbsId] = Math.min(100, Math.max(0, (cumByNodeId[v.cbsId] || 0) + Number(v.currentProgressPercent || 0)));
         });
       });
 
@@ -2304,7 +2665,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
 
       const rootNodes = projectNodes.filter(n => !n.parentId);
       const calcTotalBudget = rootNodes.reduce(
-        (sum, n) => sum + (cbsCalculatedValues[n.id]?.budget ?? Number(n.budget || 0)),
+        (sum, n) => sum + (effectiveDirectBudgets[n.id] ?? cbsCalculatedValues[n.id]?.budget ?? Number(n.budget || 0)),
         0
       );
 
@@ -2314,7 +2675,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         const pIdx = storedProjs.findIndex(p => String(p.id) === String(selectedProjectId));
         if (pIdx !== -1) {
           const baseBudget = calcTotalBudget > 0 ? calcTotalBudget : Number(storedProjs[pIdx].initialBudget || 0);
-          const finProg = baseBudget > 0 ? Number(Math.min(100, (cumSyncedAmount / baseBudget) * 100).toFixed(2)) : 0;
+          const finProg = baseBudget > 0 ? Number(Math.max(0, (cumSyncedAmount / baseBudget) * 100).toFixed(2)) : 0;
           storedProjs[pIdx] = {
             ...storedProjs[pIdx],
             approvedCumulativeAmount: Math.round(cumSyncedAmount),
@@ -2341,7 +2702,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       'hamyar_planning_activities',
       'hamyar_notifications',
     ]);
-  }, [selectedProjectId, getStatementStats, computeContractDeductions, projectNodes, cbsCalculatedValues]);
+  }, [selectedProjectId, currentProject, getStatementStats, computeContractDeductions, projectNodes, cbsCalculatedValues, effectiveDirectBudgets]);
 
   // --- Handlers ---
   const handleDelete = () => {
@@ -2467,6 +2828,11 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       }
     } catch {}
 
+    // Release any MRS linkedStatementId stamped by this deleted draft statement
+    const mrsAffected = releaseLinkedStatementOnMrs(Array.from(idsToDelete), { deferFlush: true })
+      ? ['hamyar_mrs']
+      : [];
+
     const targetProjId = String(targetStmt?.projectId || selectedProjectId || '');
     DocumentCascadeService.afterDocumentDeleted({
       projectId: targetProjId || undefined,
@@ -2478,6 +2844,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         'hamyar_deleted_statement_ids',
         'hamyar_projects',
         ...adjAffected,
+        ...mrsAffected,
       ],
       eventsToDispatch: [
         'cbs-statements-updated',
@@ -2567,7 +2934,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     const cumPrevMap: Record<string, number> = {};
     countablePrev.forEach(s => {
       s.values.forEach(v => {
-        cumPrevMap[v.cbsId] = Math.min(100, (cumPrevMap[v.cbsId] || 0) + (v.currentProgressPercent || 0));
+        cumPrevMap[v.cbsId] = Math.min(maxCumPctPerNode, Math.max(0, (cumPrevMap[v.cbsId] || 0) + (v.currentProgressPercent || 0)));
       });
     });
 
@@ -2699,6 +3066,13 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         showToast(`برای این پیمان قبلاً صورت‌وضعیت قطعی (شماره ${existingFinal.number}) ثبت شده است.`, 'error');
         return;
       }
+    }
+
+    const normEditStart = normalizeShamsiDateForCompare(editStartDate);
+    const normEditEnd = normalizeShamsiDateForCompare(editEndDate);
+    if (normEditStart && normEditEnd && normEditStart > normEditEnd) {
+      showToast('تاریخ پایان دوره نمی‌تواند پیش از تاریخ شروع دوره باشد.', 'error');
+      return;
     }
 
     const assigneeUser = orgUsers.find(u => u.id === editAssigneeId);
@@ -2861,7 +3235,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     const defaultFee = Number(
       (currentProject as any)?.costPlusTerms?.baseManagementFeePercent ??
       (currentProject as any)?.costPlusTerms?.managementFeePercent ??
-      12
+      0
     );
     const defaultItems = currentProject.contractType === 'LUMP_SUM'
       ? [
@@ -2946,6 +3320,13 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         return;
       }
     }
+
+    const normFormStart = normalizeShamsiDateForCompare(formStartDate);
+    const normFormEnd = normalizeShamsiDateForCompare(formEndDate);
+    if (normFormStart && normFormEnd && normFormStart > normFormEnd) {
+      showToast('تاریخ پایان دوره نمی‌تواند پیش از تاریخ شروع دوره باشد.', 'error');
+      return;
+    }
     const prevStatements = projectStatements.filter(s => {
       const st = String(s.status || '').toUpperCase();
       return (
@@ -2959,7 +3340,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     const cumulativeTotals: Record<string, number> = {};
     prevStatements.forEach(s => {
       s.values.forEach(v => {
-        cumulativeTotals[v.cbsId] = Math.min(100, (cumulativeTotals[v.cbsId] || 0) + (v.currentProgressPercent || 0));
+        cumulativeTotals[v.cbsId] = Math.min(maxCumPctPerNode, Math.max(0, (cumulativeTotals[v.cbsId] || 0) + (v.currentProgressPercent || 0)));
       });
     });
 
@@ -3122,20 +3503,38 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         if (!Number.isFinite(finalQty) || finalQty === 0) return;
 
         const unitStr = String(row.unit || '').trim();
+        const unitLower = unitStr.toLowerCase();
         const isPctBasis =
           row.cbsEntryBasis === 'PERCENT' ||
           unitStr === 'درصد' ||
           unitStr === '%' ||
           unitStr === '٪';
+        const isRialUnit =
+          unitStr === 'ریال' ||
+          unitStr === 'تومان' ||
+          unitLower === 'rial' ||
+          unitLower === 'irr' ||
+          unitLower === 'toman';
 
         const calcVals = cbsCalculatedValues[node.id] || { quantity: 1, unitPrice: 0, budget: 0, weightPercent: 0 };
         const nodeTotalQty = node.quantity && node.quantity > 0 ? node.quantity : (calcVals.quantity || 1);
+        const leafDirectBudget =
+          effectiveDirectBudgets[node.id] ??
+          cbsCalculatedValues[node.id]?.budget ??
+          Number(node.budget || 0);
+        const rowUnitPrice = Math.max(0, Number(row.unitPrice ?? row.approvedUnitPrice ?? 0));
 
-        const rowPct = isPctBasis
-          ? finalQty
-          : nodeTotalQty > 0
-            ? (finalQty / nodeTotalQty) * 100
-            : 0;
+        let rowPct = 0;
+        if (isPctBasis) {
+          rowPct = finalQty;
+        } else if (isRialUnit && leafDirectBudget > 0) {
+          const monetaryVal = rowUnitPrice > 1 ? finalQty * rowUnitPrice : finalQty;
+          rowPct = (monetaryVal / leafDirectBudget) * 100;
+        } else if (nodeTotalQty <= 1 && rowUnitPrice > 0 && leafDirectBudget > 1) {
+          rowPct = ((finalQty * rowUnitPrice) / leafDirectBudget) * 100;
+        } else if (nodeTotalQty > 0) {
+          rowPct = (finalQty / nodeTotalQty) * 100;
+        }
 
         cumPctByNodeId[node.id] = (cumPctByNodeId[node.id] || 0) + rowPct;
       });
@@ -3147,9 +3546,10 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         if (parentIdSet.has(String(n.id))) return;
         const rawCum = cumPctByNodeId[n.id];
         if (rawCum === undefined) return;
-        const clampedCum = Math.min(100, Math.max(0, Number(rawCum.toFixed(4))));
-        const prevPct = Math.min(100, Math.max(0, Number(prevCumulativeByCbsId[n.id] || 0)));
-        const periodPercent = Math.max(0, Number((clampedCum - prevPct).toFixed(2)));
+        const clampedCum = Math.min(maxCumPctPerNode, Math.max(0, Number(rawCum.toFixed(4))));
+        const prevPct = Math.min(maxCumPctPerNode, Math.max(0, Number(prevCumulativeByCbsId[n.id] || 0)));
+        // C5: Allow negative periodPercent for rectification/credit minutes as long as cumulative >= 0
+        const periodPercent = Number((clampedCum - prevPct).toFixed(2));
         const calcVals = cbsCalculatedValues[n.id] || { quantity: 1, unitPrice: 0, budget: 0, weightPercent: 0 };
         const nodeTotalQty = n.quantity && n.quantity > 0 ? n.quantity : (calcVals.quantity || 1);
         const periodQuantity = nodeTotalQty > 0 ? Number(((periodPercent / 100) * nodeTotalQty).toFixed(3)) : 0;
@@ -3159,7 +3559,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
           periodQuantity,
           cumulativePercent: clampedCum,
         };
-        if (periodPercent > 0) updatedNodeCount += 1;
+        if (periodPercent !== 0) updatedNodeCount += 1;
       });
 
       return {
@@ -3229,7 +3629,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     const prevCumulative: Record<string, number> = {};
     prevStatements.forEach((s) => {
       (s.values || []).forEach((v) => {
-        prevCumulative[v.cbsId] = Math.min(100, (prevCumulative[v.cbsId] || 0) + (v.currentProgressPercent || 0));
+        prevCumulative[v.cbsId] = Math.min(maxCumPctPerNode, Math.max(0, (prevCumulative[v.cbsId] || 0) + (v.currentProgressPercent || 0)));
       });
     });
 
@@ -3319,6 +3719,251 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     );
   };
 
+  const stampLinkedStatementOnMrs = useCallback((mrsIds: string[], statementId: string) => {
+    if (!statementId || statementId === 'TEMP_DRAFT' || mrsIds.length === 0) return;
+    const idSet = new Set(mrsIds.map(String));
+    try {
+      const storedRaw = localStorage.getItem('hamyar_mrs');
+      const currentList: any[] = storedRaw ? JSON.parse(storedRaw) : mrsRecords;
+      if (!Array.isArray(currentList)) return;
+      const nowTs = Date.now();
+      let changed = false;
+      const nextList = currentList.map((m: any) => {
+        if (m && idSet.has(String(m.id)) && m.supplySource !== 'EMPLOYER_FREE_ISSUE') {
+          if (String(m.linkedStatementId || '') !== String(statementId)) {
+            changed = true;
+            return { ...m, linkedStatementId: statementId, updatedAt: nowTs };
+          }
+        }
+        return m;
+      });
+      if (changed) {
+        localStorage.setItem('hamyar_mrs', JSON.stringify(nextList));
+        setMrsRecords(nextList);
+        window.dispatchEvent(new Event('mrs-updated'));
+        window.dispatchEvent(new Event('materials-updated'));
+        window.dispatchEvent(new Event('hamyar-materials-extra-updated'));
+        // Flush CBS statements and MRS together so server validates link against latest invoiceReference
+        void DatabaseBackupService.flushPendingSync(['hamyar_cbs_statements', 'hamyar_mrs']);
+      }
+    } catch {}
+  }, [mrsRecords]);
+
+  const releaseLinkedStatementOnMrs = useCallback(
+    (statementIds: string[], opts?: { deferFlush?: boolean }): boolean => {
+      const idSet = new Set((statementIds || []).map((id) => String(id || '').trim()).filter(Boolean));
+      if (idSet.size === 0) return false;
+      try {
+        const storedRaw = localStorage.getItem('hamyar_mrs');
+        const currentList: any[] = storedRaw ? JSON.parse(storedRaw) : mrsRecords;
+        if (!Array.isArray(currentList)) return false;
+        const nowTs = Date.now();
+        let released = false;
+        const nextList = currentList.map((m: any) => {
+          if (m && m.linkedStatementId && idSet.has(String(m.linkedStatementId).trim())) {
+            released = true;
+            const copy = { ...m, updatedAt: nowTs };
+            delete copy.linkedStatementId;
+            return copy;
+          }
+          return m;
+        });
+        if (released) {
+          localStorage.setItem('hamyar_mrs', JSON.stringify(nextList));
+          setMrsRecords(nextList);
+          window.dispatchEvent(new Event('mrs-updated'));
+          window.dispatchEvent(new Event('materials-updated'));
+          window.dispatchEvent(new Event('hamyar-materials-extra-updated'));
+          if (!opts?.deferFlush) {
+            // Flush CBS statements and MRS together so server observes REJECTED/deleted status first
+            void DatabaseBackupService.flushPendingSync(['hamyar_cbs_statements', 'hamyar_mrs']);
+          }
+        }
+        return released;
+      } catch {
+        return false;
+      }
+    },
+    [mrsRecords]
+  );
+
+  const handleImportFromApprovedCostPlusMrs = () => {
+    if (!activeStatement || currentProject?.contractType !== 'COST_PLUS') return;
+
+    const realActiveId =
+      activeStatement.id && activeStatement.id !== 'TEMP_DRAFT' ? activeStatement.id : undefined;
+
+    const extracted = extractCostPlusReimbursableMrsForStatement({
+      projectId: selectedProjectId,
+      project: currentProject,
+      mrsList: mrsRecords,
+      cbsNodes: projectNodes,
+      alreadyClaimedInvoiceRefs: new Set(Object.keys(costPlusClaimedInvoiceMap)),
+      statementId: realActiveId,
+    });
+
+    if (extracted.eligibleCount === 0) {
+      showToast(
+        'هیچ رسید مصالح (MRS) تاییدشده، فاکتوردار، تایید QC و تسویه‌نشده‌ای برای فراخوانی در این پروژه یافت نشد.',
+        'info'
+      );
+      return;
+    }
+
+    const matchedNodeIds = Object.keys(extracted.byNodeId);
+    if (matchedNodeIds.length === 0) {
+      showToast(
+        'هیچ بسته کاری (CBS) متناظری برای فاکتورهای مصالح تاییدشده یافت نشد. لطفاً ساختار CBS پروژه یا کد WBS رسیدهای مصالح را بررسی نمایید.',
+        'error'
+      );
+      return;
+    }
+
+    const currentNum = parsePersianInt(activeStatement.number) || 1;
+    const prevStatements = projectStatements.filter((s) => {
+      const st = String(s.status || '').toUpperCase();
+      return (
+        s.id !== activeStatement.id &&
+        parsePersianInt(s.number) < currentNum &&
+        st !== WorkflowStatus.DRAFT &&
+        st !== 'DRAFT' &&
+        st !== WorkflowStatus.REJECTED &&
+        st !== 'REJECTED'
+      );
+    });
+    const prevCumulative: Record<string, number> = {};
+    prevStatements.forEach((s) => {
+      (s.values || []).forEach((v) => {
+        prevCumulative[v.cbsId] = Math.min(
+          maxCumPctPerNode,
+          Math.max(0, (prevCumulative[v.cbsId] || 0) + (v.currentProgressPercent || 0))
+        );
+      });
+    });
+
+    const defaultUserOrgType = (currentUser ? SystemAdminService.getOrganization(currentUser.orgId)?.type : 'CONTRACTOR') as
+      | 'CONTRACTOR'
+      | 'CONSULTANT'
+      | 'EMPLOYER';
+
+    let importedNodeCount = 0;
+    const importedMrsIds = new Set<string>();
+
+    const buildUpdatedValues = (existingValues: CbsStatementValue[]): CbsStatementValue[] => {
+      const existingMap = new Map(existingValues.map((v) => [v.cbsId, v]));
+      return projectNodes.map((n) => {
+        const prevCum = prevCumulative[n.id] || 0;
+        const base: CbsStatementValue = existingMap.get(n.id) || {
+          cbsId: n.id,
+          currentProgressPercent: 0,
+          currentQuantity: 0,
+          previousProgressPercent: prevCum,
+          contractorProgressPercent: 0,
+          contractorQuantity: 0,
+          consultantProgressPercent: undefined,
+          consultantQuantity: undefined,
+          employerProgressPercent: undefined,
+          employerQuantity: undefined,
+        };
+        const hit = extracted.byNodeId[n.id];
+        if (!hit || hit.directCostAmount <= 0) {
+          return { ...base, previousProgressPercent: prevCum };
+        }
+        const nodeDirectBudget =
+          effectiveDirectBudgets[n.id] ?? (cbsCalculatedValues[n.id]?.budget || Number(n.budget || 0));
+        if (nodeDirectBudget <= 0) {
+          return { ...base, previousProgressPercent: prevCum };
+        }
+
+        // Deduplicate against invoice refs already present on this row
+        const existingTokens = String(base.invoiceReference || '')
+          .split(/[,،;|\n]+/)
+          .map((t) => t.trim())
+          .filter(Boolean);
+        const existingNormSet = new Set(existingTokens.map((t) => normalizeInvoiceRef(t)).filter(Boolean));
+        const newRefs = hit.invoiceRefs.filter((r) => {
+          const norm = normalizeInvoiceRef(r);
+          return norm && !existingNormSet.has(norm);
+        });
+        if (newRefs.length === 0 && existingNormSet.size > 0) {
+          return { ...base, previousProgressPercent: prevCum };
+        }
+
+        const addedPct = Number(((hit.directCostAmount / nodeDirectBudget) * 100).toFixed(4));
+        const maxPeriodAllowed = Math.max(0, maxCumPctPerNode - prevCum);
+        const nextPeriodPct = Number(
+          Math.min(maxPeriodAllowed, Math.max(0, Number(base.currentProgressPercent || 0) + addedPct)).toFixed(4)
+        );
+        const mergedInvoiceRef = [...existingTokens, ...newRefs].join('، ');
+
+        importedNodeCount += 1;
+        hit.mrsIds.forEach((id) => importedMrsIds.add(id));
+
+        const updated: CbsStatementValue = {
+          ...base,
+          previousProgressPercent: prevCum,
+          currentProgressPercent: nextPeriodPct,
+          invoiceReference: mergedInvoiceRef,
+        };
+        if (defaultUserOrgType === 'CONSULTANT') {
+          updated.consultantProgressPercent = nextPeriodPct;
+        } else if (defaultUserOrgType === 'EMPLOYER') {
+          updated.employerProgressPercent = nextPeriodPct;
+        } else {
+          updated.contractorProgressPercent = nextPeriodPct;
+        }
+        return updated;
+      });
+    };
+
+    if (activeStatementId === 'TEMP_DRAFT' && draftNewStatement) {
+      const nextValues = buildUpdatedValues(draftNewStatement.values || []);
+      if (importedNodeCount === 0) {
+        showToast('فاکتورهای مصالح واجد شرایط قبلاً در این پیش‌نویس درج شده‌اند یا بودجه مستقیم بسته CBS صفر است.', 'info');
+        return;
+      }
+      const existingPending = Array.isArray((draftNewStatement as any)._pendingLinkedMrsIds)
+        ? ((draftNewStatement as any)._pendingLinkedMrsIds as string[])
+        : [];
+      setDraftNewStatement((prev) =>
+        prev
+          ? ({
+              ...prev,
+              values: nextValues,
+              _pendingLinkedMrsIds: Array.from(new Set([...existingPending, ...Array.from(importedMrsIds)])),
+            } as any)
+          : prev
+      );
+      setHasUnsavedChanges(true);
+    } else {
+      const nextValues = buildUpdatedValues(activeStatement.values || []);
+      if (importedNodeCount === 0) {
+        showToast('فاکتورهای مصالح واجد شرایط قبلاً در این صورت‌وضعیت درج شده‌اند یا بودجه مستقیم بسته CBS صفر است.', 'info');
+        return;
+      }
+      const updatedAll = allStatements.map((s) =>
+        s.id === activeStatement.id
+          ? {
+              ...s,
+              values: nextValues,
+              updatedAt: Date.now(),
+            }
+          : s
+      );
+      persistAndSyncStatements(updatedAll);
+      stampLinkedStatementOnMrs(Array.from(importedMrsIds), activeStatement.id);
+    }
+
+    const fallbackNote =
+      extracted.unmappedFallbackCount > 0
+        ? ` (${extracted.unmappedFallbackCount.toLocaleString('fa-IR')} فقره بدون کد WBS روی ردیف اصلی مصالح تخصیص یافت)`
+        : '';
+    showToast(
+      `هزینه ${importedMrsIds.size.toLocaleString('fa-IR')} فاکتور مصالح تاییدشده به مبلغ ${Math.round(extracted.totalDirectCost).toLocaleString('fa-IR')} ${activeCurrency} در ${importedNodeCount.toLocaleString('fa-IR')} ردیف CBS فراخوانی و ثبت شد.${fallbackNote}`,
+      'success'
+    );
+  };
+
   const updateProgress = (cbsId: string, value: number, type: 'percent' | 'cumulative_percent' | 'quantity', targetRole?: 'CONTRACTOR' | 'CONSULTANT' | 'EMPLOYER') => {
     if (!activeStatement) return;
 
@@ -3342,7 +3987,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         prevPercent += v.currentProgressPercent || 0;
       }
     });
-    prevPercent = Math.min(100, Math.max(0, prevPercent));
+    prevPercent = Math.min(maxCumPctPerNode, Math.max(0, prevPercent));
 
     const node = projectNodes.find(n => n.id === cbsId);
     if (!node) return;
@@ -3350,45 +3995,51 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     const calcVals = cbsCalculatedValues[node.id] || { quantity: 1, unitPrice: 0, budget: 0, weightPercent: 0 };
     const nodeTotalQty = (node.quantity && node.quantity > 0) ? node.quantity : (calcVals.quantity || 1);
 
-    const maxAllowedPercent = Math.max(0, Number((100 - prevPercent).toFixed(4)));
+    const maxAllowedPercent = Number((maxCumPctPerNode - prevPercent).toFixed(4));
+    const minAllowedPercent = Number((-prevPercent).toFixed(4));
 
     let finalPercent = 0;
     let finalQuantity = 0;
 
     if (type === 'cumulative_percent') {
-      // User entered total cumulative progress % up to this statement -> convert to current period %
-      const targetCum = Math.min(100, Math.max(prevPercent, value));
-      if (value > 100) {
-        showToast('درصد پیشرفت تجمعی هر بسته کاری نمی‌تواند بیش از ۱۰۰٪ باشد.', 'error');
-      } else if (value < prevPercent) {
-        showToast(`درصد پیشرفت تجمعی نمی‌تواند کمتر از پیشرفت تجمعی تا دوره قبل (${prevPercent.toFixed(1)}٪) باشد.`, 'error');
+      // User entered total cumulative progress % up to this statement -> convert to current period % (allows negative rectification down to 0% cumulative)
+      const targetCum = Math.min(maxCumPctPerNode, Math.max(0, value));
+      if (value > maxCumPctPerNode) {
+        showToast(`سقف پیشرفت تجمعی هر بسته کاری در این نوع پیمان ${maxCumPctPerNode}٪ است.`, 'error');
+      } else if (value < 0) {
+        showToast('درصد پیشرفت تجمعی نمی‌تواند منفی باشد.', 'error');
       }
       finalPercent = Number((targetCum - prevPercent).toFixed(2));
       finalQuantity = nodeTotalQty > 0 ? Number(((finalPercent / 100) * nodeTotalQty).toFixed(2)) : 0;
     } else if (type === 'percent') {
       if (value > maxAllowedPercent) {
-        showToast(`سقف پیشرفت تجمعی ۱۰۰٪ است. حداکثر درصد مجاز برای این دوره: ${maxAllowedPercent.toFixed(1)}٪`, 'error');
+        showToast(`سقف پیشرفت تجمعی ${maxCumPctPerNode}٪ است. حداکثر درصد مجاز برای این دوره: ${maxAllowedPercent.toFixed(1)}٪`, 'error');
         finalPercent = Number(maxAllowedPercent.toFixed(2));
-      } else if (value < 0) {
-        finalPercent = 0;
+      } else if (value < minAllowedPercent) {
+        showToast(`درصد تجمعی نمی‌تواند منفی شود. حداقل مقدار اصلاحی مجاز: ${minAllowedPercent.toFixed(1)}٪`, 'error');
+        finalPercent = Number(minAllowedPercent.toFixed(2));
       } else {
         finalPercent = value;
       }
       finalQuantity = nodeTotalQty > 0 ? Number(((finalPercent / 100) * nodeTotalQty).toFixed(2)) : 0;
     } else {
       const maxAllowedQuantity = nodeTotalQty > 0 ? (maxAllowedPercent / 100) * nodeTotalQty : 0;
+      const minAllowedQuantity = nodeTotalQty > 0 ? (minAllowedPercent / 100) * nodeTotalQty : 0;
       if (maxAllowedQuantity > 0 && value > maxAllowedQuantity) {
         finalQuantity = maxAllowedQuantity;
         finalPercent = Number(maxAllowedPercent.toFixed(2));
-      } else if (value < 0) {
-        finalQuantity = 0;
-        finalPercent = 0;
+      } else if (value < minAllowedQuantity) {
+        finalQuantity = minAllowedQuantity;
+        finalPercent = Number(minAllowedPercent.toFixed(2));
       } else {
         finalQuantity = value;
         finalPercent = nodeTotalQty > 0 ? Number(((value / nodeTotalQty) * 100).toFixed(2)) : 0;
         if (finalPercent > maxAllowedPercent) {
           finalPercent = Number(maxAllowedPercent.toFixed(2));
           finalQuantity = (maxAllowedPercent / 100) * nodeTotalQty;
+        } else if (finalPercent < minAllowedPercent) {
+          finalPercent = Number(minAllowedPercent.toFixed(2));
+          finalQuantity = (minAllowedPercent / 100) * nodeTotalQty;
         }
       }
     }
@@ -3579,8 +4230,13 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
 
     if (activeStatementId === 'TEMP_DRAFT' && draftNewStatement) {
       const realId = `cbs_stmt_${nowTs}`;
+      const pendingMrsIds: string[] = Array.isArray((draftNewStatement as any)._pendingLinkedMrsIds)
+        ? ((draftNewStatement as any)._pendingLinkedMrsIds as string[])
+        : [];
+      const cleanDraft: any = { ...draftNewStatement };
+      delete cleanDraft._pendingLinkedMrsIds;
       const savedStatement: CbsStatement = {
-        ...draftNewStatement,
+        ...cleanDraft,
         id: realId,
         createdById: activeUser?.id || draftNewStatement.createdById || '',
         assigneeId: activeUser?.id || draftNewStatement.assigneeId,
@@ -3590,6 +4246,9 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       };
       const updatedStatements = [...allStatements, savedStatement];
       persistAndSyncStatements(updatedStatements);
+      if (pendingMrsIds.length > 0) {
+        stampLinkedStatementOnMrs(pendingMrsIds, realId);
+      }
       setDraftNewStatement(null);
       setActiveStatementId(realId);
 
@@ -3637,14 +4296,100 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         freshestItem.statementType !== 'FINAL'
       ) {
         const { currentTotal } = getStatementStats(freshestItem);
-        if (currentTotal <= 0) {
+        const hasAnyNonZeroProgress = (freshestItem.values || []).some(
+          (v) => Math.abs(Number(v.currentProgressPercent || 0)) > 0.0001
+        );
+        // H2: Allow negative rectification statements (currentTotal < 0), only block completely zero-activity drafts
+        if (currentTotal === 0 && !hasAnyNonZeroProgress) {
           showToast(
-            'مبلغ کارکرد این دوره صفر است. پیش از ارسال برای بررسی، حداقل برای یک بسته کاری درصد پیشرفت ثبت نمایید.',
+            'مبلغ کارکرد این دوره صفر است. پیش از ارسال برای بررسی، حداقل برای یک بسته کاری درصد پیشرفت یا اصلاحیه ثبت نمایید.',
             'error'
           );
           return;
         }
       }
+
+      // H2: Client parity with C4 server rule — require linked approved minutes when project has approved minutes
+      if (
+        approvedCbsMinutesCount > 0 &&
+        (!Array.isArray(freshestItem.selectedMinuteIds) || freshestItem.selectedMinuteIds.length === 0) &&
+        freshestItem.statementType !== 'FINAL'
+      ) {
+        showToast(
+          'برای این پروژه صورت‌جلسه مصوب کارفرما ثبت شده است. لطفاً پیش از ارسال یا تصویب صورت‌وضعیت، از دکمه «فراخوانی از صورت‌جلسات مصوب» برای اتصال مستندات کارکرد استفاده نمایید.',
+          'error'
+        );
+        return;
+      }
+
+      // H2: Hard GMP Ceiling Gate for Cost-Plus contracts (aligned with server.ts)
+      if (currentProject?.contractType === 'COST_PLUS' && costPlusCeilingMetrics.hasGmpCeiling) {
+        const targetBd = getCbsStmtFinancialBreakdown(freshestItem, false);
+        if (targetBd.effectiveCumulativeGross > costPlusCeilingMetrics.ceilingBudget + 1) {
+          showToast(
+            `جمع کارکرد تجمعی و حق‌الزحمه مدیریت پیمان (${Math.round(targetBd.effectiveCumulativeGross).toLocaleString('fa-IR')} ${activeCurrency}) از سقف قطعی GMP قرارداد (${Math.round(costPlusCeilingMetrics.ceilingBudget).toLocaleString('fa-IR')} ${activeCurrency}) فراتر رفته است. پیش از تصویب الحاقیه افزایش سقف، ارسال یا تصویب مجاز نیست.`,
+            'error'
+          );
+          return;
+        }
+      }
+
+      // High-Priority Anti-Double-Reimbursement Gate for Cost-Plus invoices across statements
+      if (currentProject?.contractType === 'COST_PLUS') {
+        const parentIds = new Set(projectNodes.map((n) => n.parentId).filter(Boolean));
+        const seenInThisStmt = new Set<string>();
+        for (const v of freshestItem.values || []) {
+          if (parentIds.has(v.cbsId)) continue;
+          if (Math.abs(Number(v.currentProgressPercent || 0)) <= 0.0001) continue;
+          const tokens = String(v.invoiceReference || '')
+            .split(/[,،;|\n]+/)
+            .map((t) => t.trim())
+            .filter(Boolean);
+          for (const rawTok of tokens) {
+            const normTok = normalizeInvoiceRef(rawTok);
+            if (!normTok) continue;
+            const prevStmtNum = costPlusClaimedInvoiceMap[normTok];
+            if (prevStmtNum) {
+              showToast(
+                `شماره فاکتور/سند مثبته «${rawTok}» قبلاً در صورت‌وضعیت شماره ${prevStmtNum} این پروژه لحاظ شده است و امکان ادعای مجدد آن در قرارداد مدیریت پیمان وجود ندارد.`,
+                'error'
+              );
+              return;
+            }
+            if (seenInThisStmt.has(normTok)) {
+              showToast(
+                `شماره فاکتور/سند مثبته «${rawTok}» در بیش از یک ردیف از همین صورت‌وضعیت تکرار شده است. لطفاً پیش از ارسال اصلاح نمایید.`,
+                'error'
+              );
+              return;
+            }
+            seenInThisStmt.add(normTok);
+          }
+        }
+      }
+    }
+
+    // H7: Protect CBS/Lump-Sum statements linked to active adjustments from rejection or unfreezing
+    if (action === 'REJECT' || action === 'UNFREEZE_BY_VARIATION') {
+      try {
+        const adjs = JSON.parse(localStorage.getItem('hamyar_adjustments') || '[]');
+        const hasActiveAdj =
+          Array.isArray(adjs) &&
+          adjs.some(
+            (a: any) =>
+              a &&
+              !a.isArchived &&
+              String(a.status || '').trim().toUpperCase() !== 'REJECTED' &&
+              String(a.statementId || '').trim() === String(freshestItem.id).trim()
+          );
+        if (hasActiveAdj) {
+          showToast(
+            'برای این صورت‌وضعیت سند تعدیل فعال ثبت شده است؛ پیش از رد یا بازگشایی صورت‌وضعیت، ابتدا سند تعدیل مرتبط را تعیین تکلیف نمایید.',
+            'error'
+          );
+          return;
+        }
+      } catch {}
     }
 
     setWorkflowItem(freshestItem);
@@ -3957,6 +4702,74 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       // Always operate on the freshest statement record so any recent unsaved progress edits are preserved
       const liveWorkflowTarget = allStatements.find((s) => s.id === workflowItem.id) || workflowItem;
 
+      // H7: Re-verify linked-adjustment lock before committing REJECT or UNFREEZE_BY_VARIATION
+      if (workflowActionType === 'REJECT' || workflowActionType === 'UNFREEZE_BY_VARIATION') {
+        try {
+          const adjs = JSON.parse(localStorage.getItem('hamyar_adjustments') || '[]');
+          const hasActiveAdj =
+            Array.isArray(adjs) &&
+            adjs.some(
+              (a: any) =>
+                a &&
+                !a.isArchived &&
+                String(a.status || '').trim().toUpperCase() !== 'REJECTED' &&
+                String(a.statementId || '').trim() === String(liveWorkflowTarget.id).trim()
+            );
+          if (hasActiveAdj) {
+            showToast(
+              'برای این صورت‌وضعیت سند تعدیل فعال ثبت شده است؛ امکان رد یا بازگشایی صورت‌وضعیت وجود ندارد.',
+              'error'
+            );
+            return;
+          }
+        } catch {}
+      }
+
+      // H2: Re-verify contractual gates against freshest record before committing workflow transition
+      const isAdvancingWorkflow =
+        workflowActionType === 'SUBMIT' ||
+        workflowActionType === 'SEND_TO_CONSULTANT' ||
+        workflowActionType === 'SEND_TO_EMPLOYER' ||
+        workflowActionType === 'FINAL_APPROVE';
+      if (isAdvancingWorkflow) {
+        if (currentProject?.contractType === 'COST_PLUS' && costPlusCeilingMetrics.hasGmpCeiling) {
+          const liveBd = getCbsStmtFinancialBreakdown(liveWorkflowTarget, false);
+          if (liveBd.effectiveCumulativeGross > costPlusCeilingMetrics.ceilingBudget + 1) {
+            showToast(
+              `کارکرد تجمعی و حق‌الزحمه (${Math.round(liveBd.effectiveCumulativeGross).toLocaleString('fa-IR')} ${activeCurrency}) از سقف GMP قرارداد (${Math.round(costPlusCeilingMetrics.ceilingBudget).toLocaleString('fa-IR')} ${activeCurrency}) فراتر رفته و قابل ارسال یا تصویب نیست.`,
+              'error'
+            );
+            return;
+          }
+        }
+
+        if (currentProject?.contractType === 'COST_PLUS') {
+          const parentIds = new Set(projectNodes.map((n) => n.parentId).filter(Boolean));
+          const missingVouchersLive = (liveWorkflowTarget.values || []).filter(
+            (v) => !parentIds.has(v.cbsId) && Number(v.currentProgressPercent || 0) > 0 && !String(v.invoiceReference || '').trim()
+          ).length;
+          if (missingVouchersLive > 0 && String(workflowComment || '').trim().length < 5) {
+            showToast(
+              `برای ${missingVouchersLive.toLocaleString('fa-IR')} ردیف دارای کارکرد در این قرارداد مدیریت پیمان شماره فاکتور/سند مثبته ثبت نشده است. لطفاً اسناد مثبته را تکمیل کنید یا توجیه مستند (حداقل ۵ کاراکتر) در کادر توضیحات وارد نمایید.`,
+              'error'
+            );
+            return;
+          }
+        }
+
+        if (
+          (workflowActionType === 'SEND_TO_EMPLOYER' || workflowActionType === 'FINAL_APPROVE') &&
+          (activeClaimedQcSummary.totalOpenNcrsOnClaimed > 0 || activeClaimedQcSummary.totalPendingHoldPointsOnClaimed > 0) &&
+          String(workflowComment || '').trim().length < 5
+        ) {
+          showToast(
+            'روی ردیف‌های دارای کارکرد این صورت‌وضعیت، عدم انطباق باز (NCR) یا نقطه توقف بازرسی (Hold Point) تاییدنشده وجود دارد. برای ارسال به کارفرما یا تصویب نهایی، ثبت توجیه مهندسی در توضیحات الزامی است.',
+            'error'
+          );
+          return;
+        }
+      }
+
       // Perform the action via central WorkflowService
       const updatedItem = WorkflowService.performAction(
         liveWorkflowTarget as any,
@@ -4024,6 +4837,11 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
           previousAmount: freezeBreakdown.previousGross,
           grossAmount: freezeBreakdown.periodGross,
           cumulativeAmount: freezeBreakdown.cumulativeGross,
+          managementFeeAmount: d.managementFeeAmount,
+          prevManagementFeeAmount: d.prevManagementFeeAmount,
+          cumulativeManagementFeeAmount: d.cumManagementFeeAmount,
+          effectivePeriodGrossAmount: d.effectivePeriodGross,
+          cumulativeEffectiveGrossAmount: d.cumulativeGross,
           totalDeductions: d.totalDeductions,
           vatAmount: d.vatAmount,
           netAmount: d.netPayable,
@@ -4035,6 +4853,14 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
             periodGrossAmount: freezeBreakdown.periodGross,
             cumulativeGrossAmount: freezeBreakdown.cumulativeGross,
             managementFeeAmount: d.managementFeeAmount,
+            ...(d.isCostPlus
+              ? {
+                  prevManagementFeeAmount: d.prevManagementFeeAmount,
+                  cumulativeManagementFeeAmount: d.cumManagementFeeAmount,
+                }
+              : {}),
+            effectivePeriodGrossAmount: d.effectivePeriodGross,
+            cumulativeEffectiveGrossAmount: d.cumulativeGross,
             periodRetention: d.performanceBond,
             periodInsurance: d.insurance,
             periodTax: d.withholdingTax,
@@ -4064,6 +4890,10 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         s.id === stampedItem.id ? stampedItem : s,
       );
       persistAndSyncStatements(updatedStatements);
+
+      if (isRejectAction) {
+        releaseLinkedStatementOnMrs([String(stampedItem.id)]);
+      }
 
       // Close modal
       setWorkflowModalOpen(false);
@@ -4103,9 +4933,11 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       .sort((a, b) => parsePersianInt(a.number) - parsePersianInt(b.number));
 
     const getEffBudget = (id: string, fallback = 0) =>
-      cbsCalculatedValues[id]?.budget !== undefined && cbsCalculatedValues[id].budget > 0
-        ? cbsCalculatedValues[id].budget
-        : fallback;
+      effectiveDirectBudgets[id] !== undefined && effectiveDirectBudgets[id] > 0
+        ? effectiveDirectBudgets[id]
+        : cbsCalculatedValues[id]?.budget !== undefined && cbsCalculatedValues[id].budget > 0
+          ? cbsCalculatedValues[id].budget
+          : fallback;
 
     const getEffWeight = (id: string, fallback = 0) =>
       cbsCalculatedValues[id]?.weightPercent !== undefined && cbsCalculatedValues[id].weightPercent > 0
@@ -4141,7 +4973,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
           const pv = ps.values.find(v => v.cbsId === nodeId);
           if (pv) prev += Number(pv.currentProgressPercent || 0);
         });
-        prev = Math.min(100, prev);
+        prev = Math.min(maxCumPctPerNode, Math.max(0, prev));
 
         const sv = stmt.values.find(v => v.cbsId === nodeId);
         if (sv) {
@@ -4174,7 +5006,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         }
       }
 
-      const cumPct = Math.min(100, prev + curr);
+      const cumPct = Math.min(maxCumPctPerNode, Math.max(0, prev + curr));
       metrics[nodeId] = {
         prevPct: prev,
         currPct: curr,
@@ -4206,11 +5038,6 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
 
     const isCostPlus = currentProject?.contractType === 'COST_PLUS';
     const isLumpSum = currentProject?.contractType === 'LUMP_SUM';
-    const defaultFeePct = Number(
-      (currentProject as any)?.costPlusTerms?.baseManagementFeePercent ??
-      (currentProject as any)?.costPlusTerms?.managementFeePercent ??
-      12
-    );
 
     const breakdownRows = orderedNodes.map(({ node, depth, hasChildren }, idx) => {
       const m = metrics[node.id] || {
@@ -4220,7 +5047,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       const effBud = getEffBudget(node.id, node.budget);
       const effW = getEffWeight(node.id, node.weightPercent);
       const sv = stmt.values.find(v => v.cbsId === node.id);
-      const nodeFeePct = node.costPlusFeePercent !== undefined ? Number(node.costPlusFeePercent) : defaultFeePct;
+      const nodeFeePct = isCostPlus ? resolveCostPlusNodeFeeInfo(node, currentProject).feePercent : 0;
 
       return {
         'ردیف': idx + 1,
@@ -4245,34 +5072,13 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       };
     });
 
-    let periodGross = 0;
-    let prevGross = 0;
-    let cumGross = 0;
-    let periodProgW = 0;
-    let cumProgW = 0;
-    let periodFeeSum = 0;
-    let prevFeeSum = 0;
-
-    projectNodes.forEach(node => {
-      const isLeaf = !projectNodes.some(c => c.parentId === node.id);
-      if (!isLeaf) return;
-      const m = metrics[node.id];
-      if (!m) return;
-      const effW = getEffWeight(node.id, node.weightPercent);
-      const nodeFeePct = node.costPlusFeePercent !== undefined ? Number(node.costPlusFeePercent) : defaultFeePct;
-      prevGross += m.prevVal;
-      periodGross += m.currVal;
-      cumGross += m.cumVal;
-      periodProgW += (m.currPct * effW) / 100;
-      cumProgW += (m.cumPct * effW) / 100;
-      periodFeeSum += (m.currVal * nodeFeePct) / 100;
-      prevFeeSum += (m.prevVal * nodeFeePct) / 100;
-    });
-
-    const deds = computeContractDeductions(periodGross, prevGross, periodFeeSum, prevFeeSum, {
-      applyDeductions: stmt.applyStatutoryDeductions !== false,
-      applyVat: stmt.applyVat !== false,
-    });
+    // C3: Use unified authoritative breakdown (honors frozen financialSnapshot, isFeeExempt, TIERED_BY_CATEGORY, FIXED_FEE_PLUS_PERCENT, and FEE_INCLUSIVE)
+    const excelBreakdown = getCbsStmtFinancialBreakdown(stmt, false);
+    const deds = excelBreakdown.deductions;
+    const prevGross = excelBreakdown.previousGross;
+    const periodGross = excelBreakdown.periodGross;
+    const periodProgW = excelBreakdown.periodProgressPct;
+    const cumProgW = excelBreakdown.cumulativeProgressPct;
     const contractLabel =
       isLumpSum ? 'قرارداد سرجمع (Lump Sum)' : isCostPlus ? 'قرارداد مدیریت پیمان (Cost Plus)' : 'ساختار شکست هزینه (CBS)';
 
@@ -4378,9 +5184,11 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     const lastStatement = prevStatements[prevStatements.length - 1];
 
     const getEffBudget = (id: string, fallback = 0) =>
-      cbsCalculatedValues[id]?.budget !== undefined && cbsCalculatedValues[id].budget > 0
-        ? cbsCalculatedValues[id].budget
-        : fallback;
+      effectiveDirectBudgets[id] !== undefined && effectiveDirectBudgets[id] > 0
+        ? effectiveDirectBudgets[id]
+        : cbsCalculatedValues[id]?.budget !== undefined && cbsCalculatedValues[id].budget > 0
+          ? cbsCalculatedValues[id].budget
+          : fallback;
 
     const getEffWeight = (id: string, fallback = 0) =>
       cbsCalculatedValues[id]?.weightPercent !== undefined && cbsCalculatedValues[id].weightPercent > 0
@@ -4421,6 +5229,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
             prev += v.currentProgressPercent || 0;
           }
         });
+        prev = Math.min(maxCumPctPerNode, Math.max(0, prev));
         
         if (lastStatement) {
           const v = lastStatement.values.find(val => val.cbsId === nodeId);
@@ -4467,7 +5276,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         }
       }
 
-      const totalCum = Math.min(100, prev + curr);
+      const totalCum = Math.min(maxCumPctPerNode, Math.max(0, prev + curr));
       metrics[nodeId] = {
         prevCumulativePercent: prev,
         lastPeriodPercent: last,
@@ -4503,57 +5312,14 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
     const rootNodes = projectNodes.filter(n => !n.parentId);
     rootNodes.forEach(rn => calculateNodeMetrics(rn.id));
 
-    // Calculate sum metrics
-    let grossValueThisPeriod = 0;
-    let prevGrossTotal = 0;
-    let cumulativeGrossTotal = 0;
-    let contractorGrossValue = 0;
-    let consultantGrossValue = 0;
-    let employerGrossValue = 0;
-    let weightedProgressThisPeriod = 0;
-    let cumulativeWeightedProgress = 0;
-
-    let printPeriodFeeSum = 0;
-    let printPrevFeeSum = 0;
-    const defaultPrintFeePct = Number(
-      (currentProject as any)?.costPlusTerms?.baseManagementFeePercent ??
-      (currentProject as any)?.costPlusTerms?.managementFeePercent ??
-      12
-    );
-
-    projectNodes.forEach(node => {
-      const isLeaf = !projectNodes.some(n => n.parentId === node.id);
-      if (isLeaf) {
-        const m = metrics[node.id];
-        const effW = getEffWeight(node.id, node.weightPercent);
-        const effBud = getEffBudget(node.id, node.budget);
-        const nodeFeePct = node.costPlusFeePercent !== undefined ? Number(node.costPlusFeePercent) : defaultPrintFeePct;
-        if (m) {
-          grossValueThisPeriod += m.currentPeriodValue;
-          const prevLeafVal = (m.prevCumulativePercent / 100) * effBud;
-          prevGrossTotal += prevLeafVal;
-          cumulativeGrossTotal += m.cumulativeFinancialValue;
-          contractorGrossValue += m.contractorValue;
-          consultantGrossValue += m.consultantValue;
-          employerGrossValue += m.employerValue;
-          weightedProgressThisPeriod += (m.currentPeriodPercent * effW) / 100;
-          cumulativeWeightedProgress += (m.totalCumulativePercent * effW) / 100;
-          printPeriodFeeSum += (m.currentPeriodValue * nodeFeePct) / 100;
-          printPrevFeeSum += (prevLeafVal * nodeFeePct) / 100;
-        }
-      }
-    });
-
-    const printDeductions = computeContractDeductions(
-      grossValueThisPeriod,
-      prevGrossTotal,
-      printPeriodFeeSum,
-      printPrevFeeSum,
-      {
-        applyDeductions: statement.applyStatutoryDeductions !== false,
-        applyVat: statement.applyVat !== false,
-      }
-    );
+    // C3: Use unified authoritative breakdown for Print (honors frozen financialSnapshot, isFeeExempt, TIERED_BY_CATEGORY, FIXED_FEE_PLUS_PERCENT, and FEE_INCLUSIVE)
+    const printBreakdown = getCbsStmtFinancialBreakdown(statement, false);
+    const prevGrossTotal = printBreakdown.previousGross;
+    const grossValueThisPeriod = printBreakdown.periodGross;
+    const cumulativeGrossTotal = printBreakdown.cumulativeGross;
+    const weightedProgressThisPeriod = printBreakdown.periodProgressPct;
+    const cumulativeWeightedProgress = printBreakdown.cumulativeProgressPct;
+    const printDeductions = printBreakdown.deductions;
 
     // 3. Build HTML output
     const buildTreeHtmlRows = (parentId: string | null, depth = 0): string => {
@@ -5056,21 +5822,26 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
       };
 
       const calcVals = cbsCalculatedValues[node.id] || { quantity: 0, unitPrice: 0, budget: node.budget || 0, weightPercent: node.weightPercent || 0 };
-      const displayBudget = calcVals.budget > 0 ? calcVals.budget : (node.budget || 0);
+      const displayBudget =
+        effectiveDirectBudgets[node.id] !== undefined && effectiveDirectBudgets[node.id] > 0
+          ? effectiveDirectBudgets[node.id]
+          : calcVals.budget > 0
+            ? calcVals.budget
+            : (node.budget || 0);
       const displayWeight = calcVals.weightPercent !== undefined && calcVals.weightPercent > 0 ? calcVals.weightPercent : (node.weightPercent || 0);
       const prevFinancialVal = (metrics.prevCumulativePercent / 100) * displayBudget;
       const remainingBudget = Math.max(0, displayBudget - metrics.cumulativeFinancialValue);
       const isLumpSum = currentProject?.contractType === 'LUMP_SUM';
       const isCostPlus = currentProject?.contractType === 'COST_PLUS';
-      const rowFeePct = Number(
-        node.costPlusFeePercent ??
-        (currentProject as any)?.costPlusTerms?.baseManagementFeePercent ??
-        (currentProject as any)?.costPlusTerms?.managementFeePercent ??
-        12
-      );
+      const rowFeeInfo = isCostPlus
+        ? resolveCostPlusNodeFeeInfo(node, currentProject)
+        : { feePercent: 0, isFeeExempt: false };
+      const rowFeePct = rowFeeInfo.feePercent;
       const rowPeriodFeeAmount = isCostPlus ? Math.round((metrics.currentPeriodValue * rowFeePct) / 100) : 0;
       const rowPeriodTotalWithFee = Math.round(metrics.currentPeriodValue) + rowPeriodFeeAmount;
-      const maxAllowedPeriodPct = Math.max(0, Number((100 - metrics.prevCumulativePercent).toFixed(2)));
+      const maxAllowedPeriodPct = Number((maxCumPctPerNode - metrics.prevCumulativePercent).toFixed(2));
+      const remainingTo100Pct = Math.max(0, Number((100 - metrics.prevCumulativePercent).toFixed(2)));
+      const minAllowedPeriodPct = Number((-metrics.prevCumulativePercent).toFixed(2));
       const hasMeasurableQty = !hasChildren && Number(node.quantity || 0) > 0 && Boolean(node.unit);
       const periodEquivQty = hasMeasurableQty ? (metrics.currentPeriodPercent / 100) * Number(node.quantity || 0) : 0;
       const consVsContDelta = Number((metrics.consultantPercent - metrics.contractorPercent).toFixed(1));
@@ -5197,25 +5968,25 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                       <div className="flex items-center gap-1 flex-wrap">
                         <button
                           type="button"
-                          onClick={() => updateProgress(node.id, maxAllowedPeriodPct, 'percent')}
-                          disabled={maxAllowedPeriodPct <= 0}
+                          onClick={() => updateProgress(node.id, remainingTo100Pct, 'percent')}
+                          disabled={remainingTo100Pct <= 0}
                           className="px-2 py-0.5 rounded text-[9px] font-black bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-40 transition-all cursor-pointer"
-                          title="آزادسازی کامل سقف باقی‌مانده مرحله (تکمیل ۱۰۰٪)"
+                          title="آزادسازی کامل سقف ۱۰۰٪ مرحله"
                         >
                           تکمیل ۱۰۰٪
                         </button>
                         <button
                           type="button"
-                          onClick={() => updateProgress(node.id, Math.min(maxAllowedPeriodPct, 50), 'percent')}
-                          disabled={maxAllowedPeriodPct <= 0}
+                          onClick={() => updateProgress(node.id, Math.min(remainingTo100Pct, 50), 'percent')}
+                          disabled={remainingTo100Pct <= 0}
                           className="px-1.5 py-0.5 rounded text-[9px] font-black bg-indigo-100 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-200 hover:bg-indigo-200 disabled:opacity-40 transition-all cursor-pointer"
                         >
                           +۵۰٪
                         </button>
                         <button
                           type="button"
-                          onClick={() => updateProgress(node.id, Math.min(maxAllowedPeriodPct, 25), 'percent')}
-                          disabled={maxAllowedPeriodPct <= 0}
+                          onClick={() => updateProgress(node.id, Math.min(remainingTo100Pct, 25), 'percent')}
+                          disabled={remainingTo100Pct <= 0}
                           className="px-1.5 py-0.5 rounded text-[9px] font-black bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 disabled:opacity-40 transition-all cursor-pointer"
                         >
                           +۲۵٪
@@ -5251,8 +6022,8 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                 ) : (
                   <div className="flex flex-col gap-1.5">
                     <div className="flex items-center justify-between gap-1 text-[10px] font-bold">
-                      <span className="font-mono tabular-nums font-black text-amber-800 dark:text-amber-300">
-                        حق‌الزحمه: +{rowFeePct}٪
+                      <span className={`font-mono tabular-nums font-black ${rowFeeInfo.isFeeExempt ? 'text-sky-700 dark:text-sky-300' : 'text-amber-800 dark:text-amber-300'}`}>
+                        {rowFeeInfo.isFeeExempt ? 'معاف از کارمزد (۰٪)' : `حق‌الزحمه: +${rowFeePct}٪`}
                       </span>
                       {val?.invoiceReference && (
                         <span className="text-[9px] font-black text-emerald-700 dark:text-emerald-400">
@@ -5304,7 +6075,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                         <input
                           type="number"
                           step="0.1"
-                          min={0}
+                          min={minAllowedPeriodPct}
                           max={maxAllowedPeriodPct}
                           disabled={!canEditContractor}
                           value={val?.contractorProgressPercent !== undefined && val?.contractorProgressPercent !== null ? val.contractorProgressPercent : (val?.currentProgressPercent ?? 0)}
@@ -5343,7 +6114,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                         <input
                           type="number"
                           step="0.1"
-                          min={0}
+                          min={minAllowedPeriodPct}
                           max={maxAllowedPeriodPct}
                           disabled={!canEditConsultant}
                           value={val?.consultantProgressPercent !== undefined && val?.consultantProgressPercent !== null ? val.consultantProgressPercent : (val?.currentProgressPercent ?? 0)}
@@ -5391,7 +6162,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                         <input
                           type="number"
                           step="0.1"
-                          min={0}
+                          min={minAllowedPeriodPct}
                           max={maxAllowedPeriodPct}
                           disabled={!canEditEmployer}
                           value={val?.employerProgressPercent !== undefined && val?.employerProgressPercent !== null ? val.employerProgressPercent : (val?.consultantProgressPercent ?? val?.currentProgressPercent ?? 0)}
@@ -5447,7 +6218,7 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                       <input
                         type="number"
                         step="0.1"
-                        min={0}
+                        min={minAllowedPeriodPct}
                         max={maxAllowedPeriodPct}
                         disabled={!isEditable}
                         value={val?.currentProgressPercent !== undefined && val?.currentProgressPercent !== null ? val.currentProgressPercent : 0}
@@ -5482,14 +6253,15 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                     <div className="flex flex-col items-center gap-0.5">
                       <input
                         type="number"
-                        min={0}
-                        max={Math.max(0, Math.round(displayBudget - prevFinancialVal))}
+                        min={-Math.round(prevFinancialVal)}
+                        max={Math.round((maxCumPctPerNode / 100) * displayBudget - prevFinancialVal)}
                         value={Math.round(metrics.currentPeriodValue)}
                         onFocus={(e) => e.currentTarget.select()}
                         onChange={(e) => {
                           const rawAmt = parseFloat(e.target.value) || 0;
-                          const maxAllowedAmt = Math.max(0, displayBudget - prevFinancialVal);
-                          const clampedAmt = Math.min(Math.max(0, rawAmt), maxAllowedAmt);
+                          const minAllowedAmt = -prevFinancialVal;
+                          const maxAllowedAmt = (maxCumPctPerNode / 100) * displayBudget - prevFinancialVal;
+                          const clampedAmt = Math.min(Math.max(minAllowedAmt, rawAmt), maxAllowedAmt);
                           const pct = displayBudget > 0 ? Number(((clampedAmt / displayBudget) * 100).toFixed(2)) : 0;
                           updateProgress(node.id, pct, 'percent');
                         }}
@@ -6897,6 +7669,43 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                               </span>
                             )}
                           </button>
+                          {isCostPlusContract && (
+                            <button
+                              type="button"
+                              onClick={handleImportFromApprovedCostPlusMrs}
+                              disabled={(costPlusUnbilledMrsSummary?.eligibleCount || 0) === 0}
+                              title={
+                                (costPlusUnbilledMrsSummary?.eligibleCount || 0) > 0
+                                  ? `فراخوانی خودکار ${costPlusUnbilledMrsSummary?.eligibleCount} فاکتور مصالح تاییدشده (MRS) به مبلغ ${Math.round(costPlusUnbilledMrsSummary?.totalDirectCost || 0).toLocaleString('fa-IR')} ${activeCurrency}`
+                                  : 'هیچ رسید مصالح فاکتوردار تاییدشده و تسویه‌نشده‌ای برای فراخوانی وجود ندارد'
+                              }
+                              className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-[11px] font-black transition-all border whitespace-nowrap shrink-0 ${
+                                (costPlusUnbilledMrsSummary?.eligibleCount || 0) > 0
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 cursor-pointer'
+                                  : 'bg-stone-100 dark:bg-slate-800 text-stone-400 dark:text-slate-500 border-stone-200 dark:border-slate-700 cursor-not-allowed opacity-60'
+                              }`}
+                            >
+                              <Package size={13} />
+                              فراخوانی فاکتور مصالح (MRS)
+                              {(costPlusUnbilledMrsSummary?.eligibleCount || 0) > 0 && (
+                                <span className="px-1.5 py-0.5 rounded-md bg-emerald-600 text-white text-[10px] font-mono">
+                                  {(costPlusUnbilledMrsSummary?.eligibleCount || 0).toLocaleString('fa-IR')} فاکتور
+                                </span>
+                              )}
+                            </button>
+                          )}
+                          {isCostPlusContract && (activeStatement as any)?.duplicateInvoiceBlocked && (
+                            <div className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-[11px] font-black bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200 border border-rose-300 dark:border-rose-800 whitespace-nowrap shrink-0">
+                              <AlertTriangle size={13} className="text-rose-600 shrink-0" />
+                              <span>
+                                مسدودسازی سرور: فاکتور تکراری
+                                {Array.isArray((activeStatement as any)?.duplicateInvoiceRefs) &&
+                                (activeStatement as any).duplicateInvoiceRefs.length > 0
+                                  ? ` (${(activeStatement as any).duplicateInvoiceRefs.join('، ')})`
+                                  : ''}
+                              </span>
+                            </div>
+                          )}
                           <button
                             type="button"
                             onClick={() => {
@@ -7012,9 +7821,24 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                             دوباره‌کاری غیرقابل استرداد QC: <strong className="font-mono">{projectNonReimbursableReworkTotal.toLocaleString('fa-IR')}</strong> ریال
                           </span>
                         )}
+                        {costPlusCeilingMetrics.deductionsOnFeeOnly && (
+                          <span className="text-sky-800 dark:text-sky-300 font-black">
+                            مبنای کسور و ارزش افزوده: صرفاً حق‌الزحمه
+                          </span>
+                        )}
                         {costPlusCeilingMetrics.revolvingFund > 0 && (
-                          <span className="text-stone-700 dark:text-slate-300">
+                          <span className={costPlusCeilingMetrics.needsRevolvingReplenishment ? 'text-rose-700 dark:text-rose-400 font-black' : 'text-stone-700 dark:text-slate-300'}>
                             تنخواه گردان: <strong className="font-mono">{costPlusCeilingMetrics.revolvingFund.toLocaleString('fa-IR')}</strong>
+                            {costPlusCeilingMetrics.needsRevolvingReplenishment
+                              ? ` (نیاز به شارژ — ${costPlusCeilingMetrics.revolvingUsagePct.toFixed(0)}٪ مصرف)`
+                              : costPlusCeilingMetrics.revolvingUsagePct > 0
+                                ? ` (${costPlusCeilingMetrics.revolvingUsagePct.toFixed(0)}٪ مصرف)`
+                                : ''}
+                          </span>
+                        )}
+                        {costPlusCeilingMetrics.unbilledEligibleMrsCount > 0 && (
+                          <span className="text-emerald-800 dark:text-emerald-300 font-black">
+                            فاکتور مصالح آماده فراخوانی: <strong className="font-mono">{costPlusCeilingMetrics.unbilledEligibleMrsCount.toLocaleString('fa-IR')}</strong> فقره
                           </span>
                         )}
                         {costPlusCeilingMetrics.ceilingBudget > 0 && (
@@ -8018,11 +8842,18 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
         const isDuplicateNumber =
           Boolean(formNumber.trim()) &&
           sortedPrior.some((s) => toEnglishDigits(s.number.trim()) === toEnglishDigits(formNumber.trim()));
+        const normStart = normalizeShamsiDateForCompare(formStartDate);
+        const normEnd = normalizeShamsiDateForCompare(formEndDate);
+        const normProjStart = normalizeShamsiDateForCompare(currentProject?.startDate);
+        const normProjEnd = normalizeShamsiDateForCompare(currentProject?.endDate);
+        const normPriorEnd = normalizeShamsiDateForCompare(lastPrior?.endDate);
+        const isDateOrderInvalid = Boolean(normStart && normEnd && normStart > normEnd);
+        const hasPeriodOverlapWithPrior = Boolean(normStart && normPriorEnd && normStart < normPriorEnd);
         const isOutOfContractDates = Boolean(
-          currentProject?.startDate &&
-          currentProject?.endDate &&
-          ((formStartDate && formStartDate < currentProject.startDate) ||
-            (formEndDate && formEndDate > currentProject.endDate))
+          normProjStart &&
+          normProjEnd &&
+          ((normStart && normStart < normProjStart) ||
+            (normEnd && normEnd > normProjEnd))
         );
 
         return (
@@ -8196,6 +9027,24 @@ export default function CbsStatements({ selectedProjectIdProp, hideProjectSelect
                     />
                   </div>
                 </div>
+
+                {isDateOrderInvalid && (
+                  <div className="bg-rose-50 border border-rose-300 text-rose-900 p-4 rounded-2xl text-xs font-bold flex items-center gap-3">
+                    <AlertTriangle size={18} className="text-rose-600 shrink-0" />
+                    <span>
+                      خطای بازه زمانی: تاریخ پایان دوره ({formEndDate || '---'}) نمی‌تواند پیش از تاریخ شروع دوره ({formStartDate || '---'}) باشد.
+                    </span>
+                  </div>
+                )}
+
+                {hasPeriodOverlapWithPrior && !isDateOrderInvalid && (
+                  <div className="bg-amber-50 border border-amber-300 text-amber-900 p-4 rounded-2xl text-xs font-bold flex items-center gap-3">
+                    <AlertTriangle size={18} className="text-amber-600 shrink-0" />
+                    <span>
+                      هشدار تداخل بازه: تاریخ شروع دوره ({formStartDate || '---'}) پیش از پایان صورت‌وضعیت قبلی ({lastPrior?.endDate || '---'}) است.
+                    </span>
+                  </div>
+                )}
 
                 {isOutOfContractDates && (
                   <div className="bg-amber-50 border border-amber-300 text-amber-900 p-4 rounded-2xl text-xs font-bold flex items-center gap-3">

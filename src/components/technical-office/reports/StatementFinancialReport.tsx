@@ -16,6 +16,7 @@ interface Props {
   getStatementItems: (statement: Statement) => any[];
   getStmtFinancialBreakdown?: (stmt: Statement) => any;
   renderStatementReportHeader: (title: string, stmt: Statement) => React.ReactNode;
+  cbsNodes?: any[];
 }
 
 const resolveRowItemType = (
@@ -41,6 +42,7 @@ export const StatementFinancialReport: React.FC<Props> = ({
   getStatementItems,
   getStmtFinancialBreakdown,
   renderStatementReportHeader,
+  cbsNodes,
 }) => {
   const items = getStatementItems(statement);
 
@@ -158,7 +160,12 @@ export const StatementFinancialReport: React.FC<Props> = ({
             it.code,
             resolvedType,
             indepCoef,
-            { isUnbudgetedBasePriceListItem: isUnbudgeted, priceListId: plKey },
+            {
+              isUnbudgetedBasePriceListItem: isUnbudgeted,
+              priceListId: plKey,
+              cbsNodeId: (it as any).cbsNodeId,
+              cbsNodes,
+            },
           ).total;
 
           const rawAmnt = isHeld
@@ -352,7 +359,7 @@ export const StatementFinancialReport: React.FC<Props> = ({
                   sampleCode,
                   "NORMAL",
                   undefined,
-                  { priceListId: plKey },
+                  { priceListId: plKey, cbsNodes },
                 );
 
                 const c: any = currentProject?.coefficients || {};

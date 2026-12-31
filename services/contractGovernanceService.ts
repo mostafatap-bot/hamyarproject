@@ -646,6 +646,37 @@ export const ContractGovernanceService = {
         newProj.costPlusTerms?.gmpCeiling ?? 0,
         (v, isNew) => (v > 0 ? formatMoney(v, isNew ? newCur : oldCur) : 'تعیین نشده'),
       );
+      compareNumber(
+        'FINANCIAL_DEDUCTIONS',
+        'revolvingFundReplenishPercent',
+        'نصاب شارژ مجدد تنخواه کارگاهی (٪)',
+        oldProj.costPlusTerms?.revolvingFundReplenishPercent ?? 0,
+        newProj.costPlusTerms?.revolvingFundReplenishPercent ?? 0,
+        (v) => (v > 0 ? formatPercent(v) : 'تعیین نشده'),
+      );
+      if (Boolean(oldProj.costPlusTerms?.deductionsOnFeeOnly) !== Boolean(newProj.costPlusTerms?.deductionsOnFeeOnly)) {
+        compareScalar(
+          'FINANCIAL_DEDUCTIONS',
+          'costPlusDeductionsOnFeeOnly',
+          'مبنای اعمال کسورات قانونی و ارزش افزوده (مدیریت پیمان)',
+          oldProj.costPlusTerms?.deductionsOnFeeOnly ? 'صرفاً روی حق‌الزحمه مدیریت پیمان' : 'روی کل ناخالص (هزینه‌های مستقیم + حق‌الزحمه)',
+          newProj.costPlusTerms?.deductionsOnFeeOnly ? 'صرفاً روی حق‌الزحمه مدیریت پیمان' : 'روی کل ناخالص (هزینه‌های مستقیم + حق‌الزحمه)',
+        );
+      }
+      compareScalar(
+        'FINANCIAL_DEDUCTIONS',
+        'reimbursableCostsPolicy',
+        'مصادیق هزینه‌های قابل بازپرداخت (مدیریت پیمان)',
+        oldProj.costPlusTerms?.reimbursableCostsPolicy || '',
+        newProj.costPlusTerms?.reimbursableCostsPolicy || '',
+      );
+      compareScalar(
+        'FINANCIAL_DEDUCTIONS',
+        'nonReimbursableCostsPolicy',
+        'مصادیق هزینه‌های غیرقابل قبول (مدیریت پیمان)',
+        oldProj.costPlusTerms?.nonReimbursableCostsPolicy || '',
+        newProj.costPlusTerms?.nonReimbursableCostsPolicy || '',
+      );
     }
 
     // Lump-Sum specific terms (بخشنامه ۶۴۰۵)
@@ -664,7 +695,12 @@ export const ContractGovernanceService = {
         'وضعیت تعدیل قرارداد سرجمع',
         oldProj.lumpSumTerms?.adjustmentType || 'FIXED_NO_ADJUSTMENT',
         newProj.lumpSumTerms?.adjustmentType || 'FIXED_NO_ADJUSTMENT',
-        (v) => (String(v) === 'FIXED_NO_ADJUSTMENT' ? 'مقطوع (بدون تعدیل)' : 'مشمول تعدیل'),
+        (v) =>
+          String(v) === 'INDEX_BASED'
+            ? 'مشمول تعدیل شاخصی سرجمع'
+            : String(v) === 'FORMULA_BASED'
+              ? 'مشمول تعدیل فرمول اختصاصی'
+              : 'مقطوع (بدون تعدیل)',
       );
       compareScalar(
         'FINANCIAL_DEDUCTIONS',
@@ -672,6 +708,42 @@ export const ContractGovernanceService = {
         'مبنای قیمت‌گذاری تغییرات سرجمع',
         oldProj.lumpSumTerms?.variationValuationBasis || 'BASE_PRICE_LIST',
         newProj.lumpSumTerms?.variationValuationBasis || 'BASE_PRICE_LIST',
+        (v) =>
+          String(v) === 'CONTRACT_BREAKDOWN'
+            ? 'ریزبرآورد آنالیز پیمان'
+            : String(v) === 'AGREED_INVOICE'
+              ? 'فاکتور توافقی / استعلام بها'
+              : 'فهرست‌بهای پایه مرجع',
+      );
+      compareScalar(
+        'FINANCIAL_DEDUCTIONS',
+        'lumpSumVariationReferencePriceList',
+        'فهرست‌بهای مرجع تغییرات سرجمع',
+        oldProj.lumpSumTerms?.variationReferencePriceList || '',
+        newProj.lumpSumTerms?.variationReferencePriceList || '',
+      );
+      compareNumber(
+        'FINANCIAL_DEDUCTIONS',
+        'lumpSumVariationPlusMinusPercent',
+        'ضریب پلوس/مینوس تغییرات سرجمع (٪)',
+        oldProj.lumpSumTerms?.variationPlusMinusPercent ?? 0,
+        newProj.lumpSumTerms?.variationPlusMinusPercent ?? 0,
+        (v) => formatPercent(v),
+      );
+      compareNumber(
+        'FINANCIAL_DEDUCTIONS',
+        'lumpSumVariationCoefficient',
+        'ضریب تعدیل تغییر مقادیر سرجمع',
+        oldProj.lumpSumTerms?.variationCoefficient ?? 1,
+        newProj.lumpSumTerms?.variationCoefficient ?? 1,
+        (v) => String(v),
+      );
+      compareScalar(
+        'FINANCIAL_DEDUCTIONS',
+        'lumpSumMilestonePaymentPolicy',
+        'سیاست پرداخت مراحل سرجمع',
+        oldProj.lumpSumTerms?.milestonePaymentPolicy || '',
+        newProj.lumpSumTerms?.milestonePaymentPolicy || '',
       );
     }
 
